@@ -24,3 +24,6 @@ completed baseline stages and upcoming Phase 2 work.
 - [ ] Implement Chain Build / DAG orchestration and Side-Tag workflows
 - [ ] Implement `OidcAuthProvider` on top of the existing `AuthProvider` trait
 - [ ] Add real MinIO/S3 `ArtifactStore` backend (currently `LocalArtifactStore`)
+- [ ] Add production Dockerfiles for `buildit-hub` and `buildit-worker`,
+  production Docker Compose stack, systemd service units, and Kubernetes
+  deployment manifests / Helm chart

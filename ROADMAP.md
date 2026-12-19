@@ -29,6 +29,12 @@ The project name is always lowercase **`buildit`**.
   containers)
 
 ### Phase 2 - Developer Velocity and Supply Chain (P1)
+- [ ] **Full Persistence and Object Storage**: migrate remaining `buildit-hub`
+  entities (`builds`, `tasks`, `env_images`, `tags`, `targets`, `webhooks`) to
+  PostgreSQL and implement the MinIO/S3 `ArtifactStore` backend
+- [ ] **Production Deployment Packaging**: production Dockerfiles for
+  `buildit-hub` and `buildit-worker`, production Docker Compose stack, and
+  systemd service units
 - [ ] **Chain Build / DAG**: orchestrate ordered multi-package builds once
   upstream artifacts enter the build tag and generate a new repo snapshot
 - [ ] **Side-Tag**: isolated side tags for large toolchain or dependency
@@ -45,8 +51,9 @@ The project name is always lowercase **`buildit`**.
   reference-counted LRU eviction for unpinned base/buildroot images
 
 ### Phase 3 - Scale and Multi-Tenancy (P2)
-- [ ] **Kubernetes Pod Runtime**: implement `ContainerRuntime` for K8s Pods
-  with rootless BuildKit, Kata Containers, or gVisor
+- [ ] **Kubernetes Deployment and Pod Runtime**: Kubernetes deployment
+  manifests / Helm chart for `buildit-hub` and `buildit-worker`, plus a K8s Pod
+  `ContainerRuntime` with rootless BuildKit, Kata Containers, or gVisor
 - [ ] **OIDC / SSO Auth Plugin**: plug OIDC/OAuth2/LDAP and RBAC into the
   existing `AuthProvider` trait
 - [ ] **Distributed Compile Cache (`sccache` / `ccache`)**: S3/MinIO-backed
