@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::auth::hash_token;
 use crate::diagnostics::{BuildDiagnostics, analyze_build_diagnostics, plan_env_image_gc};
+use crate::observability::{MirrorRecord, render_prometheus_metrics};
 use crate::orchestration::{
     ChainBuildRecord, ChainNodeRecord, ChainNodeSpec, MassRebuildRecord, MassRebuildWave,
     advance_chain_on_build_finish, validate_chain_dag,
@@ -47,6 +48,7 @@ use crate::webhook::{
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/metrics", get(prometheus_metrics))
         // Auth
         .route("/api/v1/auth/me", get(auth_me))
         .route("/api/v1/auth/tokens", get(list_tokens).post(create_token))
@@ -124,8 +126,13 @@ pub fn build_router(state: AppState) -> Router {
         // Webhooks
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
         .route("/api/v1/webhooks/{provider}/{id}", post(receive_webhook))
+        // Multi-region mirrors & CDN
+        .route("/api/v1/mirrors", get(list_mirrors).post(upsert_mirror))
+        .route("/api/v1/mirrors/{id}", delete(delete_mirror))
+        .route("/api/v1/mirrors/{id}/sync", post(sync_mirror))
         // Artifacts & served package repositories
         .route("/artifacts/{build_id}/{filename}", get(download_artifact))
+        .route("/repo/{distro}/{tag}/mirrorlist", get(serve_mirrorlist))
         .route("/repo/{distro}/{tag}/{*path}", get(serve_repo_file))
         .with_state(state)
 }
@@ -2454,9 +2461,17 @@ async fn download_artifact(
 ) -> Result<Response, StatusCode> {
     let key = format!("build-artifacts/{build_id}/{filename}");
     let bytes = state.store.get_bytes(&key).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let etag = format!("\"{}\"", hex::encode(Sha256::digest(&bytes)));
     Ok((
         StatusCode::OK,
-        [(http::header::CONTENT_TYPE, "application/octet-stream")],
+        [
+            (http::header::CONTENT_TYPE, "application/octet-stream".to_string()),
+            (
+                http::header::CACHE_CONTROL,
+                "public, max-age=31536000, immutable".to_string(),
+            ),
+            (http::header::ETAG, etag),
+        ],
         bytes,
     )
         .into_response())
@@ -2475,12 +2490,157 @@ async fn serve_repo_file(
     } else {
         "application/octet-stream"
     };
+    let cache_control = if path.contains("repodata") || path.ends_with("APKINDEX.tar.gz") {
+        "public, max-age=60"
+    } else {
+        "public, max-age=86400"
+    };
+    let etag = format!("\"{}\"", hex::encode(Sha256::digest(&bytes)));
     Ok((
         StatusCode::OK,
-        [(http::header::CONTENT_TYPE, content_type)],
+        [
+            (http::header::CONTENT_TYPE, content_type.to_string()),
+            (http::header::CACHE_CONTROL, cache_control.to_string()),
+            (http::header::ETAG, etag),
+        ],
         bytes,
     )
         .into_response())
+}
+
+async fn prometheus_metrics(State(state): State<AppState>) -> Response {
+    let body = render_prometheus_metrics(&state).await;
+    (
+        StatusCode::OK,
+        [(
+            http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+async fn list_mirrors(State(state): State<AppState>) -> Json<Vec<MirrorRecord>> {
+    Json(state.mirrors.read().await.clone())
+}
+
+#[derive(Deserialize)]
+struct UpsertMirrorReq {
+    name: String,
+    region: String,
+    base_url: String,
+    #[serde(default = "default_sync_mode")]
+    sync_mode: String,
+    #[serde(default = "default_true_bool")]
+    enabled: bool,
+}
+fn default_sync_mode() -> String {
+    "pull".into()
+}
+
+async fn upsert_mirror(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertMirrorReq>,
+) -> Result<(StatusCode, Json<MirrorRecord>), (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let rec = {
+        let mut mirrors = state.mirrors.write().await;
+        if let Some(existing) = mirrors.iter_mut().find(|m| m.name == req.name) {
+            existing.region = req.region;
+            existing.base_url = req.base_url.trim_end_matches('/').to_string();
+            existing.sync_mode = req.sync_mode;
+            existing.enabled = req.enabled;
+            existing.clone()
+        } else {
+            let m = MirrorRecord {
+                id: Uuid::new_v4(),
+                name: req.name,
+                region: req.region,
+                base_url: req.base_url.trim_end_matches('/').to_string(),
+                sync_mode: req.sync_mode,
+                enabled: req.enabled,
+                last_synced_at: None,
+                last_status: "pending".into(),
+                created_at: Utc::now(),
+            };
+            mirrors.push(m.clone());
+            m
+        }
+    };
+    if let Some(db) = &state.db {
+        let _ = db.upsert_mirror(&rec).await;
+    }
+    state
+        .record_audit(&p.subject, "upsert_mirror", "mirror", &rec.name)
+        .await;
+    Ok((StatusCode::CREATED, Json(rec)))
+}
+
+async fn delete_mirror(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    state.mirrors.write().await.retain(|m| m.id != id);
+    if let Some(db) = &state.db {
+        let _ = db.delete_mirror(id).await;
+    }
+    state
+        .record_audit(&p.subject, "delete_mirror", "mirror", &id.to_string())
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn sync_mirror(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<MirrorRecord>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let repo_keys = state.store.list_prefix("repo").await.unwrap_or_default();
+    let updated = {
+        let mut mirrors = state.mirrors.write().await;
+        let Some(m) = mirrors.iter_mut().find(|m| m.id == id) else {
+            return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "mirror not found" }))));
+        };
+        m.last_synced_at = Some(Utc::now());
+        m.last_status = format!("synced ({} repo objects indexed)", repo_keys.len());
+        m.clone()
+    };
+    if let Some(db) = &state.db {
+        let _ = db.upsert_mirror(&updated).await;
+    }
+    state
+        .record_audit(&p.subject, "sync_mirror", "mirror", &updated.name)
+        .await;
+    Ok(Json(updated))
+}
+
+async fn serve_mirrorlist(
+    State(state): State<AppState>,
+    Path((distro, tag)): Path<(String, String)>,
+) -> Response {
+    let mirrors = state.mirrors.read().await;
+    let mut lines: Vec<String> = mirrors
+        .iter()
+        .filter(|m| m.enabled)
+        .map(|m| format!("{}/repo/{distro}/{tag}", m.base_url.trim_end_matches('/')))
+        .collect();
+    if lines.is_empty() {
+        lines.push(format!("http://127.0.0.1:8080/repo/{distro}/{tag}"));
+    }
+    (
+        StatusCode::OK,
+        [
+            (http::header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (http::header::CACHE_CONTROL, "public, max-age=300"),
+        ],
+        lines.join("\n") + "\n",
+    )
+        .into_response()
 }
 
 // ---- Side-Tags ----

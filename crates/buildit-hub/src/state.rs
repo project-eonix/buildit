@@ -19,6 +19,7 @@ use crate::auth::{
     bootstrap_admin_token,
 };
 use crate::db::Db;
+use crate::observability::MirrorRecord;
 use crate::orchestration::{ChainBuildRecord, MassRebuildRecord};
 use crate::repro::ReproReport;
 
@@ -260,6 +261,7 @@ pub struct AppState {
     pub pending_repro_checks: Arc<RwLock<HashMap<Uuid, Uuid>>>,
     pub chain_builds: Arc<RwLock<Vec<ChainBuildRecord>>>,
     pub mass_rebuilds: Arc<RwLock<Vec<MassRebuildRecord>>>,
+    pub mirrors: Arc<RwLock<Vec<MirrorRecord>>>,
     pub logs: Arc<RwLock<HashMap<Uuid, Vec<LogEntry>>>>,
     pub log_channels: Arc<RwLock<HashMap<Uuid, broadcast::Sender<LogEntry>>>>,
 }
@@ -384,6 +386,9 @@ impl AppState {
         }
         if let Ok(rows) = db.load_mass_rebuilds().await {
             *self.mass_rebuilds.write().await = rows;
+        }
+        if let Ok(rows) = db.load_mirrors().await {
+            *self.mirrors.write().await = rows;
         }
     }
 
@@ -562,6 +567,7 @@ impl AppState {
             pending_repro_checks: Arc::new(RwLock::new(HashMap::new())),
             chain_builds: Arc::new(RwLock::new(vec![])),
             mass_rebuilds: Arc::new(RwLock::new(vec![])),
+            mirrors: Arc::new(RwLock::new(vec![])),
             logs: Arc::new(RwLock::new(HashMap::new())),
             log_channels: Arc::new(RwLock::new(HashMap::new())),
         }

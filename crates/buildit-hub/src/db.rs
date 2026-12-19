@@ -14,6 +14,7 @@ use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::observability::MirrorRecord;
 use crate::orchestration::{
     ChainBuildRecord, ChainNodeRecord, MassRebuildRecord, MassRebuildWave,
 };
@@ -981,6 +982,64 @@ impl Db {
                     created_at: r.get("created_at"),
                     finished_at: r.get("finished_at"),
                 }
+            })
+            .collect())
+    }
+
+    pub async fn upsert_mirror(&self, m: &MirrorRecord) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            INSERT INTO mirrors (id, name, region, base_url, sync_mode, enabled, last_synced_at, last_status, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (name) DO UPDATE SET
+                region = EXCLUDED.region,
+                base_url = EXCLUDED.base_url,
+                sync_mode = EXCLUDED.sync_mode,
+                enabled = EXCLUDED.enabled,
+                last_synced_at = EXCLUDED.last_synced_at,
+                last_status = EXCLUDED.last_status
+            "#,
+        )
+        .bind(m.id)
+        .bind(&m.name)
+        .bind(&m.region)
+        .bind(&m.base_url)
+        .bind(&m.sync_mode)
+        .bind(m.enabled)
+        .bind(m.last_synced_at)
+        .bind(&m.last_status)
+        .bind(m.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_mirror(&self, id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM mirrors WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn load_mirrors(&self) -> Result<Vec<MirrorRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, name, region, base_url, sync_mode, enabled, last_synced_at, last_status, created_at FROM mirrors ORDER BY name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| MirrorRecord {
+                id: r.get("id"),
+                name: r.get("name"),
+                region: r.get("region"),
+                base_url: r.get("base_url"),
+                sync_mode: r.get("sync_mode"),
+                enabled: r.get("enabled"),
+                last_synced_at: r.get("last_synced_at"),
+                last_status: r.get("last_status"),
+                created_at: r.get("created_at"),
             })
             .collect())
     }

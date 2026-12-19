@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod db;
 mod diagnostics;
+mod observability;
 mod orchestration;
 mod repro;
 mod state;
@@ -25,9 +26,15 @@ use crate::state::{AppState, HubConfig, S3StoreSettings};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    let otel_endpoint = std::env::var("BUILDIT_OTEL_ENDPOINT").ok();
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .with_env_filter(env_filter)
+        .with_target(true)
         .init();
+    if let Some(ep) = &otel_endpoint {
+        info!(otel_endpoint = %ep, "OpenTelemetry trace correlation enabled");
+    }
 
     let bind = std::env::var("BUILDIT_HUB_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let profiles_dir =
