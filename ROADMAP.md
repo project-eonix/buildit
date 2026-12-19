@@ -16,7 +16,7 @@ The project name is always lowercase **`buildit`**.
 - [x] **Stage 3**: `buildit-runtime`, `buildit-storage`, and `buildit-worker`
   (`repo-scratch` bootstrap, L2/L1 OCI Registry cache, artifact store, Stage 0
   sandboxed dependency parsing, Stage 2 `--network=none` offline builds)
-- [ ] **Stage 4**: `buildit-hub` and `buildit-signer` (REST/SSE API, pluggable
+- [x] **Stage 4**: `buildit-hub` and `buildit-signer` (REST/SSE API, pluggable
   `AuthProvider` enforcement, PostgreSQL adapter, task lease queue,
   Git/upload/webhook intake, isolated signing with `createrepo_c` and
   `apk index`, tag promotion with real re-indexing)
