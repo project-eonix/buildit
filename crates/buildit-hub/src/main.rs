@@ -1,7 +1,9 @@
 mod api;
 mod auth;
 mod db;
+mod repro;
 mod state;
+mod supply_chain;
 mod webhook;
 
 use std::net::SocketAddr;

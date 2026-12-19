@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::auth::{ApiTokenAuthProvider, AuthChain, bootstrap_admin_token};
 use crate::db::Db;
+use crate::repro::ReproReport;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiTokenRecord {
@@ -60,10 +61,16 @@ pub struct WorkerRecord {
     pub last_heartbeat_at: DateTime<Utc>,
 }
 
+fn default_artifact_kind() -> String {
+    "pkg".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildArtifactDto {
     pub filename: String,
     pub arch: String,
+    #[serde(default = "default_artifact_kind")]
+    pub kind: String,
     pub size_bytes: u64,
     pub sha256: String,
     pub signed: bool,
@@ -229,6 +236,9 @@ pub struct AppState {
     pub keys: Arc<RwLock<Vec<PublicKeyMeta>>>,
     pub webhooks: Arc<RwLock<Vec<WebhookRecord>>>,
     pub audit_logs: Arc<RwLock<Vec<AuditLogEntry>>>,
+    pub repro_reports: Arc<RwLock<Vec<ReproReport>>>,
+    /// Maps verification rebuild_id -> original build_id.
+    pub pending_repro_checks: Arc<RwLock<HashMap<Uuid, Uuid>>>,
     pub logs: Arc<RwLock<HashMap<Uuid, Vec<LogEntry>>>>,
     pub log_channels: Arc<RwLock<HashMap<Uuid, broadcast::Sender<LogEntry>>>>,
 }
@@ -344,6 +354,9 @@ impl AppState {
         }
         if let Ok(rows) = db.load_audit_logs().await {
             *self.audit_logs.write().await = rows;
+        }
+        if let Ok(rows) = db.load_repro_reports().await {
+            *self.repro_reports.write().await = rows;
         }
     }
 
@@ -484,6 +497,8 @@ impl AppState {
             keys: Arc::new(RwLock::new(keys)),
             webhooks: Arc::new(RwLock::new(vec![])),
             audit_logs: Arc::new(RwLock::new(vec![])),
+            repro_reports: Arc::new(RwLock::new(vec![])),
+            pending_repro_checks: Arc::new(RwLock::new(HashMap::new())),
             logs: Arc::new(RwLock::new(HashMap::new())),
             log_channels: Arc::new(RwLock::new(HashMap::new())),
         }

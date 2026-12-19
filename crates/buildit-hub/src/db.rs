@@ -14,6 +14,7 @@ use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::repro::{ArtifactReproDiff, ReproReport};
 use crate::state::{
     AuditLogEntry, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord, ProfileDto,
     TagPackageRecord, TagRecord, TargetRecord, WebhookRecord, WorkerRecord,
@@ -802,6 +803,54 @@ impl Db {
             .collect())
     }
 
+    pub async fn upsert_repro_report(&self, r: &ReproReport) -> Result<(), sqlx::Error> {
+        let diffs_json =
+            serde_json::to_value(&r.artifact_diffs).unwrap_or_else(|_| serde_json::json!([]));
+        sqlx::query(
+            r#"
+            INSERT INTO repro_reports (id, build_id, rebuild_id, reproducible, summary, artifact_diffs_json, diffoscope_output, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (id) DO NOTHING
+            "#,
+        )
+        .bind(r.id)
+        .bind(r.build_id)
+        .bind(r.rebuild_id)
+        .bind(r.reproducible)
+        .bind(&r.summary)
+        .bind(diffs_json)
+        .bind(&r.diffoscope_output)
+        .bind(r.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_repro_reports(&self) -> Result<Vec<ReproReport>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, build_id, rebuild_id, reproducible, summary, artifact_diffs_json, diffoscope_output, created_at FROM repro_reports ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let val: serde_json::Value = r.get("artifact_diffs_json");
+                let diffs: Vec<ArtifactReproDiff> = serde_json::from_value(val).unwrap_or_default();
+                ReproReport {
+                    id: r.get("id"),
+                    build_id: r.get("build_id"),
+                    rebuild_id: r.get("rebuild_id"),
+                    reproducible: r.get("reproducible"),
+                    summary: r.get("summary"),
+                    artifact_diffs: diffs,
+                    diffoscope_output: r.get("diffoscope_output"),
+                    created_at: r.get("created_at"),
+                }
+            })
+            .collect())
+    }
+
     pub async fn load_audit_logs(&self) -> Result<Vec<AuditLogEntry>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT id, actor, action, resource_type, resource_id, created_at FROM audit_logs ORDER BY id ASC LIMIT 500",
@@ -850,7 +899,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::state::{AppState, HubConfig};
+    use crate::repro::{ArtifactReproDiff, ReproReport};
+use crate::state::{AppState, HubConfig};
 
     #[tokio::test]
     async fn postgres_full_entity_hydration_round_trip() {

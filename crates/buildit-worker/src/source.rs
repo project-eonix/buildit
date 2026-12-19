@@ -185,15 +185,52 @@ pub async fn extract_deps_sandboxed(
     Ok(driver.parse_dep_output(&stdout))
 }
 
-/// Recursively collect built package files matching `.apk` / `.rpm` extensions.
+/// Classify an artifact filename into `pkg`, `debug`, `src`, `manifest`, or `log`.
+pub fn classify_artifact_kind(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.contains("-debuginfo")
+        || lower.contains("-debugsource")
+        || lower.contains("-dbg-")
+        || lower.contains("-dbg.")
+    {
+        "debug"
+    } else if lower.ends_with(".src.rpm")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tgz")
+    {
+        "src"
+    } else if lower.ends_with(".json") {
+        "manifest"
+    } else if lower.ends_with(".log") {
+        "log"
+    } else {
+        "pkg"
+    }
+}
+
+/// Recursively collect built package, debuginfo, and source archive files.
 pub fn collect_package_artifacts(out_dir: &Path, profile: &DistroProfile) -> Vec<PathBuf> {
     let exts: &[&str] = match profile.family {
-        DistroFamily::Apk => &["apk"],
-        DistroFamily::Rpm => &["rpm"],
+        DistroFamily::Apk => &["apk", "gz", "xz", "zst"],
+        DistroFamily::Rpm => &["rpm", "gz", "xz", "zst"],
         DistroFamily::Custom => &[],
     };
     let mut found = Vec::new();
     walk_collect(out_dir, exts, &mut found);
+    found.retain(|p| {
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name == "APKINDEX.tar.gz" {
+            return false;
+        }
+        if name.ends_with(".gz") || name.ends_with(".xz") || name.ends_with(".zst") {
+            return name.ends_with(".tar.gz")
+                || name.ends_with(".tar.xz")
+                || name.ends_with(".tar.zst");
+        }
+        true
+    });
     found.sort();
     found
 }

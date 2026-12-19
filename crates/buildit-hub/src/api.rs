@@ -26,9 +26,13 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::auth::hash_token;
+use crate::repro::{ReproReport, compare_builds};
 use crate::state::{
     ApiTokenRecord, AppState, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord,
     ProfileDto, TagPackageRecord, TagRecord, TargetRecord, WebhookRecord, WorkerRecord,
+};
+use crate::supply_chain::{
+    generate_cyclonedx_sbom, generate_slsa_provenance, generate_spdx_sbom,
 };
 use crate::webhook::{verify_hmac_sha256, verify_shared_token};
 
@@ -65,6 +69,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/builds/{id}/rebuild", post(rebuild_build))
         .route("/api/v1/builds/{id}/logs", get(get_build_logs))
         .route("/api/v1/builds/{id}/logs/stream", get(stream_build_logs))
+        .route("/api/v1/builds/{id}/sbom", get(get_build_sbom))
+        .route("/api/v1/builds/{id}/provenance", get(get_build_provenance))
+        .route("/api/v1/builds/{id}/verify-repro", post(verify_build_repro))
+        .route(
+            "/api/v1/builds/{id}/reproducibility",
+            get(list_build_repro_reports),
+        )
         // Env cache
         .route("/api/v1/env-images", get(list_env_images))
         .route("/api/v1/env-images/{env_key}/pin", post(toggle_pin_env_image))
@@ -637,6 +648,9 @@ async fn stage_artifacts_for_signing(
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for a in artifacts {
+        if !(a.filename.ends_with(".rpm") || a.filename.ends_with(".apk")) {
+            continue;
+        }
         let key = format!("build-artifacts/{build_id}/{}", a.filename);
         if let Some(local) = state.store.resolve_local_path(&key)
             && local.exists()
@@ -1295,6 +1309,167 @@ async fn stream_build_logs(
     Sse::new(history.chain(live)).keep_alive(KeepAlive::default())
 }
 
+fn classify_artifact_kind_hub(filename: &str) -> &'static str {
+    let lower = filename.to_ascii_lowercase();
+    if lower.contains("-debuginfo")
+        || lower.contains("-debugsource")
+        || lower.contains("-dbg-")
+        || lower.contains("-dbg.")
+    {
+        "debug"
+    } else if lower.ends_with(".src.rpm")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tgz")
+    {
+        "src"
+    } else if lower.ends_with(".json") {
+        "manifest"
+    } else if lower.ends_with(".log") {
+        "log"
+    } else {
+        "pkg"
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct SbomQuery {
+    format: Option<String>,
+}
+
+async fn get_build_sbom(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Query(q): Query<SbomQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let build = state
+        .builds
+        .read()
+        .await
+        .iter()
+        .find(|b| b.id == id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let fmt = q.format.as_deref().unwrap_or("spdx");
+    let doc = if fmt.eq_ignore_ascii_case("cyclonedx") || fmt.eq_ignore_ascii_case("cdx") {
+        generate_cyclonedx_sbom(&build)
+    } else {
+        generate_spdx_sbom(&build)
+    };
+    Ok(Json(doc))
+}
+
+async fn get_build_provenance(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let build = state
+        .builds
+        .read()
+        .await
+        .iter()
+        .find(|b| b.id == id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(generate_slsa_provenance(&build)))
+}
+
+#[derive(Deserialize, Default)]
+struct VerifyReproReq {
+    compare_build_id: Option<Uuid>,
+}
+
+async fn verify_build_repro(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: Option<Json<VerifyReproReq>>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let orig = state
+        .builds
+        .read()
+        .await
+        .iter()
+        .find(|b| b.id == id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "build not found" }))))?;
+
+    if let Some(cmp_id) = body.and_then(|b| b.0.compare_build_id) {
+        let other = state
+            .builds
+            .read()
+            .await
+            .iter()
+            .find(|b| b.id == cmp_id)
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "error": "comparison build not found" })),
+                )
+            })?;
+        let report = compare_builds(&orig, &other, state.store.as_ref()).await;
+        state.repro_reports.write().await.push(report.clone());
+        if let Some(db) = &state.db {
+            let _ = db.upsert_repro_report(&report).await;
+        }
+        return Ok((StatusCode::OK, Json(json!({ "report": report }))));
+    }
+
+    // Trigger a scratch verification rebuild and link it to original build.
+    let deps = orig
+        .manifest
+        .as_ref()
+        .map(|m| m.resolved_build_deps.clone())
+        .unwrap_or_default();
+    let rebuild = enqueue_build(
+        state.clone(),
+        EnqueueBuildParams {
+            target_name: orig.target_name,
+            package_name: orig.package_name,
+            nvr: format!("{}.repro", orig.nvr),
+            source_type: SourceType::Rebuild,
+            source_uri: orig.source_uri,
+            source_ref: orig.source_commit.unwrap_or(orig.source_ref),
+            arches: orig.arches,
+            build_deps: deps,
+            is_scratch: true,
+            actor: p.subject,
+        },
+    )
+    .await?;
+    state
+        .pending_repro_checks
+        .write()
+        .await
+        .insert(rebuild.id, orig.id);
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "status": "scheduled",
+            "build_id": orig.id,
+            "rebuild_id": rebuild.id,
+        })),
+    ))
+}
+
+async fn list_build_repro_reports(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Json<Vec<ReproReport>> {
+    let rows = state
+        .repro_reports
+        .read()
+        .await
+        .iter()
+        .filter(|r| r.build_id == id || r.rebuild_id == Some(id))
+        .cloned()
+        .collect();
+    Json(rows)
+}
+
 async fn list_env_images(State(state): State<AppState>) -> Json<Vec<EnvImageRecord>> {
     Json(state.env_images.read().await.clone())
 }
@@ -1585,6 +1760,7 @@ async fn upload_task_artifact(
 
     let mut arch = "aarch64".to_string();
     let mut filename = String::new();
+    let mut kind = String::new();
     let mut claimed_sha = None;
     let mut file_bytes: Option<Vec<u8>> = None;
 
@@ -1592,6 +1768,7 @@ async fn upload_task_artifact(
         match field.name().unwrap_or("") {
             "arch" => arch = field.text().await.unwrap_or_default(),
             "filename" => filename = field.text().await.unwrap_or_default(),
+            "kind" => kind = field.text().await.unwrap_or_default(),
             "sha256" => claimed_sha = Some(field.text().await.unwrap_or_default()),
             "file" => {
                 if filename.is_empty() {
@@ -1631,12 +1808,19 @@ async fn upload_task_artifact(
         )
     })?;
 
+    let resolved_kind = if !kind.is_empty() {
+        kind
+    } else {
+        classify_artifact_kind_hub(&safe_name).to_string()
+    };
+
     let mut builds = state.builds.write().await;
     if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
         b.artifacts.retain(|a| a.filename != safe_name);
         b.artifacts.push(BuildArtifactDto {
             filename: safe_name.clone(),
             arch,
+            kind: resolved_kind,
             size_bytes: bytes.len() as u64,
             sha256: actual_sha,
             signed: false,
@@ -1896,10 +2080,56 @@ async fn complete_task(
         }
     }
 
-    if let Some(db) = &state.db
-        && let Some(final_build) = state.builds.read().await.iter().find(|b| b.id == build_id).cloned()
-    {
-        let _ = db.upsert_build(&final_build).await;
+    let final_build = state
+        .builds
+        .read()
+        .await
+        .iter()
+        .find(|b| b.id == build_id)
+        .cloned();
+    if let Some(fb) = &final_build {
+        if let Some(db) = &state.db {
+            let _ = db.upsert_build(fb).await;
+        }
+        // Persist SPDX SBOM, CycloneDX SBOM, and SLSA v1.0 Provenance attestations.
+        if let Ok(bytes) = serde_json::to_vec_pretty(&generate_spdx_sbom(fb)) {
+            let _ = state
+                .store
+                .put_bytes(&format!("build-artifacts/{build_id}/sbom.spdx.json"), &bytes)
+                .await;
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&generate_cyclonedx_sbom(fb)) {
+            let _ = state
+                .store
+                .put_bytes(&format!("build-artifacts/{build_id}/sbom.cdx.json"), &bytes)
+                .await;
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&generate_slsa_provenance(fb)) {
+            let _ = state
+                .store
+                .put_bytes(
+                    &format!("build-artifacts/{build_id}/provenance.slsa.json"),
+                    &bytes,
+                )
+                .await;
+        }
+        // If this build is a verification rebuild, compute & persist ReproReport.
+        let orig_id = state.pending_repro_checks.write().await.remove(&build_id);
+        if let Some(orig_build_id) = orig_id
+            && let Some(orig_build) = state
+                .builds
+                .read()
+                .await
+                .iter()
+                .find(|b| b.id == orig_build_id)
+                .cloned()
+        {
+            let report = compare_builds(&orig_build, fb, state.store.as_ref()).await;
+            state.repro_reports.write().await.push(report.clone());
+            if let Some(db) = &state.db {
+                let _ = db.upsert_repro_report(&report).await;
+            }
+        }
     }
     state
         .append_log(build_id, "done", "system", "[done] build succeeded".into())

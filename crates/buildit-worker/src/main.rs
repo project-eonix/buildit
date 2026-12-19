@@ -7,8 +7,9 @@ use buildit_distro::load_profile_file;
 use buildit_runtime::DockerBuildKitRuntime;
 use buildit_storage::OciRegistryClient;
 use buildit_worker::{
-    PipelineExecutionRequest, build_pipeline_plan, clone_and_prepare_git_source,
-    collect_package_artifacts, extract_deps_sandboxed, run_build_pipeline, sha256_file,
+    PipelineExecutionRequest, build_pipeline_plan, classify_artifact_kind,
+    clone_and_prepare_git_source, collect_package_artifacts, extract_deps_sandboxed,
+    run_build_pipeline, sha256_file,
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -473,10 +474,12 @@ async fn execute_leased_task(
             .to_string();
         let bytes = tokio::fs::read(path).await?;
         let sha256 = sha256_file(path)?;
+        let kind = classify_artifact_kind(&filename);
         let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.clone());
         let form = reqwest::multipart::Form::new()
             .text("arch", task.arch.clone())
             .text("filename", filename.clone())
+            .text("kind", kind.to_string())
             .text("sha256", sha256.clone())
             .part("file", part);
         let mut up = client
