@@ -18,3 +18,5 @@
 *.log
 /tmp
 /.buildit-data
+/.buildit-worker-work
+/.buildit-worker-tmp

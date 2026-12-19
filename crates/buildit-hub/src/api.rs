@@ -240,11 +240,7 @@ async fn import_profile(
             Json(json!({ "error": e.to_string() })),
         )
     })?;
-    let dto = ProfileDto {
-        id: parsed.profile_key(),
-        raw_yaml: req.yaml,
-        profile: parsed,
-    };
+    let dto = ProfileDto::from_profile(req.yaml, parsed);
     if let Some(db) = &state.db {
         let _ = db
             .upsert_profile(&dto.id, &dto.profile, &dto.raw_yaml)

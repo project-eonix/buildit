@@ -137,12 +137,34 @@ pub struct AuditLogEntry {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ProfileDto {
     pub id: String,
     pub raw_yaml: String,
-    #[serde(flatten)]
+    pub version: String,
+    pub family: buildit_core::DistroFamily,
+    pub display_name: String,
+    pub arches: Vec<String>,
+    pub buildroot: buildit_core::BuildrootConfig,
+    pub repositories: Vec<buildit_core::RepositoryDef>,
+    #[serde(skip)]
     pub profile: DistroProfile,
+}
+
+impl ProfileDto {
+    pub fn from_profile(raw_yaml: String, profile: DistroProfile) -> Self {
+        Self {
+            id: profile.profile_key(),
+            raw_yaml,
+            version: profile.version.clone(),
+            family: profile.family,
+            display_name: profile.display_name.clone(),
+            arches: profile.arches.clone(),
+            buildroot: profile.buildroot.clone(),
+            repositories: profile.repositories.clone(),
+            profile,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -188,13 +210,8 @@ impl AppState {
         let loaded_profiles = load_profiles_dir(&profiles_dir).unwrap_or_default();
         let mut profile_dtos = Vec::new();
         for p in loaded_profiles {
-            let id = p.profile_key();
             let raw_yaml = serde_yaml::to_string(&p).unwrap_or_default();
-            profile_dtos.push(ProfileDto {
-                id,
-                raw_yaml,
-                profile: p,
-            });
+            profile_dtos.push(ProfileDto::from_profile(raw_yaml, p));
         }
 
         let tokens = Arc::new(RwLock::new(vec![bootstrap_admin_token(&admin_token)]));

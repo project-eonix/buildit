@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use buildit_core::{DistroProfile, RuntimeLogLine};
+use buildit_core::{ContainerRuntime, DistroProfile, ImageBuildSpec, RuntimeLogLine};
 use buildit_distro::load_profile_file;
 use buildit_runtime::DockerBuildKitRuntime;
 use buildit_storage::OciRegistryClient;
@@ -328,7 +328,7 @@ async fn execute_leased_task(
         }
     };
 
-    // Stage 0: Git clone + recipe prep + sandboxed dep extraction
+    // Stage 0: Git clone + recipe prep
     send_log(
         "prep",
         "system",
@@ -338,27 +338,6 @@ async fn execute_leased_task(
     let prep =
         clone_and_prepare_git_source(&task.source_uri, &task.source_ref, &profile, &job_dir)
             .await?;
-
-    let mut deps =
-        extract_deps_sandboxed(&sandbox_image_for(&profile), &prep.recipe_dir, &profile)
-            .await
-            .unwrap_or_default();
-    for d in &task.extra_deps {
-        if !deps.contains(d) {
-            deps.push(d.clone());
-        }
-    }
-    send_log(
-        "prep",
-        "system",
-        format!(
-            "[stage0] commit={} sha256={} deps={:?}",
-            prep.commit_sha.as_deref().unwrap_or("unknown"),
-            &prep.source_sha256[..16],
-            deps
-        ),
-    )
-    .await;
 
     // Stream Docker/BuildKit runtime logs to hub
     let (log_tx, mut log_rx) = mpsc::channel::<RuntimeLogLine>(256);
@@ -378,6 +357,68 @@ async fn execute_leased_task(
             let _ = req.send().await;
         }
     });
+
+    // Ensure L2 base image exists FIRST so Stage 0 sandboxed dep extraction always has
+    // distro tooling (e.g. `rpmspec` in Fedora L2, `sh`/`APKBUILD` in Alpine L2),
+    // even when minimal `bootstrap_image` lacks `rpm-build`.
+    let base_plan = build_pipeline_plan(
+        &profile,
+        &task.arch,
+        &task.repo_snapshot_id,
+        registry,
+        &[],
+        BTreeMap::new(),
+    )?;
+    let l2_ready = if oci.head_manifest(&base_plan.l2_image_ref).await.ok().flatten().is_some() {
+        if !runtime.image_exists_local(&base_plan.l2_image_ref).await.unwrap_or(false) {
+            runtime.pull_image(&base_plan.l2_image_ref).await?;
+        }
+        true
+    } else {
+        runtime.image_exists_local(&base_plan.l2_image_ref).await.unwrap_or(false)
+    };
+    if !l2_ready {
+        send_log(
+            "env",
+            "system",
+            format!("[cache] pre-building L2 base for Stage 0 sandbox: {}", base_plan.l2_image_ref),
+        )
+        .await;
+        let l2_ctx = job_dir.join("l2-pre-ctx");
+        tokio::fs::create_dir_all(&l2_ctx).await?;
+        runtime
+            .build_image(
+                ImageBuildSpec {
+                    tag: base_plan.l2_image_ref.clone(),
+                    context_dir: l2_ctx,
+                    dockerfile_content: base_plan.l2_dockerfile.clone(),
+                    platform: None,
+                },
+                Some(log_tx.clone()),
+            )
+            .await?;
+        runtime.push_image(&base_plan.l2_image_ref).await?;
+    }
+
+    // Stage 0 sandboxed dep extraction (NEVER swallow errors!)
+    let mut deps =
+        extract_deps_sandboxed(&base_plan.l2_image_ref, &prep.recipe_dir, &profile).await?;
+    for d in &task.extra_deps {
+        if !deps.contains(d) {
+            deps.push(d.clone());
+        }
+    }
+    send_log(
+        "prep",
+        "system",
+        format!(
+            "[stage0] commit={} sha256={} deps={:?}",
+            prep.commit_sha.as_deref().unwrap_or("unknown"),
+            &prep.source_sha256[..16],
+            deps
+        ),
+    )
+    .await;
 
     // Stage 1 + Stage 2: real L2/L1 cache + offline (--network=none) build
     let out_dir = job_dir.join("out");
@@ -400,7 +441,8 @@ async fn execute_leased_task(
         push_to_registry: true,
     };
 
-    let manifest = run_build_pipeline(&req, runtime, oci, Some(log_tx)).await?;
+    let mut manifest = run_build_pipeline(&req, runtime, oci, Some(log_tx)).await?;
+    manifest.l2_cache_hit = l2_ready;
     let _ = log_pump.await;
 
     // Upload built artifacts (.apk / .rpm / .src.rpm) to hub

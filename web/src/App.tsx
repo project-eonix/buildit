@@ -807,10 +807,11 @@ function ReposKeysView({
     <div className="space-y-6">
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {profiles.map((p) => {
+          const profileKey = p.id.includes(p.version) ? p.id : `${p.id}-${p.version}`;
           const snippet =
             p.family === "rpm"
-              ? `[buildit-${p.id}]\nname=buildit ${p.display_name}\nbaseurl=${window.location.origin}/repo/${p.id}/f44-stable/\nenabled=1\ngpgcheck=1\ngpgkey=${window.location.origin}/keys/dev-gpg-rpm.pub`
-              : `${window.location.origin}/repo/${p.id}/alpine-3.24-stable\n# TUNA upstream mirror:\nhttps://mirrors.tuna.tsinghua.edu.cn/alpine/v${p.version}/main`;
+              ? `[buildit-${profileKey}]\nname=buildit ${p.display_name}\nbaseurl=${window.location.origin}/repo/${profileKey}/f44-stable/\nenabled=1\ngpgcheck=1\ngpgkey=${window.location.origin}/keys/dev-gpg-rpm.pub`
+              : `${window.location.origin}/repo/${profileKey}/${profileKey}-stable\n# TUNA upstream mirror:\nhttps://mirrors.tuna.tsinghua.edu.cn/alpine/v${p.version}/main`;
           return (
             <div key={p.id} className="border border-gray-200 rounded-lg p-5 space-y-3 min-w-0">
               <div className="flex items-center justify-between gap-3">
