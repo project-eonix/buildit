@@ -167,15 +167,22 @@ LABEL org.buildit.layer="l2-base" \
     }
 
     fn build_package_plan(&self, ctx: &BuildContext, profile: &DistroProfile) -> ContainerStep {
+        // Real-world Fedora 44 offline build invariants (verified against rpm-build / dnf5):
+        // 1. /workspace/src is mounted read-only; build inside writable /tmp/rpmbuild.
+        // 2. Runs under unprivileged `mockbuild` user with network_enabled=false (`--network=none`).
         let cmd = format!(
-            "set -eu; mkdir -p /workspace/out /workspace/rpmbuild/{{BUILD,RPMS,SOURCES,SPECS,SRPMS}}; \
+            "set -eu; mkdir -p /workspace/out /tmp/rpmbuild/{{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}}; \
              cd /workspace/src; \
              if ls *.src.rpm >/dev/null 2>&1; then \
-               rpmbuild --define '_topdir /workspace/rpmbuild' --rebuild *.src.rpm; \
+               rpmbuild --define '_topdir /tmp/rpmbuild' --rebuild *.src.rpm; \
+             elif [ -d SPECS ] && [ -d SOURCES ]; then \
+               cp -a SOURCES/. /tmp/rpmbuild/SOURCES/; \
+               cp -a SPECS/. /tmp/rpmbuild/SPECS/; \
+               rpmbuild --define '_topdir /tmp/rpmbuild' -ba /tmp/rpmbuild/SPECS/*.spec; \
              else \
                {}; \
              fi; \
-             cp -a /workspace/rpmbuild/RPMS /workspace/rpmbuild/SRPMS /workspace/out/ 2>/dev/null || true",
+             cp -a /tmp/rpmbuild/RPMS /tmp/rpmbuild/SRPMS /workspace/out/ 2>/dev/null || true",
             profile.build.cmd
         );
         ContainerStep {
@@ -203,11 +210,12 @@ LABEL org.buildit.layer="l2-base" \
         let mut env = BTreeMap::new();
         env.insert("GNUPGHOME".into(), req.key_ref.clone());
         Some(RenderedCommand {
-            program: "sh".into(),
+            program: "bash".into(),
             args: vec![
-                "-c".into(),
+                "-lc".into(),
                 format!(
-                    "find {} -name '*.rpm' -exec rpmsign --addsign {{}} +",
+                    "set -eu; KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{{print $10; exit}}'); \
+                     find {} -name '*.rpm' -exec rpmsign --define \"_gpg_name $KEY_ID\" --define \"_gpg_sign_cmd_extra_args --pinentry-mode loopback --passphrase \\\"\\\"\" --addsign {{}} +",
                     Self::shell_escape(&req.artifacts_dir.to_string_lossy())
                 ),
             ],

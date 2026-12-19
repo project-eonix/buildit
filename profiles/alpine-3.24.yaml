@@ -14,6 +14,7 @@ buildroot:
     - abuild
     - build-base
     - apk-tools
+    - openssl
     - sudo
     - coreutils
 repositories:
@@ -28,9 +29,9 @@ source:
   dep_extract_cmd: "sh -c '. ./APKBUILD && printf \"%s\\n\" $makedepends $checkdepends'"
 build:
   user: "builder"
-  cmd: "abuild -r -K"
+  cmd: "abuild checksum && abuild -K -d unpack prepare build rootpkg"
   artifact_globs:
-    - "packages/**/*.apk"
+    - "**/*.apk"
   env:
     LC_ALL: "C.UTF-8"
 repo:

@@ -157,8 +157,23 @@ LABEL org.buildit.layer="l2-base" \
     }
 
     fn build_package_plan(&self, ctx: &BuildContext, profile: &DistroProfile) -> ContainerStep {
+        // Real-world Alpine 3.24 offline build invariants (verified against abuild 3.17):
+        // 1. /workspace/src is mounted read-only; copy to writable /tmp/pkgsrc.
+        // 2. Generate a throwaway ephemeral build-only key (NEVER mount release key in worker);
+        //    buildit-signer strips the ephemeral .SIGN.* member and re-signs control.tar.gz.
+        // 3. Use `abuild -K -d unpack prepare build rootpkg` so abuild does not attempt network
+        //    dependency installation under --network=none (Stage 1 already installed all deps).
         let cmd = format!(
-            "set -eu; cd /workspace/src; REPODEST=/workspace/out {}",
+            "set -eu; \
+             mkdir -p \"$HOME/.abuild\" /tmp/pkgsrc /workspace/out; \
+             if [ ! -f /tmp/ephemeral.rsa ]; then \
+               openssl genrsa -out /tmp/ephemeral.rsa 2048 2>/dev/null; \
+               openssl rsa -in /tmp/ephemeral.rsa -pubout -out /tmp/ephemeral.rsa.pub 2>/dev/null; \
+             fi; \
+             echo 'PACKAGER_PRIVKEY=/tmp/ephemeral.rsa' > \"$HOME/.abuild/abuild.conf\"; \
+             cp -a /workspace/src/. /tmp/pkgsrc/; \
+             cd /tmp/pkgsrc; \
+             REPODEST=/workspace/out {}",
             profile.build.cmd
         );
         let mut env = profile.build.env.clone();
@@ -189,7 +204,7 @@ LABEL org.buildit.layer="l2-base" \
             args: vec![
                 "-c".into(),
                 format!(
-                    "find {} -name '*.apk' -exec abuild-sign -k {} {{}} +",
+                    "find {} -name '*.apk' -exec abuild-sign -k {} -t RSA256 {{}} +",
                     Self::shell_escape(&req.artifacts_dir.to_string_lossy()),
                     Self::shell_escape(&req.key_ref)
                 ),

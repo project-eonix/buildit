@@ -7,7 +7,7 @@ arches:
   - aarch64
 buildroot:
   mode: repo-scratch
-  bootstrap_image: "quay.io/fedora/fedora:44"
+  bootstrap_image: "docker.io/library/fedora:44"
   base_image_digests: {}
   base_packages:
     - fedora-release

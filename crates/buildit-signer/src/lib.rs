@@ -1,6 +1,10 @@
 //! Isolated signing (GPG for RPM, abuild RSA for APK) and repository indexing.
 
+pub mod apk;
+
 use std::path::Path;
+
+pub use apk::{ApkSplitError, SplitApk, split_apk_for_resign};
 
 use buildit_core::{
     DistroDriver, DistroProfile, RepoIndexRequest, SignAlgo, SignRequest,
