@@ -1,6 +1,7 @@
 mod api;
 mod auth;
 mod db;
+mod orchestration;
 mod repro;
 mod state;
 mod supply_chain;

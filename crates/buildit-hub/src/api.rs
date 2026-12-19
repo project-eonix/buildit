@@ -26,6 +26,10 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::auth::hash_token;
+use crate::orchestration::{
+    ChainBuildRecord, ChainNodeRecord, ChainNodeSpec, MassRebuildRecord, MassRebuildWave,
+    advance_chain_on_build_finish, validate_chain_dag,
+};
 use crate::repro::{ReproReport, compare_builds};
 use crate::state::{
     ApiTokenRecord, AppState, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord,
@@ -58,6 +62,24 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/tags/{tag}/promote", post(promote_build))
         .route("/api/v1/targets", get(list_targets).post(create_target))
+        // Side-tags
+        .route("/api/v1/side-tags", get(list_side_tags).post(create_side_tag))
+        .route("/api/v1/side-tags/{name}", delete(delete_side_tag))
+        .route("/api/v1/side-tags/{name}/merge", post(merge_side_tag))
+        // Chain builds (DAG)
+        .route("/api/v1/chains", get(list_chains).post(create_chain))
+        .route("/api/v1/chains/{id}", get(get_chain))
+        .route("/api/v1/chains/{id}/cancel", post(cancel_chain))
+        // Mass rebuilds
+        .route(
+            "/api/v1/mass-rebuilds",
+            get(list_mass_rebuilds).post(create_mass_rebuild),
+        )
+        .route("/api/v1/mass-rebuilds/{id}", get(get_mass_rebuild))
+        .route(
+            "/api/v1/mass-rebuilds/{id}/cancel",
+            post(cancel_mass_rebuild),
+        )
         // First-class packages
         .route("/api/v1/packages", get(list_packages).post(create_package))
         .route("/api/v1/packages/{name}", get(get_package))
@@ -524,6 +546,10 @@ async fn create_tag(
         parent_tags: req.parent_tags,
         locked: false,
         description: req.description,
+        is_side_tag: false,
+        base_tag: None,
+        merged_at: None,
+        archived: false,
     };
     state.tags.write().await.push(tag.clone());
     if let Some(db) = &state.db {
@@ -2134,6 +2160,7 @@ async fn complete_task(
     state
         .append_log(build_id, "done", "system", "[done] build succeeded".into())
         .await;
+    on_build_terminal(state.clone(), build_id, true).await;
     Ok(Json(json!({ "status": "ok", "build_id": build_id })))
 }
 
@@ -2182,6 +2209,7 @@ async fn fail_task(
             let _ = db.upsert_build(fb).await;
         }
     }
+    on_build_terminal(state.clone(), build_id, false).await;
     StatusCode::NO_CONTENT
 }
 
@@ -2333,6 +2361,821 @@ async fn serve_repo_file(
         bytes,
     )
         .into_response())
+}
+
+// ---- Side-Tags ----
+
+async fn list_side_tags(State(state): State<AppState>) -> Json<Vec<serde_json::Value>> {
+    let tags = state.tags.read().await;
+    let builds = state.builds.read().await;
+    let out = tags
+        .iter()
+        .filter(|t| t.is_side_tag)
+        .map(|t| {
+            let tag_builds: Vec<&BuildRecord> =
+                builds.iter().filter(|b| b.tags.contains(&t.name)).collect();
+            json!({
+                "id": t.id,
+                "name": t.name,
+                "distro_profile_id": t.distro_profile_id,
+                "base_tag": t.base_tag,
+                "parent_tags": t.parent_tags,
+                "locked": t.locked,
+                "archived": t.archived,
+                "merged_at": t.merged_at,
+                "description": t.description,
+                "build_count": tag_builds.len(),
+                "succeeded_count": tag_builds.iter().filter(|b| b.state == BuildState::Succeeded).count(),
+            })
+        })
+        .collect();
+    Json(out)
+}
+
+#[derive(Deserialize)]
+struct CreateSideTagReq {
+    base_tag: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: String,
+}
+
+async fn create_side_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateSideTagReq>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let base = state
+        .tags
+        .read()
+        .await
+        .iter()
+        .find(|t| t.name == req.base_tag)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("base tag '{}' not found", req.base_tag) })),
+            )
+        })?;
+
+    let side_name = req.name.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
+        let short = &Uuid::new_v4().simple().to_string()[..8];
+        format!("{}-side-{short}", base.name)
+    });
+    if state.tags.read().await.iter().any(|t| t.name == side_name) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": format!("tag '{side_name}' already exists") })),
+        ));
+    }
+
+    let side_tag = TagRecord {
+        id: Uuid::new_v4(),
+        name: side_name.clone(),
+        distro_profile_id: base.distro_profile_id.clone(),
+        parent_tags: vec![base.name.clone()],
+        locked: false,
+        description: if req.description.is_empty() {
+            format!("Side-tag branched from {}", base.name)
+        } else {
+            req.description
+        },
+        is_side_tag: true,
+        base_tag: Some(base.name.clone()),
+        merged_at: None,
+        archived: false,
+    };
+    let target_arches = state
+        .profiles
+        .read()
+        .await
+        .iter()
+        .find(|pr| pr.id == base.distro_profile_id)
+        .map(|pr| pr.arches.clone())
+        .unwrap_or_else(|| vec!["aarch64".into(), "x86_64".into()]);
+    let side_target = TargetRecord {
+        id: Uuid::new_v4(),
+        name: side_name.clone(),
+        distro_profile_id: base.distro_profile_id.clone(),
+        build_tag: side_name.clone(),
+        dest_tag: side_name.clone(),
+        enabled_arches: target_arches,
+    };
+
+    state.tags.write().await.push(side_tag.clone());
+    state.targets.write().await.push(side_target.clone());
+    if let Some(db) = &state.db {
+        let _ = db.upsert_tag(&side_tag).await;
+        let _ = db.upsert_target(&side_target).await;
+    }
+    state
+        .record_audit(&p.subject, "create_side_tag", "side_tag", &side_name)
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "tag": side_tag, "target": side_target })),
+    ))
+}
+
+async fn merge_side_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let side = state
+        .tags
+        .read()
+        .await
+        .iter()
+        .find(|t| t.name == name && t.is_side_tag)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("side-tag '{name}' not found") })),
+            )
+        })?;
+    if side.archived {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("side-tag '{name}' is already merged/archived") })),
+        ));
+    }
+    let dest_tag = side
+        .base_tag
+        .clone()
+        .or_else(|| side.parent_tags.first().cloned())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "side-tag has no base tag to merge into" })),
+            )
+        })?;
+
+    // Collect all succeeded non-scratch builds in this side-tag.
+    let to_merge: Vec<BuildRecord> = state
+        .builds
+        .read()
+        .await
+        .iter()
+        .filter(|b| !b.is_scratch && b.state == BuildState::Succeeded && b.tags.contains(&name))
+        .cloned()
+        .collect();
+
+    // Re-index all merged artifacts into dest_tag in a single batch if present.
+    let mut new_index_sha = None;
+    if !to_merge.is_empty()
+        && let Some(profile_dto) = state
+            .profiles
+            .read()
+            .await
+            .iter()
+            .find(|pr| pr.id == side.distro_profile_id)
+            .cloned()
+    {
+        let mut all_paths = Vec::new();
+        for b in &to_merge {
+            let paths = stage_artifacts_for_signing(&state, b.id, &b.artifacts).await;
+            all_paths.extend(paths);
+        }
+        if !all_paths.is_empty() {
+            let repo_root = state
+                .cfg
+                .data_dir
+                .join("repo")
+                .join(&side.distro_profile_id)
+                .join(&dest_tag);
+            let arch = to_merge[0]
+                .arches
+                .first()
+                .map(String::as_str)
+                .unwrap_or("aarch64");
+            if let Ok(res) =
+                sign_and_index_for_profile(&state, &profile_dto, &all_paths, &repo_root, arch).await
+            {
+                let prefix = format!("repo/{}/{dest_tag}", side.distro_profile_id);
+                sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
+                new_index_sha = Some(res.index_sha256);
+            }
+        }
+    }
+
+    let mut merged_ids = Vec::new();
+    {
+        let mut builds = state.builds.write().await;
+        for b in builds.iter_mut() {
+            if !b.is_scratch && b.state == BuildState::Succeeded && b.tags.contains(&name) {
+                if !b.tags.contains(&dest_tag) {
+                    b.tags.push(dest_tag.clone());
+                }
+                if let Some(sha) = &new_index_sha {
+                    b.repo_index_sha256 = Some(sha.clone());
+                }
+                merged_ids.push(b.id);
+                if let Some(db) = &state.db {
+                    let _ = db.upsert_build(b).await;
+                }
+            }
+        }
+    }
+
+    let updated_tag = {
+        let mut tags = state.tags.write().await;
+        if let Some(t) = tags.iter_mut().find(|t| t.name == name) {
+            t.merged_at = Some(Utc::now());
+            t.archived = true;
+            t.locked = true;
+            Some(t.clone())
+        } else {
+            None
+        }
+    };
+    if let (Some(db), Some(t)) = (&state.db, &updated_tag) {
+        let _ = db.upsert_tag(t).await;
+    }
+    state
+        .record_audit(
+            &p.subject,
+            "merge_side_tag",
+            "side_tag",
+            &format!("{name}->{dest_tag}"),
+        )
+        .await;
+
+    Ok(Json(json!({
+        "side_tag": name,
+        "merged_into": dest_tag,
+        "merged_build_count": merged_ids.len(),
+        "merged_build_ids": merged_ids,
+        "repo_index_sha256": new_index_sha,
+    })))
+}
+
+async fn delete_side_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let updated = {
+        let mut tags = state.tags.write().await;
+        let Some(t) = tags.iter_mut().find(|t| t.name == name && t.is_side_tag) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("side-tag '{name}' not found") })),
+            ));
+        };
+        t.archived = true;
+        t.locked = true;
+        t.clone()
+    };
+    if let Some(db) = &state.db {
+        let _ = db.upsert_tag(&updated).await;
+    }
+    state
+        .record_audit(&p.subject, "archive_side_tag", "side_tag", &name)
+        .await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- Chain Build / DAG ----
+
+async fn list_chains(State(state): State<AppState>) -> Json<Vec<ChainBuildRecord>> {
+    Json(state.chain_builds.read().await.clone())
+}
+
+async fn get_chain(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ChainBuildRecord>, StatusCode> {
+    state
+        .chain_builds
+        .read()
+        .await
+        .iter()
+        .find(|c| c.id == id)
+        .cloned()
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+#[derive(Deserialize)]
+struct CreateChainReq {
+    name: String,
+    target_name: String,
+    #[serde(default)]
+    continue_on_error: bool,
+    nodes: Vec<ChainNodeSpec>,
+}
+
+async fn create_chain(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateChainReq>,
+) -> Result<(StatusCode, Json<serde_json::Value>), (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let waves = validate_chain_dag(&req.nodes).map_err(|e| {
+        (StatusCode::BAD_REQUEST, Json(json!({ "error": e })))
+    })?;
+    if !state
+        .targets
+        .read()
+        .await
+        .iter()
+        .any(|t| t.name == req.target_name)
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("target '{}' not found", req.target_name) })),
+        ));
+    }
+
+    let mut nodes: Vec<ChainNodeRecord> = req
+        .nodes
+        .into_iter()
+        .map(|n| ChainNodeRecord {
+            key: n.key,
+            package_name: n.package_name,
+            nvr: n.nvr,
+            source_uri: n.source_uri,
+            source_ref: n.source_ref,
+            arches: n.arches,
+            build_deps: n.build_deps,
+            depends_on: n.depends_on,
+            build_id: None,
+            state: "pending".into(),
+        })
+        .collect();
+
+    // Enqueue root wave (nodes with no dependencies) immediately.
+    for node in &mut nodes {
+        if node.depends_on.is_empty() {
+            let rec = enqueue_build(
+                state.clone(),
+                EnqueueBuildParams {
+                    target_name: req.target_name.clone(),
+                    package_name: node.package_name.clone(),
+                    nvr: node.nvr.clone(),
+                    source_type: SourceType::Git,
+                    source_uri: node.source_uri.clone(),
+                    source_ref: node.source_ref.clone(),
+                    arches: node.arches.clone(),
+                    build_deps: node.build_deps.clone(),
+                    is_scratch: false,
+                    actor: p.subject.clone(),
+                },
+            )
+            .await?;
+            node.build_id = Some(rec.id);
+            node.state = "queued".into();
+        }
+    }
+
+    let chain = ChainBuildRecord {
+        id: Uuid::new_v4(),
+        name: req.name,
+        target_name: req.target_name,
+        state: "running".into(),
+        continue_on_error: req.continue_on_error,
+        nodes,
+        created_by: p.subject.clone(),
+        created_at: Utc::now(),
+        finished_at: None,
+    };
+    state.chain_builds.write().await.push(chain.clone());
+    if let Some(db) = &state.db {
+        let _ = db.upsert_chain_build(&chain).await;
+    }
+    state
+        .record_audit(&p.subject, "create_chain", "chain_build", &chain.id.to_string())
+        .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "chain": chain, "waves": waves })),
+    ))
+}
+
+async fn cancel_chain(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ChainBuildRecord>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let updated = {
+        let mut chains = state.chain_builds.write().await;
+        let Some(c) = chains.iter_mut().find(|c| c.id == id) else {
+            return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "chain not found" }))));
+        };
+        if c.state == "running" {
+            c.state = "canceled".into();
+            c.finished_at = Some(Utc::now());
+            for n in &mut c.nodes {
+                if n.state == "pending" || n.state == "queued" {
+                    n.state = "canceled".into();
+                }
+            }
+        }
+        c.clone()
+    };
+    if let Some(db) = &state.db {
+        let _ = db.upsert_chain_build(&updated).await;
+    }
+    state
+        .record_audit(&p.subject, "cancel_chain", "chain_build", &id.to_string())
+        .await;
+    Ok(Json(updated))
+}
+
+// ---- Mass Rebuild ----
+
+async fn list_mass_rebuilds(State(state): State<AppState>) -> Json<Vec<MassRebuildRecord>> {
+    Json(state.mass_rebuilds.read().await.clone())
+}
+
+async fn get_mass_rebuild(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<MassRebuildRecord>, StatusCode> {
+    state
+        .mass_rebuilds
+        .read()
+        .await
+        .iter()
+        .find(|m| m.id == id)
+        .cloned()
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+#[derive(Deserialize)]
+struct CreateMassRebuildReq {
+    name: String,
+    target_name: String,
+    #[serde(default)]
+    packages: Vec<String>,
+    #[serde(default = "default_wave_size")]
+    wave_size: usize,
+    #[serde(default)]
+    use_side_tag: bool,
+    #[serde(default = "default_rebuild_suffix")]
+    nvr_suffix: String,
+}
+fn default_wave_size() -> usize {
+    4
+}
+fn default_rebuild_suffix() -> String {
+    "mass1".into()
+}
+
+async fn create_mass_rebuild(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateMassRebuildReq>,
+) -> Result<(StatusCode, Json<MassRebuildRecord>), (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let target = state
+        .targets
+        .read()
+        .await
+        .iter()
+        .find(|t| t.name == req.target_name)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("target '{}' not found", req.target_name) })),
+            )
+        })?;
+
+    // Discover packages from request or from tag_packages allowlist for target.dest_tag.
+    let pkg_names: Vec<String> = if !req.packages.is_empty() {
+        req.packages
+    } else {
+        state
+            .tag_packages
+            .read()
+            .await
+            .iter()
+            .filter(|tp| !tp.blocked && (tp.tag_name == target.dest_tag || tp.tag_name == target.build_tag))
+            .map(|tp| tp.package_name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    if pkg_names.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "no packages found for mass rebuild" })),
+        ));
+    }
+
+    // Optionally create an isolated side-tag for this mass rebuild.
+    let (effective_target, side_tag_name) = if req.use_side_tag {
+        let short = &Uuid::new_v4().simple().to_string()[..6];
+        let st_name = format!("{}-mass-{short}", target.dest_tag);
+        let st = TagRecord {
+            id: Uuid::new_v4(),
+            name: st_name.clone(),
+            distro_profile_id: target.distro_profile_id.clone(),
+            parent_tags: vec![target.dest_tag.clone()],
+            locked: false,
+            description: format!("Mass rebuild side-tag for {}", req.name),
+            is_side_tag: true,
+            base_tag: Some(target.dest_tag.clone()),
+            merged_at: None,
+            archived: false,
+        };
+        let st_target = TargetRecord {
+            id: Uuid::new_v4(),
+            name: st_name.clone(),
+            distro_profile_id: target.distro_profile_id.clone(),
+            build_tag: st_name.clone(),
+            dest_tag: st_name.clone(),
+            enabled_arches: target.enabled_arches.clone(),
+        };
+        state.tags.write().await.push(st.clone());
+        state.targets.write().await.push(st_target.clone());
+        if let Some(db) = &state.db {
+            let _ = db.upsert_tag(&st).await;
+            let _ = db.upsert_target(&st_target).await;
+        }
+        (st_name.clone(), Some(st_name))
+    } else {
+        (target.name.clone(), None)
+    };
+
+    let chunk_size = req.wave_size.max(1);
+    let mut waves = Vec::new();
+    for (idx, chunk) in pkg_names.chunks(chunk_size).enumerate() {
+        waves.push(MassRebuildWave {
+            wave_index: idx,
+            packages: chunk.to_vec(),
+            build_ids: Vec::new(),
+            state: "pending".into(),
+        });
+    }
+
+    // Enqueue Wave 0 immediately.
+    if let Some(first_wave) = waves.first_mut() {
+        first_wave.state = "running".into();
+        let all_pkgs = state.packages.read().await.clone();
+        for pkg_name in &first_wave.packages {
+            let pkg_meta = all_pkgs.iter().find(|x| &x.name == pkg_name);
+            let source_uri = pkg_meta
+                .map(|x| x.upstream_repo_url.clone())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| format!("https://git.example.com/org/{pkg_name}.git"));
+            let source_ref = pkg_meta
+                .map(|x| x.default_ref.clone())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "main".into());
+            let rec = enqueue_build(
+                state.clone(),
+                EnqueueBuildParams {
+                    target_name: effective_target.clone(),
+                    package_name: pkg_name.clone(),
+                    nvr: format!("{pkg_name}-0.1.0-{}", req.nvr_suffix),
+                    source_type: SourceType::Rebuild,
+                    source_uri,
+                    source_ref,
+                    arches: vec![],
+                    build_deps: vec![],
+                    is_scratch: true,
+                    actor: p.subject.clone(),
+                },
+            )
+            .await?;
+            first_wave.build_ids.push(rec.id);
+        }
+    }
+
+    let mr = MassRebuildRecord {
+        id: Uuid::new_v4(),
+        name: req.name,
+        target_name: effective_target,
+        side_tag: side_tag_name,
+        state: "running".into(),
+        waves,
+        total_packages: pkg_names.len(),
+        succeeded_packages: 0,
+        failed_packages: 0,
+        created_by: p.subject.clone(),
+        created_at: Utc::now(),
+        finished_at: None,
+    };
+    state.mass_rebuilds.write().await.push(mr.clone());
+    if let Some(db) = &state.db {
+        let _ = db.upsert_mass_rebuild(&mr).await;
+    }
+    state
+        .record_audit(&p.subject, "create_mass_rebuild", "mass_rebuild", &mr.id.to_string())
+        .await;
+    Ok((StatusCode::CREATED, Json(mr)))
+}
+
+async fn cancel_mass_rebuild(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<Json<MassRebuildRecord>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let updated = {
+        let mut mrs = state.mass_rebuilds.write().await;
+        let Some(m) = mrs.iter_mut().find(|m| m.id == id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "mass rebuild not found" })),
+            ));
+        };
+        if m.state == "running" {
+            m.state = "canceled".into();
+            m.finished_at = Some(Utc::now());
+            for w in &mut m.waves {
+                if w.state == "pending" || w.state == "running" {
+                    w.state = "canceled".into();
+                }
+            }
+        }
+        m.clone()
+    };
+    if let Some(db) = &state.db {
+        let _ = db.upsert_mass_rebuild(&updated).await;
+    }
+    state
+        .record_audit(&p.subject, "cancel_mass_rebuild", "mass_rebuild", &id.to_string())
+        .await;
+    Ok(Json(updated))
+}
+
+/// Called whenever a build transitions to Succeeded or Failed to advance
+/// any parent Chain Build DAGs or Mass Rebuild waves.
+async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
+    // 1. Advance Chain Builds
+    let to_enqueue: Vec<(Uuid, usize, String, ChainNodeRecord, String)> = {
+        let mut chains = state.chain_builds.write().await;
+        let mut ready_items = Vec::new();
+        for c in chains.iter_mut() {
+            let ready_indices = advance_chain_on_build_finish(c, build_id, succeeded);
+            for idx in ready_indices {
+                ready_items.push((
+                    c.id,
+                    idx,
+                    c.target_name.clone(),
+                    c.nodes[idx].clone(),
+                    c.created_by.clone(),
+                ));
+            }
+        }
+        ready_items
+    };
+
+    for (chain_id, node_idx, target_name, node, actor) in to_enqueue {
+        if let Ok(rec) = enqueue_build(
+            state.clone(),
+            EnqueueBuildParams {
+                target_name,
+                package_name: node.package_name,
+                nvr: node.nvr,
+                source_type: SourceType::Git,
+                source_uri: node.source_uri,
+                source_ref: node.source_ref,
+                arches: node.arches,
+                build_deps: node.build_deps,
+                is_scratch: false,
+                actor,
+            },
+        )
+        .await
+        {
+            let mut chains = state.chain_builds.write().await;
+            if let Some(c) = chains.iter_mut().find(|c| c.id == chain_id) {
+                c.nodes[node_idx].build_id = Some(rec.id);
+                c.nodes[node_idx].state = "queued".into();
+            }
+        }
+    }
+    if let Some(db) = &state.db {
+        let chains = state.chain_builds.read().await.clone();
+        for c in &chains {
+            if c.nodes.iter().any(|n| n.build_id == Some(build_id)) {
+                let _ = db.upsert_chain_build(c).await;
+            }
+        }
+    }
+
+    // 2. Advance Mass Rebuilds
+    let builds_snapshot = state.builds.read().await.clone();
+    let next_wave_jobs: Vec<(Uuid, usize, String, Vec<String>, String)> = {
+        let mut mrs = state.mass_rebuilds.write().await;
+        let mut jobs = Vec::new();
+        for m in mrs.iter_mut() {
+            if m.state != "running" {
+                continue;
+            }
+            let touches = m.waves.iter().any(|w| w.build_ids.contains(&build_id));
+            if !touches {
+                continue;
+            }
+            if succeeded {
+                m.succeeded_packages += 1;
+            } else {
+                m.failed_packages += 1;
+            }
+            let wave_count = m.waves.len();
+            let mut next_to_start = None;
+            for (idx, w) in m.waves.iter_mut().enumerate() {
+                if w.state == "running" {
+                    let all_done = w.build_ids.iter().all(|bid| {
+                        builds_snapshot
+                            .iter()
+                            .find(|b| b.id == *bid)
+                            .is_some_and(|b| b.state.is_terminal())
+                    });
+                    if all_done {
+                        let any_fail = w.build_ids.iter().any(|bid| {
+                            builds_snapshot
+                                .iter()
+                                .find(|b| b.id == *bid)
+                                .is_some_and(|b| b.state == BuildState::Failed)
+                        });
+                        w.state = if any_fail { "failed".into() } else { "succeeded".into() };
+                        if idx + 1 < wave_count {
+                            next_to_start = Some(idx + 1);
+                        }
+                    }
+                }
+            }
+            if let Some(next_idx) = next_to_start {
+                m.waves[next_idx].state = "running".into();
+                jobs.push((
+                    m.id,
+                    next_idx,
+                    m.target_name.clone(),
+                    m.waves[next_idx].packages.clone(),
+                    m.created_by.clone(),
+                ));
+            } else if m.waves.iter().all(|w| w.state != "pending" && w.state != "running") {
+                m.state = if m.failed_packages > 0 {
+                    "failed".into()
+                } else {
+                    "succeeded".into()
+                };
+                m.finished_at = Some(Utc::now());
+            }
+        }
+        jobs
+    };
+
+    for (mr_id, wave_idx, target_name, pkgs, actor) in next_wave_jobs {
+        let all_pkgs = state.packages.read().await.clone();
+        let mut new_ids = Vec::new();
+        for pkg_name in pkgs {
+            let pkg_meta = all_pkgs.iter().find(|x| x.name == pkg_name);
+            let source_uri = pkg_meta
+                .map(|x| x.upstream_repo_url.clone())
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| format!("https://git.example.com/org/{pkg_name}.git"));
+            let source_ref = pkg_meta
+                .map(|x| x.default_ref.clone())
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| "main".into());
+            if let Ok(rec) = enqueue_build(
+                state.clone(),
+                EnqueueBuildParams {
+                    target_name: target_name.clone(),
+                    package_name: pkg_name.clone(),
+                    nvr: format!("{pkg_name}-0.1.0-mass-w{wave_idx}"),
+                    source_type: SourceType::Rebuild,
+                    source_uri,
+                    source_ref,
+                    arches: vec![],
+                    build_deps: vec![],
+                    is_scratch: true,
+                    actor: actor.clone(),
+                },
+            )
+            .await
+            {
+                new_ids.push(rec.id);
+            }
+        }
+        let mut mrs = state.mass_rebuilds.write().await;
+        if let Some(m) = mrs.iter_mut().find(|m| m.id == mr_id) {
+            m.waves[wave_idx].build_ids = new_ids;
+        }
+    }
+    if let Some(db) = &state.db {
+        let mrs = state.mass_rebuilds.read().await.clone();
+        for m in &mrs {
+            if m.waves.iter().any(|w| w.build_ids.contains(&build_id)) {
+                let _ = db.upsert_mass_rebuild(m).await;
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]

@@ -14,6 +14,9 @@ use sqlx::{PgPool, Row};
 use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::orchestration::{
+    ChainBuildRecord, ChainNodeRecord, MassRebuildRecord, MassRebuildWave,
+};
 use crate::repro::{ArtifactReproDiff, ReproReport};
 use crate::state::{
     AuditLogEntry, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord, ProfileDto,
@@ -155,12 +158,16 @@ impl Db {
     pub async fn upsert_tag(&self, tag: &TagRecord) -> Result<(), sqlx::Error> {
         sqlx::query(
             r#"
-            INSERT INTO tags (id, name, distro_profile_id, locked, description, is_side_tag, base_tag, archived)
-            VALUES ($1, $2, $3, $4, $5, false, NULL, false)
+            INSERT INTO tags (id, name, distro_profile_id, locked, description, is_side_tag, base_tag, merged_at, archived)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
             ON CONFLICT (name) DO UPDATE SET
                 distro_profile_id = EXCLUDED.distro_profile_id,
                 locked = EXCLUDED.locked,
-                description = EXCLUDED.description
+                description = EXCLUDED.description,
+                is_side_tag = EXCLUDED.is_side_tag,
+                base_tag = EXCLUDED.base_tag,
+                merged_at = EXCLUDED.merged_at,
+                archived = EXCLUDED.archived
             "#,
         )
         .bind(tag.id)
@@ -168,6 +175,10 @@ impl Db {
         .bind(&tag.distro_profile_id)
         .bind(tag.locked)
         .bind(&tag.description)
+        .bind(tag.is_side_tag)
+        .bind(&tag.base_tag)
+        .bind(tag.merged_at)
+        .bind(tag.archived)
         .execute(&self.pool)
         .await?;
 
@@ -521,6 +532,7 @@ impl Db {
         let rows = sqlx::query(
             r#"
             SELECT t.id, t.name, t.distro_profile_id, t.locked, t.description,
+                   t.is_side_tag, t.base_tag, t.merged_at, t.archived,
                    COALESCE(
                        ARRAY(
                            SELECT pt.name
@@ -546,6 +558,10 @@ impl Db {
                 parent_tags: r.get("parent_tags"),
                 locked: r.get("locked"),
                 description: r.get("description"),
+                is_side_tag: r.get("is_side_tag"),
+                base_tag: r.get("base_tag"),
+                merged_at: r.get("merged_at"),
+                archived: r.get("archived"),
             })
             .collect())
     }
@@ -851,6 +867,114 @@ impl Db {
             .collect())
     }
 
+    pub async fn upsert_chain_build(&self, c: &ChainBuildRecord) -> Result<(), sqlx::Error> {
+        let nodes_json = serde_json::to_value(&c.nodes).unwrap_or_else(|_| serde_json::json!([]));
+        sqlx::query(
+            r#"
+            INSERT INTO chain_builds (id, name, target_name, state, continue_on_error, nodes_json, created_by, created_at, finished_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (id) DO UPDATE SET
+                state = EXCLUDED.state,
+                nodes_json = EXCLUDED.nodes_json,
+                finished_at = EXCLUDED.finished_at
+            "#,
+        )
+        .bind(c.id)
+        .bind(&c.name)
+        .bind(&c.target_name)
+        .bind(&c.state)
+        .bind(c.continue_on_error)
+        .bind(nodes_json)
+        .bind(&c.created_by)
+        .bind(c.created_at)
+        .bind(c.finished_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_chain_builds(&self) -> Result<Vec<ChainBuildRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, name, target_name, state, continue_on_error, nodes_json, created_by, created_at, finished_at FROM chain_builds ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let val: serde_json::Value = r.get("nodes_json");
+                let nodes: Vec<ChainNodeRecord> = serde_json::from_value(val).unwrap_or_default();
+                ChainBuildRecord {
+                    id: r.get("id"),
+                    name: r.get("name"),
+                    target_name: r.get("target_name"),
+                    state: r.get("state"),
+                    continue_on_error: r.get("continue_on_error"),
+                    nodes,
+                    created_by: r.get("created_by"),
+                    created_at: r.get("created_at"),
+                    finished_at: r.get("finished_at"),
+                }
+            })
+            .collect())
+    }
+
+    pub async fn upsert_mass_rebuild(&self, m: &MassRebuildRecord) -> Result<(), sqlx::Error> {
+        let waves_json = serde_json::to_value(&m.waves).unwrap_or_else(|_| serde_json::json!([]));
+        sqlx::query(
+            r#"
+            INSERT INTO mass_rebuilds (id, name, target_name, side_tag, state, waves_json, created_by, created_at, finished_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (id) DO UPDATE SET
+                state = EXCLUDED.state,
+                waves_json = EXCLUDED.waves_json,
+                finished_at = EXCLUDED.finished_at
+            "#,
+        )
+        .bind(m.id)
+        .bind(&m.name)
+        .bind(&m.target_name)
+        .bind(&m.side_tag)
+        .bind(&m.state)
+        .bind(waves_json)
+        .bind(&m.created_by)
+        .bind(m.created_at)
+        .bind(m.finished_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_mass_rebuilds(&self) -> Result<Vec<MassRebuildRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, name, target_name, side_tag, state, waves_json, created_by, created_at, finished_at FROM mass_rebuilds ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let val: serde_json::Value = r.get("waves_json");
+                let waves: Vec<MassRebuildWave> = serde_json::from_value(val).unwrap_or_default();
+                let total_packages: usize = waves.iter().map(|w| w.packages.len()).sum();
+                MassRebuildRecord {
+                    id: r.get("id"),
+                    name: r.get("name"),
+                    target_name: r.get("target_name"),
+                    side_tag: r.get("side_tag"),
+                    state: r.get("state"),
+                    waves,
+                    total_packages,
+                    succeeded_packages: 0,
+                    failed_packages: 0,
+                    created_by: r.get("created_by"),
+                    created_at: r.get("created_at"),
+                    finished_at: r.get("finished_at"),
+                }
+            })
+            .collect())
+    }
+
     pub async fn load_audit_logs(&self) -> Result<Vec<AuditLogEntry>, sqlx::Error> {
         let rows = sqlx::query(
             "SELECT id, actor, action, resource_type, resource_id, created_at FROM audit_logs ORDER BY id ASC LIMIT 500",
@@ -899,8 +1023,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::repro::{ArtifactReproDiff, ReproReport};
-use crate::state::{AppState, HubConfig};
+    use crate::state::{AppState, HubConfig};
 
     #[tokio::test]
     async fn postgres_full_entity_hydration_round_trip() {

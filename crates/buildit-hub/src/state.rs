@@ -15,6 +15,7 @@ use uuid::Uuid;
 
 use crate::auth::{ApiTokenAuthProvider, AuthChain, bootstrap_admin_token};
 use crate::db::Db;
+use crate::orchestration::{ChainBuildRecord, MassRebuildRecord};
 use crate::repro::ReproReport;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +38,14 @@ pub struct TagRecord {
     pub parent_tags: Vec<String>,
     pub locked: bool,
     pub description: String,
+    #[serde(default)]
+    pub is_side_tag: bool,
+    #[serde(default)]
+    pub base_tag: Option<String>,
+    #[serde(default)]
+    pub merged_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -239,6 +248,8 @@ pub struct AppState {
     pub repro_reports: Arc<RwLock<Vec<ReproReport>>>,
     /// Maps verification rebuild_id -> original build_id.
     pub pending_repro_checks: Arc<RwLock<HashMap<Uuid, Uuid>>>,
+    pub chain_builds: Arc<RwLock<Vec<ChainBuildRecord>>>,
+    pub mass_rebuilds: Arc<RwLock<Vec<MassRebuildRecord>>>,
     pub logs: Arc<RwLock<HashMap<Uuid, Vec<LogEntry>>>>,
     pub log_channels: Arc<RwLock<HashMap<Uuid, broadcast::Sender<LogEntry>>>>,
 }
@@ -358,6 +369,12 @@ impl AppState {
         if let Ok(rows) = db.load_repro_reports().await {
             *self.repro_reports.write().await = rows;
         }
+        if let Ok(rows) = db.load_chain_builds().await {
+            *self.chain_builds.write().await = rows;
+        }
+        if let Ok(rows) = db.load_mass_rebuilds().await {
+            *self.mass_rebuilds.write().await = rows;
+        }
     }
 
     pub fn bootstrap(
@@ -386,6 +403,10 @@ impl AppState {
                 parent_tags: vec![],
                 locked: false,
                 description: "Fedora 44 正式发布源".into(),
+                is_side_tag: false,
+                base_tag: None,
+                merged_at: None,
+                archived: false,
             },
             TagRecord {
                 id: Uuid::new_v4(),
@@ -394,6 +415,10 @@ impl AppState {
                 parent_tags: vec!["f44-stable".into()],
                 locked: false,
                 description: "Fedora 44 候选验证源".into(),
+                is_side_tag: false,
+                base_tag: None,
+                merged_at: None,
+                archived: false,
             },
             TagRecord {
                 id: Uuid::new_v4(),
@@ -402,6 +427,10 @@ impl AppState {
                 parent_tags: vec!["f44-stable".into()],
                 locked: true,
                 description: "Fedora 44 buildroot 依赖标签".into(),
+                is_side_tag: false,
+                base_tag: None,
+                merged_at: None,
+                archived: false,
             },
             TagRecord {
                 id: Uuid::new_v4(),
@@ -410,6 +439,10 @@ impl AppState {
                 parent_tags: vec![],
                 locked: false,
                 description: "Alpine 3.24 正式发布源".into(),
+                is_side_tag: false,
+                base_tag: None,
+                merged_at: None,
+                archived: false,
             },
             TagRecord {
                 id: Uuid::new_v4(),
@@ -418,6 +451,10 @@ impl AppState {
                 parent_tags: vec!["alpine-3.24-stable".into()],
                 locked: false,
                 description: "Alpine 3.24 候选验证源".into(),
+                is_side_tag: false,
+                base_tag: None,
+                merged_at: None,
+                archived: false,
             },
             TagRecord {
                 id: Uuid::new_v4(),
@@ -426,6 +463,10 @@ impl AppState {
                 parent_tags: vec!["alpine-3.24-stable".into()],
                 locked: true,
                 description: "Alpine 3.24 buildroot 依赖标签".into(),
+                is_side_tag: false,
+                base_tag: None,
+                merged_at: None,
+                archived: false,
             },
         ];
 
@@ -499,6 +540,8 @@ impl AppState {
             audit_logs: Arc::new(RwLock::new(vec![])),
             repro_reports: Arc::new(RwLock::new(vec![])),
             pending_repro_checks: Arc::new(RwLock::new(HashMap::new())),
+            chain_builds: Arc::new(RwLock::new(vec![])),
+            mass_rebuilds: Arc::new(RwLock::new(vec![])),
             logs: Arc::new(RwLock::new(HashMap::new())),
             log_channels: Arc::new(RwLock::new(HashMap::new())),
         }
