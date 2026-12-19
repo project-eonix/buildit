@@ -4,6 +4,7 @@ import type {
   DistroProfileDto,
   EnvImageRecord,
   OverviewStats,
+  PackageSummary,
   PublicKeyMeta,
   TagRecord,
   TargetRecord,
@@ -34,6 +35,19 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   overview: () => req<OverviewStats>("/api/v1/overview"),
+  packages: () => req<PackageSummary[]>("/api/v1/packages"),
+  createPackage: (body: {
+    name: string;
+    description: string;
+    upstream_repo_url: string;
+    default_ref: string;
+    owner: string;
+  }) => req<PackageSummary>("/api/v1/packages", { method: "POST", body: JSON.stringify(body) }),
+  addTagPackage: (tag: string, body: { package_name: string; owner: string; blocked: boolean }) =>
+    req(`/api/v1/tags/${encodeURIComponent(tag)}/packages`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   builds: (params?: string) => req<BuildRecord[]>(`/api/v1/builds${params ? `?${params}` : ""}`),
   build: (id: string) => req<BuildRecord>(`/api/v1/builds/${id}`),
   submitBuild: (body: {

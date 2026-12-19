@@ -112,4 +112,35 @@ impl Db {
         .await?;
         Ok(())
     }
+
+    pub async fn upsert_package(
+        &self,
+        id: Uuid,
+        name: &str,
+        description: &str,
+        upstream_repo_url: &str,
+        default_ref: &str,
+        owner: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            INSERT INTO packages (id, name, description, upstream_repo_url, default_ref, owner)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (name) DO UPDATE SET
+                description = EXCLUDED.description,
+                upstream_repo_url = EXCLUDED.upstream_repo_url,
+                default_ref = EXCLUDED.default_ref,
+                owner = EXCLUDED.owner
+            "#,
+        )
+        .bind(id)
+        .bind(name)
+        .bind(description)
+        .bind(upstream_repo_url)
+        .bind(default_ref)
+        .bind(owner)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
 }

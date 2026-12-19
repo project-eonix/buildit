@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 use crate::auth::hash_token;
 use crate::state::{
-    ApiTokenRecord, AppState, BuildArtifactDto, BuildRecord, BuildTaskRecord, ProfileDto,
-    TagRecord, TargetRecord, WebhookRecord, WorkerRecord,
+    ApiTokenRecord, AppState, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord,
+    ProfileDto, TagPackageRecord, TagRecord, TargetRecord, WebhookRecord, WorkerRecord,
 };
 use crate::webhook::{verify_hmac_sha256, verify_shared_token};
 
@@ -49,8 +49,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Tags & targets
         .route("/api/v1/tags", get(list_tags).post(create_tag))
+        .route(
+            "/api/v1/tags/{tag}/packages",
+            get(list_tag_packages).post(add_tag_package),
+        )
         .route("/api/v1/tags/{tag}/promote", post(promote_build))
         .route("/api/v1/targets", get(list_targets).post(create_target))
+        // First-class packages
+        .route("/api/v1/packages", get(list_packages).post(create_package))
+        .route("/api/v1/packages/{name}", get(get_package))
         // Builds & logs
         .route("/api/v1/builds", get(list_builds).post(submit_build))
         .route("/api/v1/builds/upload", post(upload_build))
@@ -188,6 +195,7 @@ async fn overview(State(state): State<AppState>) -> Json<serde_json::Value> {
     let envs = state.env_images.read().await;
     let workers = state.workers.read().await;
     let profiles = state.profiles.read().await;
+    let packages = state.packages.read().await;
 
     let total_builds = builds.len();
     let succeeded = builds
@@ -216,6 +224,7 @@ async fn overview(State(state): State<AppState>) -> Json<serde_json::Value> {
         "env_storage_bytes": total_env_bytes,
         "online_workers": online_workers,
         "distro_count": profiles.len(),
+        "package_count": packages.len(),
     }))
 }
 
@@ -259,6 +268,226 @@ async fn import_profile(
 
 async fn list_tags(State(state): State<AppState>) -> Json<Vec<TagRecord>> {
     Json(state.tags.read().await.clone())
+}
+
+async fn list_packages(State(state): State<AppState>) -> Json<Vec<serde_json::Value>> {
+    let pkgs = state.packages.read().await;
+    let tag_pkgs = state.tag_packages.read().await;
+    let builds = state.builds.read().await;
+    let out = pkgs
+        .iter()
+        .map(|p| {
+            let allowed_tags: Vec<String> = tag_pkgs
+                .iter()
+                .filter(|tp| tp.package_name == p.name && !tp.blocked)
+                .map(|tp| tp.tag_name.clone())
+                .collect();
+            let build_count = builds.iter().filter(|b| b.package_name == p.name).count();
+            let succeeded_count = builds
+                .iter()
+                .filter(|b| b.package_name == p.name && b.state == BuildState::Succeeded)
+                .count();
+            let distros: Vec<String> = {
+                let mut set = std::collections::BTreeSet::new();
+                for b in builds.iter().filter(|b| b.package_name == p.name) {
+                    set.insert(b.distro_profile_id.clone());
+                }
+                set.into_iter().collect()
+            };
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "description": p.description,
+                "upstream_repo_url": p.upstream_repo_url,
+                "default_ref": p.default_ref,
+                "owner": p.owner,
+                "created_at": p.created_at,
+                "allowed_tags": allowed_tags,
+                "build_count": build_count,
+                "succeeded_count": succeeded_count,
+                "distros": distros,
+            })
+        })
+        .collect();
+    Json(out)
+}
+
+#[derive(Deserialize)]
+struct CreatePackageReq {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    upstream_repo_url: String,
+    #[serde(default = "default_main")]
+    default_ref: String,
+    #[serde(default = "default_owner")]
+    owner: String,
+}
+fn default_main() -> String {
+    "main".into()
+}
+fn default_owner() -> String {
+    "admin".into()
+}
+
+async fn create_package(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreatePackageReq>,
+) -> Result<(StatusCode, Json<PackageRecord>), (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    if req.name.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "package name is required" })),
+        ));
+    }
+    let rec = {
+        let mut pkgs = state.packages.write().await;
+        if let Some(existing) = pkgs.iter_mut().find(|x| x.name == req.name) {
+            existing.description = req.description;
+            existing.upstream_repo_url = req.upstream_repo_url;
+            existing.default_ref = req.default_ref;
+            existing.owner = req.owner;
+            existing.clone()
+        } else {
+            let r = PackageRecord {
+                id: Uuid::new_v4(),
+                name: req.name,
+                description: req.description,
+                upstream_repo_url: req.upstream_repo_url,
+                default_ref: req.default_ref,
+                owner: req.owner,
+                created_at: Utc::now(),
+            };
+            pkgs.push(r.clone());
+            r
+        }
+    };
+    if let Some(db) = &state.db {
+        let _ = db
+            .upsert_package(
+                rec.id,
+                &rec.name,
+                &rec.description,
+                &rec.upstream_repo_url,
+                &rec.default_ref,
+                &rec.owner,
+            )
+            .await;
+    }
+    state
+        .record_audit(&p.subject, "upsert_package", "package", &rec.name)
+        .await;
+    Ok((StatusCode::CREATED, Json(rec)))
+}
+
+async fn get_package(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let pkg = state
+        .packages
+        .read()
+        .await
+        .iter()
+        .find(|p| p.name == name)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let tag_bindings: Vec<TagPackageRecord> = state
+        .tag_packages
+        .read()
+        .await
+        .iter()
+        .filter(|tp| tp.package_name == name)
+        .cloned()
+        .collect();
+    let mut builds: Vec<BuildRecord> = state
+        .builds
+        .read()
+        .await
+        .iter()
+        .filter(|b| b.package_name == name)
+        .cloned()
+        .collect();
+    builds.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    Ok(Json(json!({
+        "package": pkg,
+        "tag_bindings": tag_bindings,
+        "builds": builds,
+    })))
+}
+
+async fn list_tag_packages(
+    State(state): State<AppState>,
+    Path(tag): Path<String>,
+) -> Json<Vec<TagPackageRecord>> {
+    let rows = state
+        .tag_packages
+        .read()
+        .await
+        .iter()
+        .filter(|tp| tp.tag_name == tag)
+        .cloned()
+        .collect();
+    Json(rows)
+}
+
+#[derive(Deserialize)]
+struct AddTagPackageReq {
+    package_name: String,
+    #[serde(default = "default_owner")]
+    owner: String,
+    #[serde(default)]
+    blocked: bool,
+}
+
+async fn add_tag_package(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(tag): Path<String>,
+    Json(req): Json<AddTagPackageReq>,
+) -> Result<Json<TagPackageRecord>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    if !state.tags.read().await.iter().any(|t| t.name == tag) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("tag '{tag}' not found") })),
+        ));
+    }
+    if !state
+        .packages
+        .read()
+        .await
+        .iter()
+        .any(|pkg| pkg.name == req.package_name)
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("package '{}' not found; create it first", req.package_name) })),
+        ));
+    }
+    let rec = TagPackageRecord {
+        tag_name: tag.clone(),
+        package_name: req.package_name.clone(),
+        owner: req.owner,
+        blocked: req.blocked,
+        added_at: Utc::now(),
+    };
+    let mut guard = state.tag_packages.write().await;
+    guard.retain(|tp| !(tp.tag_name == tag && tp.package_name == req.package_name));
+    guard.push(rec.clone());
+    drop(guard);
+    state
+        .record_audit(
+            &p.subject,
+            "add_tag_package",
+            "tag_package",
+            &format!("{tag}:{}", req.package_name),
+        )
+        .await;
+    Ok(Json(rec))
 }
 
 #[derive(Deserialize)]
@@ -593,12 +822,53 @@ async fn enqueue_build(
     };
     let primary_arch = chosen_arches[0].clone();
 
+    // Koji-style package registration & tag block check.
+    if !is_scratch {
+        let blocked = state.tag_packages.read().await.iter().any(|tp| {
+            tp.package_name == package_name
+                && tp.blocked
+                && (tp.tag_name == target.dest_tag || tp.tag_name == target.build_tag)
+        });
+        if blocked {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": format!("package '{package_name}' is blocked in target '{}'", target.name)
+                })),
+            ));
+        }
+    }
+    let package_id = {
+        let mut pkgs = state.packages.write().await;
+        if let Some(existing) = pkgs.iter().find(|p| p.name == package_name) {
+            Some(existing.id)
+        } else {
+            let new_pkg = PackageRecord {
+                id: Uuid::new_v4(),
+                name: package_name.clone(),
+                description: String::new(),
+                upstream_repo_url: source_uri.clone(),
+                default_ref: if source_ref.is_empty() {
+                    "main".into()
+                } else {
+                    source_ref.clone()
+                },
+                owner: actor.clone(),
+                created_at: Utc::now(),
+            };
+            let id = new_pkg.id;
+            pkgs.push(new_pkg);
+            Some(id)
+        }
+    };
+
     let build_id = Uuid::new_v4();
     let (tx, _) = broadcast::channel(256);
     state.log_channels.write().await.insert(build_id, tx);
 
     let rec = BuildRecord {
         id: build_id,
+        package_id,
         target_name: target.name.clone(),
         distro_profile_id: target.distro_profile_id.clone(),
         package_name: package_name.clone(),

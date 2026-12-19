@@ -10,12 +10,16 @@ through `AuthProvider` (`Authorization: Bearer <token>`) when
 - `GET / POST /api/v1/auth/tokens` - List or create API tokens (admin)
 - `DELETE /api/v1/auth/tokens/{id}` - Revoke an API token (admin)
 
-## Distributions, Tags, and Targets
+## Distributions, Tags, Targets, and Packages
 - `GET / POST /api/v1/distros/profiles` - List or import YAML distro profiles
 - `GET / POST /api/v1/tags` - List or create tags with inheritance metadata
+- `GET / POST /api/v1/tags/{tag}/packages` - Koji-style tag allowlist
+  (`add-pkg`, including `blocked` flag)
 - `POST /api/v1/tags/{tag}/promote` - Copy signed artifacts to `{tag}` and
   re-run the isolated repository indexer
 - `GET / POST /api/v1/targets` - List or create build targets
+- `GET / POST /api/v1/packages` - List or register first-class packages
+- `GET /api/v1/packages/{name}` - Package detail, tag bindings, and history
 
 ## Builds, Artifacts, and Logs
 - `GET /api/v1/builds` - Filter builds (`distro`, `target`, `arch`, `state`,

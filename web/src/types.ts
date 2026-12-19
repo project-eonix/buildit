@@ -9,6 +9,20 @@ export type BuildState =
   | "failed"
   | "canceled";
 
+export interface PackageSummary {
+  id: string;
+  name: string;
+  description: string;
+  upstream_repo_url: string;
+  default_ref: string;
+  owner: string;
+  created_at: string;
+  allowed_tags: string[];
+  build_count: number;
+  succeeded_count: number;
+  distros: string[];
+}
+
 export interface OverviewStats {
   total_builds: number;
   succeeded_builds: number;
@@ -18,6 +32,7 @@ export interface OverviewStats {
   env_storage_bytes: number;
   online_workers: number;
   distro_count: number;
+  package_count?: number;
 }
 
 export interface BuildManifest {
@@ -52,6 +67,7 @@ export interface BuildArtifactDto {
 
 export interface BuildRecord {
   id: string;
+  package_id?: string | null;
   target_name: string;
   distro_profile_id: string;
   package_name: string;

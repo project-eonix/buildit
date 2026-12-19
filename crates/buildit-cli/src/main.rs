@@ -17,6 +17,32 @@ struct Cli {
 enum Commands {
     /// Show hub overview metrics.
     Overview,
+    /// List registered packages across distros.
+    Packages,
+    /// Register or update a first-class package.
+    CreatePkg {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "")]
+        repo_url: String,
+        #[arg(long, default_value = "main")]
+        default_ref: String,
+        #[arg(long, default_value = "admin")]
+        owner: String,
+    },
+    /// Allow or block a package in a tag (Koji add-pkg).
+    AddPkg {
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        package: String,
+        #[arg(long, default_value = "admin")]
+        owner: String,
+        #[arg(long)]
+        blocked: bool,
+    },
     /// List recent builds.
     Builds,
     /// Submit a build from a Git repository.
@@ -75,6 +101,44 @@ async fn main() -> Result<()> {
 
     let resp = match cli.command {
         Commands::Overview => send_get("/api/v1/overview").send().await?,
+        Commands::Packages => send_get("/api/v1/packages").send().await?,
+        Commands::CreatePkg {
+            name,
+            description,
+            repo_url,
+            default_ref,
+            owner,
+        } => {
+            send_post(
+                "/api/v1/packages",
+                json!({
+                    "name": name,
+                    "description": description,
+                    "upstream_repo_url": repo_url,
+                    "default_ref": default_ref,
+                    "owner": owner,
+                }),
+            )
+            .send()
+            .await?
+        }
+        Commands::AddPkg {
+            tag,
+            package,
+            owner,
+            blocked,
+        } => {
+            send_post(
+                &format!("/api/v1/tags/{tag}/packages"),
+                json!({
+                    "package_name": package,
+                    "owner": owner,
+                    "blocked": blocked,
+                }),
+            )
+            .send()
+            .await?
+        }
         Commands::Builds => send_get("/api/v1/builds").send().await?,
         Commands::Env => send_get("/api/v1/env-images").send().await?,
         Commands::Profiles => send_get("/api/v1/distros/profiles").send().await?,

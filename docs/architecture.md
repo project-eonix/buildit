@@ -69,9 +69,12 @@ pub trait AuthProvider: Send + Sync {
 - `ApiTokenAuthProvider` (`Authorization: Bearer bi_...`, SHA-256 hashed)
 - `OidcAuthProvider` extension point for future JWT / JWKS verification
 
-## 4. Tag / Target / Promote Model
+## 4. Package / Tag / Target / Promote Model
 
 Following Koji conventions:
+- `packages` is a first-class entity tracking name, upstream Git URL, default
+  ref, description, and owner. `tag_packages` (like `koji add-pkg`) controls
+  per-tag allowlisting and `blocked` state.
 - `tags` and `tag_inheritances` encode directed inheritance (for example,
   `upstream-snapshot` -> `stable` -> `build`, `override` -> `build`).
 - `targets` bind `(build_tag_id, dest_tag_id, enabled_arches)`.

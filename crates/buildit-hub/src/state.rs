@@ -84,8 +84,29 @@ pub struct BuildTaskRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageRecord {
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub upstream_repo_url: String,
+    pub default_ref: String,
+    pub owner: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TagPackageRecord {
+    pub tag_name: String,
+    pub package_name: String,
+    pub owner: String,
+    pub blocked: bool,
+    pub added_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildRecord {
     pub id: Uuid,
+    pub package_id: Option<Uuid>,
     pub target_name: String,
     pub distro_profile_id: String,
     pub package_name: String,
@@ -189,6 +210,8 @@ pub struct AppState {
     pub profiles: Arc<RwLock<Vec<ProfileDto>>>,
     pub tags: Arc<RwLock<Vec<TagRecord>>>,
     pub targets: Arc<RwLock<Vec<TargetRecord>>>,
+    pub packages: Arc<RwLock<Vec<PackageRecord>>>,
+    pub tag_packages: Arc<RwLock<Vec<TagPackageRecord>>>,
     pub builds: Arc<RwLock<Vec<BuildRecord>>>,
     pub tasks: Arc<RwLock<Vec<BuildTaskRecord>>>,
     pub env_images: Arc<RwLock<Vec<EnvImageRecord>>>,
@@ -289,6 +312,34 @@ impl AppState {
             },
         ];
 
+        let now = Utc::now();
+        let samplepkg_pkg = PackageRecord {
+            id: Uuid::new_v4(),
+            name: "samplepkg".into(),
+            description: "Simple declarative tunnel and network interface configurator".into(),
+            upstream_repo_url: "https://git.example.com/org/samplepkg.git".into(),
+            default_ref: "v0.1.0".into(),
+            owner: "admin".into(),
+            created_at: now,
+        };
+        let tag_packages = [
+            "f44-build",
+            "f44-candidate",
+            "f44-stable",
+            "alpine-3.24-build",
+            "alpine-3.24-candidate",
+            "alpine-3.24-stable",
+        ]
+        .into_iter()
+        .map(|tag| TagPackageRecord {
+            tag_name: tag.into(),
+            package_name: "samplepkg".into(),
+            owner: "admin".into(),
+            blocked: false,
+            added_at: now,
+        })
+        .collect();
+
         let keys = discover_dev_public_keys(&cfg.dev_secrets_dir);
         let store = Arc::new(LocalArtifactStore::new(cfg.data_dir.clone()));
 
@@ -301,6 +352,8 @@ impl AppState {
             profiles: Arc::new(RwLock::new(profile_dtos)),
             tags: Arc::new(RwLock::new(tags)),
             targets: Arc::new(RwLock::new(targets)),
+            packages: Arc::new(RwLock::new(vec![samplepkg_pkg])),
+            tag_packages: Arc::new(RwLock::new(tag_packages)),
             builds: Arc::new(RwLock::new(vec![])),
             tasks: Arc::new(RwLock::new(vec![])),
             env_images: Arc::new(RwLock::new(vec![])),

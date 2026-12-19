@@ -22,6 +22,7 @@ import type {
   EnvImageRecord,
   LogEntry,
   OverviewStats,
+  PackageSummary,
   PublicKeyMeta,
   TagRecord,
   TargetRecord,
@@ -29,14 +30,15 @@ import type {
   WorkerRecord,
 } from "./types";
 
-type NavKey = "overview" | "builds" | "submit" | "distros" | "env" | "repos" | "workers";
+type NavKey = "overview" | "packages" | "builds" | "submit" | "distros" | "env" | "repos" | "workers";
 
 const NAV_ITEMS: { key: NavKey; label: string; icon: typeof Activity }[] = [
   { key: "overview", label: "Overview", icon: Activity },
+  { key: "packages", label: "Packages", icon: Box },
   { key: "builds", label: "Builds", icon: Package },
   { key: "submit", label: "Submit Build", icon: Plus },
   { key: "distros", label: "Distros & Targets", icon: Layers },
-  { key: "env", label: "Env Cache", icon: Box },
+  { key: "env", label: "Env Cache", icon: RefreshCw },
   { key: "repos", label: "Repos & Keys", icon: KeyRound },
   { key: "workers", label: "Workers & Hooks", icon: Server },
 ];
@@ -44,6 +46,7 @@ const NAV_ITEMS: { key: NavKey; label: string; icon: typeof Activity }[] = [
 export function App() {
   const [nav, setNav] = useState<NavKey>("overview");
   const [stats, setStats] = useState<OverviewStats | null>(null);
+  const [packages, setPackages] = useState<PackageSummary[]>([]);
   const [builds, setBuilds] = useState<BuildRecord[]>([]);
   const [profiles, setProfiles] = useState<DistroProfileDto[]>([]);
   const [tags, setTags] = useState<TagRecord[]>([]);
@@ -58,8 +61,9 @@ export function App() {
 
   const loadAll = async () => {
     try {
-      const [ov, bs, ps, ts, tgs, es, ws, ks, whs, au] = await Promise.all([
+      const [ov, pkgs, bs, ps, ts, tgs, es, ws, ks, whs, au] = await Promise.all([
         api.overview(),
+        api.packages(),
         api.builds(),
         api.profiles(),
         api.tags(),
@@ -71,6 +75,7 @@ export function App() {
         api.audit(),
       ]);
       setStats(ov);
+      setPackages(pkgs);
       setBuilds(bs);
       setProfiles(ps);
       setTags(ts);
@@ -168,6 +173,15 @@ export function App() {
               onNewBuild={() => setNav("submit")}
             />
           )}
+          {nav === "packages" && (
+            <PackagesView
+              packages={packages}
+              tags={tags}
+              onRefresh={loadAll}
+              onNotify={flash}
+              onBuildPackage={() => setNav("submit")}
+            />
+          )}
           {nav === "builds" && (
             <BuildsView
               builds={builds}
@@ -180,6 +194,7 @@ export function App() {
           {nav === "submit" && (
             <SubmitView
               targets={targets}
+              packages={packages}
               onSubmitted={async (b) => {
                 await loadAll();
                 setSelectedBuild(b);
@@ -432,12 +447,173 @@ function BuildsView({
   );
 }
 
+function PackagesView({
+  packages,
+  tags,
+  onRefresh,
+  onNotify,
+  onBuildPackage,
+}: {
+  packages: PackageSummary[];
+  tags: TagRecord[];
+  onRefresh: () => void;
+  onNotify: (m: string) => void;
+  onBuildPackage: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [repoUrl, setRepoUrl] = useState("");
+  const [defaultRef, setDefaultRef] = useState("main");
+  const [description, setDescription] = useState("");
+  const [bindTag, setBindTag] = useState(tags[0]?.name ?? "f44-candidate");
+
+  const handleCreate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.createPackage({
+        name,
+        description,
+        upstream_repo_url: repoUrl,
+        default_ref: defaultRef,
+        owner: "admin",
+      });
+      setName("");
+      setRepoUrl("");
+      setDescription("");
+      onNotify("Package registered");
+      onRefresh();
+    } catch (err) {
+      onNotify((err as Error).message);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="border border-gray-200 rounded-lg overflow-hidden bg-white">
+        <div className="px-5 py-3 border-b border-gray-200 flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-gray-900">Registered Packages</h2>
+          <button
+            onClick={onBuildPackage}
+            className="text-xs font-medium text-blue-600 hover:text-blue-700"
+          >
+            + Submit build
+          </button>
+        </div>
+        <table className="w-full text-sm">
+          <thead className="bg-gray-50 text-gray-500 text-xs uppercase">
+            <tr>
+              <th className="text-left px-5 py-2.5 font-medium">Package</th>
+              <th className="text-left px-4 py-2.5 font-medium">Upstream Repo</th>
+              <th className="text-left px-4 py-2.5 font-medium">Distros</th>
+              <th className="text-left px-4 py-2.5 font-medium">Allowed Tags</th>
+              <th className="text-left px-4 py-2.5 font-medium">Builds</th>
+              <th className="text-right px-5 py-2.5 font-medium">Allow in Tag</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-200">
+            {packages.map((p) => (
+              <tr key={p.id} className="hover:bg-gray-50">
+                <td className="px-5 py-3">
+                  <div className="font-mono text-xs font-semibold text-gray-900">{p.name}</div>
+                  {p.description && <div className="text-[11px] text-gray-500">{p.description}</div>}
+                </td>
+                <td className="px-4 py-3 font-mono text-[11px] text-gray-600 truncate max-w-xs">
+                  {p.upstream_repo_url} ({p.default_ref})
+                </td>
+                <td className="px-4 py-3 font-mono text-xs text-gray-600">
+                  {p.distros.length ? p.distros.join(", ") : "—"}
+                </td>
+                <td className="px-4 py-3 font-mono text-[11px] text-gray-600">
+                  {p.allowed_tags.length ? p.allowed_tags.join(", ") : "—"}
+                </td>
+                <td className="px-4 py-3 font-mono text-xs text-gray-700">
+                  {p.succeeded_count}/{p.build_count}
+                </td>
+                <td className="px-5 py-3 text-right">
+                  <div className="inline-flex items-center gap-1.5">
+                    <select
+                      value={bindTag}
+                      onChange={(e) => setBindTag(e.target.value)}
+                      className="border border-gray-200 rounded px-1.5 py-1 text-[11px] bg-white"
+                    >
+                      {tags.map((t) => (
+                        <option key={t.id} value={t.name}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      onClick={async () => {
+                        await api.addTagPackage(bindTag, {
+                          package_name: p.name,
+                          owner: p.owner,
+                          blocked: false,
+                        });
+                        onNotify(`Allowed ${p.name} in ${bindTag}`);
+                        onRefresh();
+                      }}
+                      className="px-2 py-1 text-[11px] border border-gray-200 rounded hover:bg-gray-50"
+                    >
+                      Add
+                    </button>
+                  </div>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <form onSubmit={handleCreate} className="border border-gray-200 rounded-lg p-5 bg-white space-y-3">
+        <h3 className="text-sm font-semibold">Register Package</h3>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="name (e.g. hello)"
+            className="border border-gray-200 rounded-md px-3 py-1.5 text-xs font-mono"
+            required
+          />
+          <input
+            value={repoUrl}
+            onChange={(e) => setRepoUrl(e.target.value)}
+            placeholder="https://github.com/..."
+            className="border border-gray-200 rounded-md px-3 py-1.5 text-xs font-mono md:col-span-2"
+            required
+          />
+          <input
+            value={defaultRef}
+            onChange={(e) => setDefaultRef(e.target.value)}
+            placeholder="default ref"
+            className="border border-gray-200 rounded-md px-3 py-1.5 text-xs font-mono"
+          />
+        </div>
+        <div className="flex gap-3">
+          <input
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="Short description"
+            className="flex-1 border border-gray-200 rounded-md px-3 py-1.5 text-xs"
+          />
+          <button
+            type="submit"
+            className="px-3.5 py-1.5 rounded-md bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+          >
+            Save Package
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function SubmitView({
   targets,
+  packages,
   onSubmitted,
   onNotify,
 }: {
   targets: TargetRecord[];
+  packages: PackageSummary[];
   onSubmitted: (b: BuildRecord) => Promise<void>;
   onNotify: (m: string) => void;
 }) {
@@ -445,11 +621,20 @@ function SubmitView({
   const [targetName, setTargetName] = useState(targets[0]?.name ?? "alpine-3.24-release");
   const [packageName, setPackageName] = useState("samplepkg");
   const [nvr, setNvr] = useState("samplepkg-0.1.0-r1");
-  const [sourceUri, setSourceUri] = useState("https://git.example.com/org/samplepkg");
+  const [sourceUri, setSourceUri] = useState("https://git.example.com/org/samplepkg.git");
   const [sourceRef, setSourceRef] = useState("v0.1.0");
-  const [deps, setDeps] = useState("python3,iproute2,make");
+  const [deps, setDeps] = useState("");
   const [isScratch, setIsScratch] = useState(false);
   const [file, setFile] = useState<File | null>(null);
+
+  const pickPackage = (pkgName: string) => {
+    const found = packages.find((p) => p.name === pkgName);
+    setPackageName(pkgName);
+    if (found) {
+      if (found.upstream_repo_url) setSourceUri(found.upstream_repo_url);
+      if (found.default_ref) setSourceRef(found.default_ref);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -516,15 +701,31 @@ function SubmitView({
             </select>
           </label>
           <label className="block text-xs font-medium text-gray-700">
-            Package Name
-            <input
-              value={packageName}
-              onChange={(e) => setPackageName(e.target.value)}
-              className="mt-1 w-full border border-gray-200 rounded-md px-3 py-2 text-sm font-mono"
-              required
-            />
+            Registered Package (quick fill)
+            <select
+              value={packages.some((p) => p.name === packageName) ? packageName : ""}
+              onChange={(e) => pickPackage(e.target.value)}
+              className="mt-1 w-full border border-gray-200 rounded-md px-3 py-2 text-sm bg-white"
+            >
+              <option value="">Custom package...</option>
+              {packages.map((p) => (
+                <option key={p.id} value={p.name}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
           </label>
         </div>
+
+        <label className="block text-xs font-medium text-gray-700">
+          Package Name
+          <input
+            value={packageName}
+            onChange={(e) => setPackageName(e.target.value)}
+            className="mt-1 w-full border border-gray-200 rounded-md px-3 py-2 text-sm font-mono"
+            required
+          />
+        </label>
 
         <label className="block text-xs font-medium text-gray-700">
           NVR (Name-Version-Release)
