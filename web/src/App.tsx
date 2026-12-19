@@ -3,6 +3,7 @@ import {
   Activity,
   Box,
   Copy,
+  GitBranch,
   KeyRound,
   Layers,
   Package,
@@ -17,26 +18,42 @@ import { api, formatBytes } from "./api";
 import { StatusBadge } from "./components/StatusBadge";
 import type {
   AuditLogEntry,
+  BuildDiagnostics,
   BuildRecord,
+  ChainBuildRecord,
   DistroProfileDto,
   EnvImageRecord,
   LogEntry,
+  MassRebuildRecord,
+  MirrorRecord,
   OverviewStats,
   PackageSummary,
   PublicKeyMeta,
+  ReproReport,
+  SideTagSummary,
   TagRecord,
   TargetRecord,
   WebhookRecord,
   WorkerRecord,
 } from "./types";
 
-type NavKey = "overview" | "packages" | "builds" | "submit" | "distros" | "env" | "repos" | "workers";
+type NavKey =
+  | "overview"
+  | "packages"
+  | "builds"
+  | "submit"
+  | "orchestration"
+  | "distros"
+  | "env"
+  | "repos"
+  | "workers";
 
 const NAV_ITEMS: { key: NavKey; label: string; icon: typeof Activity }[] = [
   { key: "overview", label: "Overview", icon: Activity },
   { key: "packages", label: "Packages", icon: Box },
   { key: "builds", label: "Builds", icon: Package },
   { key: "submit", label: "Submit Build", icon: Plus },
+  { key: "orchestration", label: "Chains & Mirrors", icon: GitBranch },
   { key: "distros", label: "Distros & Targets", icon: Layers },
   { key: "env", label: "Env Cache", icon: RefreshCw },
   { key: "repos", label: "Repos & Keys", icon: KeyRound },
@@ -56,24 +73,33 @@ export function App() {
   const [keys, setKeys] = useState<PublicKeyMeta[]>([]);
   const [webhooks, setWebhooks] = useState<WebhookRecord[]>([]);
   const [audit, setAudit] = useState<AuditLogEntry[]>([]);
+  const [sideTags, setSideTags] = useState<SideTagSummary[]>([]);
+  const [chains, setChains] = useState<ChainBuildRecord[]>([]);
+  const [massRebuilds, setMassRebuilds] = useState<MassRebuildRecord[]>([]);
+  const [mirrors, setMirrors] = useState<MirrorRecord[]>([]);
   const [selectedBuild, setSelectedBuild] = useState<BuildRecord | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   const loadAll = async () => {
     try {
-      const [ov, pkgs, bs, ps, ts, tgs, es, ws, ks, whs, au] = await Promise.all([
-        api.overview(),
-        api.packages(),
-        api.builds(),
-        api.profiles(),
-        api.tags(),
-        api.targets(),
-        api.envImages(),
-        api.workers(),
-        api.keys(),
-        api.webhooks(),
-        api.audit(),
-      ]);
+      const [ov, pkgs, bs, ps, ts, tgs, es, ws, ks, whs, au, sts, chs, mrs, mirs] =
+        await Promise.all([
+          api.overview(),
+          api.packages(),
+          api.builds(),
+          api.profiles(),
+          api.tags(),
+          api.targets(),
+          api.envImages(),
+          api.workers(),
+          api.keys(),
+          api.webhooks(),
+          api.audit(),
+          api.sideTags(),
+          api.chains(),
+          api.massRebuilds(),
+          api.mirrors(),
+        ]);
       setStats(ov);
       setPackages(pkgs);
       setBuilds(bs);
@@ -85,6 +111,10 @@ export function App() {
       setKeys(ks);
       setWebhooks(whs);
       setAudit(au);
+      setSideTags(sts);
+      setChains(chs);
+      setMassRebuilds(mrs);
+      setMirrors(mirs);
       if (selectedBuild) {
         const updated = bs.find((b) => b.id === selectedBuild.id);
         if (updated) setSelectedBuild(updated);
@@ -201,6 +231,18 @@ export function App() {
                 setNav("builds");
                 flash(`Submitted ${b.nvr}`);
               }}
+              onNotify={flash}
+            />
+          )}
+          {nav === "orchestration" && (
+            <OrchestrationView
+              tags={tags}
+              targets={targets}
+              sideTags={sideTags}
+              chains={chains}
+              massRebuilds={massRebuilds}
+              mirrors={mirrors}
+              onRefresh={loadAll}
               onNotify={flash}
             />
           )}
@@ -919,6 +961,16 @@ function EnvCacheView({
     <div className="space-y-4">
       <div className="flex items-center justify-end gap-2">
         <button
+          onClick={async () => {
+            const res = await api.warmEnv();
+            onNotify(`Pre-warmed ${res.warmed.length} base images`);
+            onRefresh();
+          }}
+          className="px-3 py-1.5 text-xs border border-blue-200 bg-blue-50 text-blue-700 rounded-md hover:bg-blue-100"
+        >
+          Pre-warm Base Images
+        </button>
+        <button
           onClick={() => runGc(true)}
           className="px-3 py-1.5 text-xs border border-gray-200 rounded-md hover:bg-gray-50"
         >
@@ -1070,7 +1122,6 @@ function ReposKeysView({
     </div>
   );
 }
-
 function WorkersHooksView({
   workers,
   webhooks,
@@ -1185,7 +1236,6 @@ function WorkersHooksView({
     </div>
   );
 }
-
 function BuildDetailDrawer({
   build,
   onClose,
@@ -1197,11 +1247,17 @@ function BuildDetailDrawer({
   onRefresh: () => void;
   onNotify: (m: string) => void;
 }) {
-  const [tab, setTab] = useState<"logs" | "artifacts" | "manifest" | "dockerfiles">("logs");
+  const [tab, setTab] = useState<
+    "logs" | "artifacts" | "manifest" | "supply_chain" | "dockerfiles"
+  >("logs");
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [diag, setDiag] = useState<BuildDiagnostics | null>(null);
+  const [repros, setRepros] = useState<ReproReport[]>([]);
 
   useEffect(() => {
     setLogs([]);
+    api.diagnostics(build.id).then(setDiag).catch(() => {});
+    api.reproReports(build.id).then(setRepros).catch(() => {});
     const es = new EventSource(`/api/v1/builds/${build.id}/logs/stream`);
     es.onmessage = (evt) => {
       try {
@@ -1245,12 +1301,12 @@ function BuildDetailDrawer({
           </div>
         </div>
 
-        <div className="px-6 border-b border-gray-200 flex gap-5">
-          {(["logs", "artifacts", "manifest", "dockerfiles"] as const).map((t) => (
+        <div className="px-6 border-b border-gray-200 flex gap-5 overflow-x-auto">
+          {(["logs", "artifacts", "manifest", "supply_chain", "dockerfiles"] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
-              className={`py-2.5 text-xs font-medium border-b-2 transition-colors ${
+              className={`py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
                 tab === t
                   ? "border-blue-600 text-blue-600"
                   : "border-transparent text-gray-500 hover:text-gray-900"
@@ -1262,7 +1318,9 @@ function BuildDetailDrawer({
                 ? `Artifacts (${build.artifacts.length})`
                 : t === "manifest"
                 ? "Manifest"
-                : "Base/Buildroot Dockerfiles"}
+                : t === "supply_chain"
+                ? "SBOM / Repro / Diag"
+                : "Dockerfiles"}
             </button>
           ))}
         </div>
@@ -1293,6 +1351,11 @@ function BuildDetailDrawer({
                     <div className="min-w-0">
                       <div className="font-mono font-medium text-gray-900 truncate">
                         {a.filename}
+                        {a.kind && (
+                          <span className="ml-2 font-sans text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                            {a.kind}
+                          </span>
+                        )}
                         {a.signed && (
                           <span className="ml-2 font-sans text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
                             signed
@@ -1321,6 +1384,96 @@ function BuildDetailDrawer({
             </pre>
           )}
 
+          {tab === "supply_chain" && (
+            <div className="space-y-4 text-xs">
+              <div className="border border-gray-200 rounded-md p-4 space-y-2">
+                <div className="font-semibold text-gray-800">Supply Chain Attestations</div>
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href={`/api/v1/builds/${build.id}/sbom?format=spdx`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-1.5 rounded border border-gray-200 hover:bg-gray-50 text-blue-600 font-medium"
+                  >
+                    SPDX 2.3 SBOM
+                  </a>
+                  <a
+                    href={`/api/v1/builds/${build.id}/sbom?format=cyclonedx`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-1.5 rounded border border-gray-200 hover:bg-gray-50 text-blue-600 font-medium"
+                  >
+                    CycloneDX 1.5 SBOM
+                  </a>
+                  <a
+                    href={`/api/v1/builds/${build.id}/provenance`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="px-3 py-1.5 rounded border border-gray-200 hover:bg-gray-50 text-blue-600 font-medium"
+                  >
+                    SLSA v1.0 Provenance
+                  </a>
+                </div>
+              </div>
+
+              <div className="border border-gray-200 rounded-md p-4 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold text-gray-800">Reproducibility Verification</span>
+                  <button
+                    onClick={async () => {
+                      await api.verifyRepro(build.id);
+                      onNotify("Scheduled verification rebuild");
+                      onRefresh();
+                    }}
+                    className="px-2.5 py-1 rounded bg-blue-600 text-white font-medium hover:bg-blue-700"
+                  >
+                    Verify Reproducibility
+                  </button>
+                </div>
+                {repros.length === 0 ? (
+                  <div className="text-gray-500">No verification reports yet.</div>
+                ) : (
+                  repros.map((r) => (
+                    <div key={r.id} className="bg-gray-50 border border-gray-200 rounded p-2.5 font-mono">
+                      <div className={r.reproducible ? "text-emerald-700" : "text-rose-700"}>
+                        {r.summary}
+                      </div>
+                      {r.diffoscope_output && (
+                        <pre className="mt-2 text-[10px] overflow-x-auto">{r.diffoscope_output}</pre>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {diag && (
+                <div className="border border-gray-200 rounded-md p-4 space-y-2">
+                  <div className="font-semibold text-gray-800">Diagnostics & Dep Diff</div>
+                  {diag.last_good_nvr && (
+                    <div className="text-gray-600">
+                      Compared vs last good: <span className="font-mono">{diag.last_good_nvr}</span>
+                    </div>
+                  )}
+                  {(diag.deps_added.length > 0 || diag.deps_removed.length > 0) && (
+                    <div className="font-mono text-[11px] bg-gray-50 p-2 rounded border border-gray-200">
+                      {diag.deps_added.length > 0 && (
+                        <div className="text-emerald-700">+ {diag.deps_added.join(", ")}</div>
+                      )}
+                      {diag.deps_removed.length > 0 && (
+                        <div className="text-rose-700">- {diag.deps_removed.join(", ")}</div>
+                      )}
+                    </div>
+                  )}
+                  {diag.detected_issues.map((iss, i) => (
+                    <div key={i} className="text-amber-700 bg-amber-50 border border-amber-200 rounded p-2">
+                      {iss}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {tab === "dockerfiles" && (
             <div className="space-y-4">
               <div>
@@ -1340,6 +1493,238 @@ function BuildDetailDrawer({
                 </pre>
               </div>
             </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function OrchestrationView({
+  tags,
+  targets,
+  sideTags,
+  chains,
+  massRebuilds,
+  mirrors,
+  onRefresh,
+  onNotify,
+}: {
+  tags: TagRecord[];
+  targets: TargetRecord[];
+  sideTags: SideTagSummary[];
+  chains: ChainBuildRecord[];
+  massRebuilds: MassRebuildRecord[];
+  mirrors: MirrorRecord[];
+  onRefresh: () => void;
+  onNotify: (m: string) => void;
+}) {
+  const [baseTag, setBaseTag] = useState(tags[0]?.name ?? "f44-candidate");
+  const [mrName, setMrName] = useState("toolchain-rebuild-1");
+  const [mrTarget, setMrTarget] = useState(targets[0]?.name ?? "f44-release");
+  const [mirrorName, setMirrorName] = useState("cn-tuna-edge");
+  const [mirrorRegion, setMirrorRegion] = useState("ap-east");
+  const [mirrorUrl, setMirrorUrl] = useState("https://mirror.example.com");
+
+  return (
+    <div className="space-y-6">
+      <div className="border border-gray-200 rounded-lg p-5 space-y-3">
+        <div className="flex items-center justify-between">
+          <h3 className="text-sm font-semibold">Side-Tags (Isolated Rebuilds & Atomic Merge)</h3>
+          <a
+            href="/metrics"
+            target="_blank"
+            rel="noreferrer"
+            className="text-xs font-mono text-blue-600 hover:text-blue-700"
+          >
+            Prometheus /metrics →
+          </a>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <select
+            value={baseTag}
+            onChange={(e) => setBaseTag(e.target.value)}
+            className="border border-gray-200 rounded-md px-3 py-1.5 text-xs font-mono"
+          >
+            {tags.map((t) => (
+              <option key={t.id} value={t.name}>
+                {t.name}
+              </option>
+            ))}
+          </select>
+          <button
+            onClick={async () => {
+              await api.createSideTag({ base_tag: baseTag });
+              onNotify(`Created side-tag from ${baseTag}`);
+              onRefresh();
+            }}
+            className="px-3 py-1.5 rounded-md bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+          >
+            Create Side-Tag
+          </button>
+        </div>
+        <div className="divide-y divide-gray-200 border border-gray-200 rounded-md">
+          {sideTags.length === 0 ? (
+            <div className="p-3 text-xs text-gray-500">No side-tags created yet.</div>
+          ) : (
+            sideTags.map((st) => (
+              <div key={st.id} className="p-3 flex items-center justify-between text-xs">
+                <div>
+                  <span className="font-mono font-medium">{st.name}</span>
+                  <span className="ml-2 text-gray-500">
+                    base: {st.base_tag} · {st.succeeded_count}/{st.build_count} builds
+                  </span>
+                </div>
+                {st.archived ? (
+                  <span className="px-2 py-0.5 rounded bg-gray-100 text-gray-600">merged/archived</span>
+                ) : (
+                  <button
+                    onClick={async () => {
+                      await api.mergeSideTag(st.name);
+                      onNotify(`Merged ${st.name} into ${st.base_tag}`);
+                      onRefresh();
+                    }}
+                    className="px-2.5 py-1 rounded border border-blue-200 text-blue-700 bg-blue-50 hover:bg-blue-100 font-medium"
+                  >
+                    Merge into {st.base_tag}
+                  </button>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div className="border border-gray-200 rounded-lg p-5 space-y-3">
+          <h3 className="text-sm font-semibold">Chain Builds (DAG)</h3>
+          {chains.length === 0 ? (
+            <div className="text-xs text-gray-500">No DAG chains submitted yet (POST /api/v1/chains).</div>
+          ) : (
+            chains.map((c) => (
+              <div key={c.id} className="border border-gray-200 rounded p-3 text-xs space-y-1">
+                <div className="flex justify-between font-medium">
+                  <span>{c.name}</span>
+                  <span className="font-mono text-blue-600">{c.state}</span>
+                </div>
+                <div className="font-mono text-[11px] text-gray-500">
+                  {c.nodes.map((n) => `${n.key}:${n.state}`).join(" → ")}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="border border-gray-200 rounded-lg p-5 space-y-3">
+          <h3 className="text-sm font-semibold">Mass Rebuilds</h3>
+          <div className="flex gap-2">
+            <input
+              value={mrName}
+              onChange={(e) => setMrName(e.target.value)}
+              className="border border-gray-200 rounded-md px-2.5 py-1 text-xs flex-1"
+            />
+            <select
+              value={mrTarget}
+              onChange={(e) => setMrTarget(e.target.value)}
+              className="border border-gray-200 rounded-md px-2.5 py-1 text-xs font-mono"
+            >
+              {targets.map((t) => (
+                <option key={t.id} value={t.name}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            <button
+              onClick={async () => {
+                await api.createMassRebuild({
+                  name: mrName,
+                  target_name: mrTarget,
+                  use_side_tag: true,
+                });
+                onNotify(`Started mass rebuild ${mrName}`);
+                onRefresh();
+              }}
+              className="px-2.5 py-1 rounded bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+            >
+              Start
+            </button>
+          </div>
+          {massRebuilds.map((m) => (
+            <div key={m.id} className="border border-gray-200 rounded p-3 text-xs">
+              <div className="flex justify-between font-medium">
+                <span>{m.name}</span>
+                <span className="font-mono">{m.state}</span>
+              </div>
+              <div className="font-mono text-[11px] text-gray-500 mt-1">
+                {m.succeeded_packages}/{m.total_packages} ok · {m.failed_packages} failed
+                {m.side_tag ? ` · side-tag: ${m.side_tag}` : ""}
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="border border-gray-200 rounded-lg p-5 space-y-3">
+        <h3 className="text-sm font-semibold">Multi-Region Mirrors & CDN</h3>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+          <input
+            value={mirrorName}
+            onChange={(e) => setMirrorName(e.target.value)}
+            className="border border-gray-200 rounded-md px-2.5 py-1.5 text-xs"
+            placeholder="Mirror name"
+          />
+          <input
+            value={mirrorRegion}
+            onChange={(e) => setMirrorRegion(e.target.value)}
+            className="border border-gray-200 rounded-md px-2.5 py-1.5 text-xs font-mono"
+            placeholder="Region"
+          />
+          <input
+            value={mirrorUrl}
+            onChange={(e) => setMirrorUrl(e.target.value)}
+            className="border border-gray-200 rounded-md px-2.5 py-1.5 text-xs font-mono"
+            placeholder="https://mirror..."
+          />
+          <button
+            onClick={async () => {
+              await api.upsertMirror({
+                name: mirrorName,
+                region: mirrorRegion,
+                base_url: mirrorUrl,
+                sync_mode: "cdn",
+              });
+              onNotify(`Saved mirror ${mirrorName}`);
+              onRefresh();
+            }}
+            className="px-3 py-1.5 rounded-md bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+          >
+            Add Mirror
+          </button>
+        </div>
+        <div className="divide-y divide-gray-200 border border-gray-200 rounded-md">
+          {mirrors.length === 0 ? (
+            <div className="p-3 text-xs text-gray-500">No mirrors configured yet.</div>
+          ) : (
+            mirrors.map((m) => (
+              <div key={m.id} className="p-3 flex items-center justify-between text-xs">
+                <div>
+                  <span className="font-mono font-medium">{m.name}</span>
+                  <span className="ml-2 text-gray-500">
+                    [{m.region}] {m.base_url} · {m.last_status}
+                  </span>
+                </div>
+                <button
+                  onClick={async () => {
+                    await api.syncMirror(m.id);
+                    onNotify(`Synced mirror ${m.name}`);
+                    onRefresh();
+                  }}
+                  className="px-2.5 py-1 rounded border border-gray-200 hover:bg-gray-50 font-medium"
+                >
+                  Sync Now
+                </button>
+              </div>
+            ))
           )}
         </div>
       </div>

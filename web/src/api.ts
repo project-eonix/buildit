@@ -1,11 +1,17 @@
 import type {
   AuditLogEntry,
+  BuildDiagnostics,
   BuildRecord,
+  ChainBuildRecord,
   DistroProfileDto,
   EnvImageRecord,
+  MassRebuildRecord,
+  MirrorRecord,
   OverviewStats,
   PackageSummary,
   PublicKeyMeta,
+  ReproReport,
+  SideTagSummary,
   TagRecord,
   TargetRecord,
   WebhookRecord,
@@ -59,6 +65,7 @@ export const api = {
     arches: string[];
     build_deps: string[];
     is_scratch: boolean;
+    compile_cache_mode?: "strict" | "fast";
   }) => req<BuildRecord>("/api/v1/builds", { method: "POST", body: JSON.stringify(body) }),
   uploadBuild: (form: FormData) =>
     req<BuildRecord>("/api/v1/builds/upload", { method: "POST", body: form }),
@@ -84,10 +91,42 @@ export const api = {
       body: JSON.stringify({ pinned }),
     }),
   gcEnv: (dry_run: boolean) =>
-    req<{ dry_run: boolean; reclaimable_count: number; keys: string[] }>("/api/v1/env-images/gc", {
+    req<{ dry_run: boolean; reclaimable_count: number; reclaimable_bytes?: number; keys: string[] }>(
+      "/api/v1/env-images/gc",
+      {
+        method: "POST",
+        body: JSON.stringify({ dry_run }),
+      }
+    ),
+  warmEnv: () =>
+    req<{ warmed: unknown[] }>("/api/v1/env-images/warm", {
       method: "POST",
-      body: JSON.stringify({ dry_run }),
+      body: JSON.stringify({}),
     }),
+  diagnostics: (id: string) => req<BuildDiagnostics>(`/api/v1/builds/${id}/diagnostics`),
+  reproReports: (id: string) => req<ReproReport[]>(`/api/v1/builds/${id}/reproducibility`),
+  verifyRepro: (id: string) =>
+    req<{ status: string; rebuild_id?: string }>(`/api/v1/builds/${id}/verify-repro`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  sideTags: () => req<SideTagSummary[]>("/api/v1/side-tags"),
+  createSideTag: (body: { base_tag: string; name?: string }) =>
+    req("/api/v1/side-tags", { method: "POST", body: JSON.stringify(body) }),
+  mergeSideTag: (name: string) =>
+    req(`/api/v1/side-tags/${encodeURIComponent(name)}/merge`, { method: "POST" }),
+  chains: () => req<ChainBuildRecord[]>("/api/v1/chains"),
+  massRebuilds: () => req<MassRebuildRecord[]>("/api/v1/mass-rebuilds"),
+  createMassRebuild: (body: { name: string; target_name: string; use_side_tag: boolean }) =>
+    req<MassRebuildRecord>("/api/v1/mass-rebuilds", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  mirrors: () => req<MirrorRecord[]>("/api/v1/mirrors"),
+  upsertMirror: (body: { name: string; region: string; base_url: string; sync_mode: string }) =>
+    req<MirrorRecord>("/api/v1/mirrors", { method: "POST", body: JSON.stringify(body) }),
+  syncMirror: (id: string) =>
+    req<MirrorRecord>(`/api/v1/mirrors/${id}/sync`, { method: "POST" }),
   keys: () => req<PublicKeyMeta[]>("/api/v1/keys"),
   workers: () => req<WorkerRecord[]>("/api/v1/workers"),
   webhooks: () => req<WebhookRecord[]>("/api/v1/webhooks"),

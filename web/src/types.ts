@@ -59,6 +59,7 @@ export interface BuildManifest {
 export interface BuildArtifactDto {
   filename: string;
   arch: string;
+  kind?: string;
   size_bytes: number;
   sha256: string;
   signed: boolean;
@@ -89,6 +90,7 @@ export interface BuildRecord {
   repo_index_sha256: string | null;
   base_dockerfile: string | null;
   buildroot_dockerfile: string | null;
+  compile_cache_mode?: "strict" | "fast";
   created_by: string;
   created_at: string;
   finished_at: string | null;
@@ -189,4 +191,88 @@ export interface AuditLogEntry {
   resource_type: string;
   resource_id: string;
   created_at: string;
+}
+
+export interface SideTagSummary {
+  id: string;
+  name: string;
+  distro_profile_id: string;
+  base_tag: string | null;
+  locked: boolean;
+  archived: boolean;
+  merged_at: string | null;
+  description: string;
+  build_count: number;
+  succeeded_count: number;
+}
+
+export interface ChainNodeRecord {
+  key: string;
+  package_name: string;
+  nvr: string;
+  depends_on: string[];
+  build_id: string | null;
+  state: string;
+}
+
+export interface ChainBuildRecord {
+  id: string;
+  name: string;
+  target_name: string;
+  state: string;
+  nodes: ChainNodeRecord[];
+  created_by: string;
+  created_at: string;
+}
+
+export interface MassRebuildRecord {
+  id: string;
+  name: string;
+  target_name: string;
+  side_tag: string | null;
+  state: string;
+  total_packages: number;
+  succeeded_packages: number;
+  failed_packages: number;
+  waves: { wave_index: number; packages: string[]; state: string }[];
+  created_at: string;
+}
+
+export interface MirrorRecord {
+  id: string;
+  name: string;
+  region: string;
+  base_url: string;
+  sync_mode: string;
+  enabled: boolean;
+  last_synced_at: string | null;
+  last_status: string;
+}
+
+export interface ReproReport {
+  id: string;
+  build_id: string;
+  rebuild_id: string | null;
+  reproducible: boolean;
+  summary: string;
+  artifact_diffs: {
+    filename: string;
+    arch: string;
+    matched: boolean;
+    diff_summary: string;
+  }[];
+  diffoscope_output: string | null;
+  created_at: string;
+}
+
+export interface BuildDiagnostics {
+  build_id: string;
+  state: BuildState;
+  error_summary: string | null;
+  failure_log_tail: string[];
+  detected_issues: string[];
+  last_good_build_id: string | null;
+  last_good_nvr: string | null;
+  deps_added: string[];
+  deps_removed: string[];
 }

@@ -17,6 +17,8 @@ struct Cli {
 enum Commands {
     /// Show hub overview metrics.
     Overview,
+    /// Fetch Prometheus metrics text from /metrics.
+    Metrics,
     /// List registered packages across distros.
     Packages,
     /// Register or update a first-class package.
@@ -61,6 +63,9 @@ enum Commands {
         deps: Vec<String>,
         #[arg(long)]
         scratch: bool,
+        /// Compile cache mode: "strict" (default) or "fast".
+        #[arg(long, default_value = "strict")]
+        compile_cache: String,
     },
     /// Promote a succeeded build into a release tag.
     Promote {
@@ -69,8 +74,73 @@ enum Commands {
         #[arg(long)]
         tag: String,
     },
+    /// Fetch SPDX or CycloneDX SBOM for a build.
+    Sbom {
+        #[arg(long)]
+        build_id: String,
+        #[arg(long, default_value = "spdx")]
+        format: String,
+    },
+    /// Fetch SLSA v1.0 provenance attestation for a build.
+    Provenance {
+        #[arg(long)]
+        build_id: String,
+    },
+    /// Inspect failure log tail and dependency diff against last good build.
+    Diagnostics {
+        #[arg(long)]
+        build_id: String,
+    },
+    /// Trigger or compute reproducibility verification for a build.
+    VerifyRepro {
+        #[arg(long)]
+        build_id: String,
+        #[arg(long)]
+        compare_build_id: Option<String>,
+    },
+    /// List isolated side-tags.
+    SideTags,
+    /// Create a new side-tag branched from a base tag.
+    CreateSideTag {
+        #[arg(long)]
+        base_tag: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Atomically merge a side-tag back into its base tag.
+    MergeSideTag {
+        #[arg(long)]
+        name: String,
+    },
+    /// List Chain Build DAGs.
+    Chains,
+    /// List Mass Rebuilds.
+    MassRebuilds,
+    /// List multi-region mirrors / CDN endpoints.
+    Mirrors,
+    /// Trigger mirror synchronization.
+    SyncMirror {
+        #[arg(long)]
+        id: String,
+    },
     /// List cached images (base / buildroot).
     Env,
+    /// Pre-warm base images for active profiles.
+    WarmEnv {
+        #[arg(long)]
+        distro: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+    },
+    /// Run reference-counted LRU garbage collection on env cache.
+    GcEnv {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        max_age_hours: Option<u64>,
+        #[arg(long)]
+        max_total_bytes: Option<u64>,
+    },
     /// List loaded distribution profiles.
     Profiles,
     /// List registered worker nodes.
@@ -101,6 +171,7 @@ async fn main() -> Result<()> {
 
     let resp = match cli.command {
         Commands::Overview => send_get("/api/v1/overview").send().await?,
+        Commands::Metrics => send_get("/metrics").send().await?,
         Commands::Packages => send_get("/api/v1/packages").send().await?,
         Commands::CreatePkg {
             name,
@@ -141,6 +212,30 @@ async fn main() -> Result<()> {
         }
         Commands::Builds => send_get("/api/v1/builds").send().await?,
         Commands::Env => send_get("/api/v1/env-images").send().await?,
+        Commands::WarmEnv { distro, arch } => {
+            send_post(
+                "/api/v1/env-images/warm",
+                json!({ "distro_profile_id": distro, "arch": arch }),
+            )
+            .send()
+            .await?
+        }
+        Commands::GcEnv {
+            dry_run,
+            max_age_hours,
+            max_total_bytes,
+        } => {
+            send_post(
+                "/api/v1/env-images/gc",
+                json!({
+                    "dry_run": dry_run,
+                    "max_age_hours": max_age_hours,
+                    "max_total_bytes": max_total_bytes,
+                }),
+            )
+            .send()
+            .await?
+        }
         Commands::Profiles => send_get("/api/v1/distros/profiles").send().await?,
         Commands::Workers => send_get("/api/v1/workers").send().await?,
         Commands::Submit {
@@ -151,6 +246,7 @@ async fn main() -> Result<()> {
             source_ref,
             deps,
             scratch,
+            compile_cache,
         } => {
             send_post(
                 "/api/v1/builds",
@@ -161,7 +257,8 @@ async fn main() -> Result<()> {
                     "source_uri": source_uri,
                     "source_ref": source_ref,
                     "build_deps": deps,
-                    "is_scratch": scratch
+                    "is_scratch": scratch,
+                    "compile_cache_mode": compile_cache,
                 }),
             )
             .send()
@@ -169,6 +266,54 @@ async fn main() -> Result<()> {
         }
         Commands::Promote { build_id, tag } => {
             send_post(&format!("/api/v1/tags/{tag}/promote"), json!({ "build_id": build_id }))
+                .send()
+                .await?
+        }
+        Commands::Sbom { build_id, format } => {
+            send_get(&format!("/api/v1/builds/{build_id}/sbom?format={format}"))
+                .send()
+                .await?
+        }
+        Commands::Provenance { build_id } => {
+            send_get(&format!("/api/v1/builds/{build_id}/provenance"))
+                .send()
+                .await?
+        }
+        Commands::Diagnostics { build_id } => {
+            send_get(&format!("/api/v1/builds/{build_id}/diagnostics"))
+                .send()
+                .await?
+        }
+        Commands::VerifyRepro {
+            build_id,
+            compare_build_id,
+        } => {
+            send_post(
+                &format!("/api/v1/builds/{build_id}/verify-repro"),
+                json!({ "compare_build_id": compare_build_id }),
+            )
+            .send()
+            .await?
+        }
+        Commands::SideTags => send_get("/api/v1/side-tags").send().await?,
+        Commands::CreateSideTag { base_tag, name } => {
+            send_post(
+                "/api/v1/side-tags",
+                json!({ "base_tag": base_tag, "name": name }),
+            )
+            .send()
+            .await?
+        }
+        Commands::MergeSideTag { name } => {
+            send_post(&format!("/api/v1/side-tags/{name}/merge"), json!({}))
+                .send()
+                .await?
+        }
+        Commands::Chains => send_get("/api/v1/chains").send().await?,
+        Commands::MassRebuilds => send_get("/api/v1/mass-rebuilds").send().await?,
+        Commands::Mirrors => send_get("/api/v1/mirrors").send().await?,
+        Commands::SyncMirror { id } => {
+            send_post(&format!("/api/v1/mirrors/{id}/sync"), json!({}))
                 .send()
                 .await?
         }
