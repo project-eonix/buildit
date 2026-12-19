@@ -16,7 +16,8 @@ pub use env_key::{
 };
 pub use model::{
     ArtifactRecord, BuildConfig, BuildManifest, BuildState, BuildrootConfig, BuildrootMode,
-    DistroFamily, DistroProfile, EnvImageRecord, EnvLayerKind, LogEntry, RepoConfig, RepositoryDef,
-    SignAlgo, SourceConfig, SourceType, TaskKind, TaskState,
+    CompileCacheConfig, CompileCacheMode, DistroFamily, DistroProfile, EnvImageRecord,
+    EnvLayerKind, LogEntry, RepoConfig, RepositoryDef, SignAlgo, SourceConfig, SourceType,
+    TaskKind, TaskState,
 };
 pub use runtime::{BindMount, ContainerRuntime, ImageBuildSpec, RunOptions, RuntimeError, RuntimeLogLine};

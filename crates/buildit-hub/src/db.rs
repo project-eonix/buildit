@@ -3,8 +3,8 @@
 //! Activated when `BUILDIT_DATABASE_URL` is configured.
 
 use buildit_core::{
-    BuildManifest, BuildState, BuildrootMode, DistroProfile, EnvImageRecord, EnvLayerKind,
-    SourceType,
+    BuildManifest, BuildState, BuildrootMode, CompileCacheMode, DistroProfile, EnvImageRecord,
+    EnvLayerKind, SourceType,
 };
 use buildit_distro::parse_and_validate_profile;
 use chrono::{DateTime, Utc};
@@ -386,14 +386,14 @@ impl Db {
                 source_type, source_uri, source_ref, source_commit, arches, tags,
                 env_key, env_cache_hit, base_cache_hit, state, error_summary,
                 manifest_json, artifacts_json, repo_index_sha256,
-                base_dockerfile, buildroot_dockerfile, created_by, created_at, finished_at
+                base_dockerfile, buildroot_dockerfile, compile_cache_mode, created_by, created_at, finished_at
             )
             VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
                 $8, $9, $10, $11, $12, $13,
                 $14, $15, $16, $17, $18,
                 $19, $20, $21,
-                $22, $23, $24, $25, $26
+                $22, $23, $24, $25, $26, $27
             )
             ON CONFLICT (id) DO UPDATE SET
                 source_commit = EXCLUDED.source_commit,
@@ -408,6 +408,7 @@ impl Db {
                 repo_index_sha256 = EXCLUDED.repo_index_sha256,
                 base_dockerfile = EXCLUDED.base_dockerfile,
                 buildroot_dockerfile = EXCLUDED.buildroot_dockerfile,
+                compile_cache_mode = EXCLUDED.compile_cache_mode,
                 finished_at = EXCLUDED.finished_at
             "#,
         )
@@ -434,6 +435,7 @@ impl Db {
         .bind(&b.repo_index_sha256)
         .bind(&b.base_dockerfile)
         .bind(&b.buildroot_dockerfile)
+        .bind(b.compile_cache_mode.as_str())
         .bind(&b.created_by)
         .bind(b.created_at)
         .bind(b.finished_at)
@@ -692,7 +694,7 @@ impl Db {
                    b.source_ref, b.source_commit, b.arches, b.tags, b.state,
                    b.env_key, b.env_cache_hit, b.base_cache_hit, b.error_summary,
                    b.manifest_json, b.artifacts_json, b.repo_index_sha256,
-                   b.base_dockerfile, b.buildroot_dockerfile, b.created_by,
+                   b.base_dockerfile, b.buildroot_dockerfile, b.compile_cache_mode, b.created_by,
                    b.created_at, b.finished_at
             FROM builds b
             JOIN targets tg ON tg.id = b.target_id
@@ -735,6 +737,11 @@ impl Db {
                     repo_index_sha256: r.get("repo_index_sha256"),
                     base_dockerfile: r.get("base_dockerfile"),
                     buildroot_dockerfile: r.get("buildroot_dockerfile"),
+                    compile_cache_mode: if r.get::<String, _>("compile_cache_mode") == "fast" {
+                        CompileCacheMode::Fast
+                    } else {
+                        CompileCacheMode::Strict
+                    },
                     created_by: r.get("created_by"),
                     created_at: r.get("created_at"),
                     finished_at: r.get("finished_at"),
@@ -1048,6 +1055,8 @@ mod tests {
             auth_required: false,
             real_workers: true,
             s3: None,
+            oidc: None,
+            sso_user_header: None,
         };
         let state = AppState::bootstrap(PathBuf::from("../../profiles"), cfg, "bi_test".into(), Some(db.clone()));
         state.hydrate_from_db().await;

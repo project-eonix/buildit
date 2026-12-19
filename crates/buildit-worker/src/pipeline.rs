@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use buildit_core::{
-    BaseEnvCacheSpec, BindMount, BuildContext, BuildManifest, ContainerRuntime, DistroProfile,
-    ENV_KEY_SCHEMA_VERSION, EnvCacheSpec, ImageBuildSpec, RunOptions, RuntimeLogLine,
-    format_oci_ref,
+    BaseEnvCacheSpec, BindMount, BuildContext, BuildManifest, CompileCacheConfig,
+    CompileCacheMode, ContainerRuntime, DistroProfile, ENV_KEY_SCHEMA_VERSION, EnvCacheSpec,
+    ImageBuildSpec, RunOptions, RuntimeLogLine, format_oci_ref,
 };
 use buildit_distro::driver_for_family;
 use buildit_storage::OciRegistryClient;
@@ -82,6 +82,7 @@ pub struct PipelineExecutionRequest {
     pub resolved_deps: Vec<String>,
     pub platform: Option<String>,
     pub push_to_registry: bool,
+    pub compile_cache: Option<CompileCacheConfig>,
 }
 
 /// Execute the reproducible two-stage buildroot + offline package build pipeline.
@@ -262,10 +263,61 @@ pub async fn run_build_pipeline(
     let mut step = driver.build_package_plan(&ctx, &req.profile);
     step.network_enabled = false; // hard invariant
 
+    let mut mounts = vec![
+        BindMount {
+            host_path: req.source_dir.clone(),
+            container_path: "/workspace/src".into(),
+            read_only: true,
+        },
+        BindMount {
+            host_path: req.output_dir.clone(),
+            container_path: "/workspace/out".into(),
+            read_only: false,
+        },
+    ];
+
+    let cache_mode = req
+        .compile_cache
+        .as_ref()
+        .map(|c| c.mode)
+        .unwrap_or(CompileCacheMode::Strict);
+    if let Some(cc) = &req.compile_cache
+        && cc.mode == CompileCacheMode::Fast
+    {
+        let cache_dir = req.work_dir.join("compile-cache");
+        tokio::fs::create_dir_all(&cache_dir).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o777));
+        }
+        mounts.push(BindMount {
+            host_path: cache_dir,
+            container_path: "/workspace/ccache".into(),
+            read_only: false,
+        });
+        step.env
+            .insert("CCACHE_DIR".into(), "/workspace/ccache".into());
+        step.env
+            .insert("SCCACHE_DIR".into(), "/workspace/ccache".into());
+        if cc.tool.eq_ignore_ascii_case("sccache") {
+            step.env.insert("RUSTC_WRAPPER".into(), "sccache".into());
+        }
+        emit(
+            &log_tx,
+            format!(
+                "[stage2] compile cache enabled (mode=fast tool={} offline=true)",
+                cc.tool
+            ),
+        )
+        .await;
+    }
+
     emit(
         &log_tx,
         format!(
-            "[stage2] running isolated offline build (network=none) in {}",
+            "[stage2] running isolated offline build (network=none, cache={}) in {}",
+            cache_mode.as_str(),
             plan.buildroot_image_ref
         ),
     )
@@ -277,18 +329,7 @@ pub async fn run_build_pipeline(
             RunOptions {
                 image: plan.buildroot_image_ref.clone(),
                 step,
-                mounts: vec![
-                    BindMount {
-                        host_path: req.source_dir.clone(),
-                        container_path: "/workspace/src".into(),
-                        read_only: true,
-                    },
-                    BindMount {
-                        host_path: req.output_dir.clone(),
-                        container_path: "/workspace/out".into(),
-                        read_only: false,
-                    },
-                ],
+                mounts,
                 memory_limit_mb: Some(4096),
                 cpus: None,
                 timeout_secs: 3600,
@@ -329,6 +370,7 @@ pub async fn run_build_pipeline(
         source_sha256: req.source_sha256.clone(),
         resolved_build_deps: plan.env_spec.sorted_build_deps,
         network_isolated: true,
+        compile_cache_mode: cache_mode,
         built_at: Utc::now(),
     };
 
@@ -449,6 +491,7 @@ mod tests {
             resolved_deps: vec!["python3".into()],
             platform: None,
             push_to_registry: false,
+            compile_cache: None,
         };
         let rt = MockRuntime::default();
         let oci = OciRegistryClient::new(true);

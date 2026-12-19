@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use buildit_core::{ContainerRuntime, DistroProfile, ImageBuildSpec, RuntimeLogLine};
+use buildit_core::{
+    CompileCacheConfig, CompileCacheMode, ContainerRuntime, DistroProfile, ImageBuildSpec,
+    RuntimeLogLine,
+};
 use buildit_distro::load_profile_file;
 use buildit_runtime::DockerBuildKitRuntime;
 use buildit_storage::OciRegistryClient;
@@ -96,6 +99,8 @@ struct LeasedTask {
     source_ref: String,
     profile_yaml: String,
     extra_deps: Vec<String>,
+    #[serde(default)]
+    compile_cache_mode: CompileCacheMode,
 }
 
 fn sandbox_image_for(profile: &DistroProfile) -> String {
@@ -172,6 +177,7 @@ async fn main() -> Result<()> {
                 resolved_deps: deps,
                 platform: None,
                 push_to_registry: true,
+                compile_cache: None,
             };
             let manifest = run_build_pipeline(&req, &rt, &oci, None).await?;
             let artifacts = collect_package_artifacts(&out_dir, &loaded);
@@ -454,6 +460,14 @@ async fn execute_leased_task(
         resolved_deps: deps,
         platform: None,
         push_to_registry: true,
+        compile_cache: Some(CompileCacheConfig {
+            mode: task.compile_cache_mode,
+            tool: std::env::var("BUILDIT_COMPILE_CACHE_TOOL")
+                .unwrap_or_else(|_| "sccache".into()),
+            s3_endpoint: std::env::var("BUILDIT_S3_ENDPOINT").ok(),
+            s3_bucket: std::env::var("BUILDIT_S3_BUCKET").ok(),
+            s3_prefix: format!("compile-cache/{}/{}", profile.profile_key(), task.arch),
+        }),
     };
 
     let mut manifest = run_build_pipeline(&req, runtime, oci, Some(log_tx)).await?;

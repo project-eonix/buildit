@@ -223,6 +223,7 @@ mod tests {
             repo_index_sha256: None,
             base_dockerfile: None,
             buildroot_dockerfile: None,
+            compile_cache_mode: buildit_core::CompileCacheMode::Strict,
             created_by: "admin".into(),
             created_at: Utc::now(),
             finished_at: Some(Utc::now()),

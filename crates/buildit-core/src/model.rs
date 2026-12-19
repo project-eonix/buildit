@@ -4,6 +4,35 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CompileCacheMode {
+    /// Strict reproducible mode: no shared compile cache (default).
+    #[default]
+    Strict,
+    /// Fast mode: opt-in sccache/ccache synced with S3/MinIO while keeping Stage 2 offline.
+    Fast,
+}
+
+impl CompileCacheMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Fast => "fast",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompileCacheConfig {
+    pub mode: CompileCacheMode,
+    /// "sccache" or "ccache"
+    pub tool: String,
+    pub s3_endpoint: Option<String>,
+    pub s3_bucket: Option<String>,
+    pub s3_prefix: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DistroFamily {
@@ -272,6 +301,8 @@ pub struct BuildManifest {
     pub source_sha256: Option<String>,
     pub resolved_build_deps: Vec<String>,
     pub network_isolated: bool,
+    #[serde(default)]
+    pub compile_cache_mode: CompileCacheMode,
     pub built_at: DateTime<Utc>,
 }
 

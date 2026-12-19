@@ -316,7 +316,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "buildit-core",
+ "chrono",
  "hex",
+ "hmac",
  "reqwest",
  "serde",
  "serde_json",

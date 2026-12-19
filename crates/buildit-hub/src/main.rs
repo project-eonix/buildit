@@ -19,6 +19,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::api::build_router;
+use crate::auth::OidcConfig;
 use crate::db::Db;
 use crate::state::{AppState, HubConfig, S3StoreSettings};
 
@@ -87,6 +88,32 @@ async fn main() -> Result<()> {
         _ => None,
     };
 
+    let oidc = match (
+        std::env::var("BUILDIT_OIDC_ISSUER").ok(),
+        std::env::var("BUILDIT_OIDC_CLIENT_ID").ok(),
+    ) {
+        (Some(issuer), Some(client_id)) if !issuer.is_empty() && !client_id.is_empty() => {
+            let hs256_secret = std::env::var("BUILDIT_OIDC_HS256_SECRET").ok();
+            let rs256_pubkey_pem = std::env::var("BUILDIT_OIDC_RS256_PUBKEY_FILE")
+                .ok()
+                .and_then(|p| std::fs::read_to_string(p).ok());
+            let roles_claim =
+                std::env::var("BUILDIT_OIDC_ROLES_CLAIM").unwrap_or_else(|_| "roles".into());
+            info!(issuer = %issuer, client_id = %client_id, "enabled OIDC/SSO auth provider");
+            Some(OidcConfig {
+                issuer,
+                client_id,
+                hs256_secret,
+                rs256_pubkey_pem,
+                roles_claim,
+            })
+        }
+        _ => None,
+    };
+    let sso_user_header = std::env::var("BUILDIT_SSO_HEADER_USER")
+        .ok()
+        .filter(|s| !s.is_empty());
+
     let cfg = HubConfig {
         registry,
         data_dir,
@@ -96,6 +123,8 @@ async fn main() -> Result<()> {
         auth_required,
         real_workers,
         s3,
+        oidc,
+        sso_user_header,
     };
     let state = AppState::bootstrap(profiles_dir, cfg, admin_token, db);
     state.ensure_storage_ready().await;

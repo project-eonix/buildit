@@ -308,6 +308,7 @@ mod tests {
                 source_sha256: Some("cafebabe".into()),
                 resolved_build_deps: vec!["go".into(), "make".into()],
                 network_isolated: true,
+                compile_cache_mode: buildit_core::CompileCacheMode::Strict,
                 built_at: now,
             }),
             artifacts: vec![BuildArtifactDto {
@@ -322,6 +323,7 @@ mod tests {
             repo_index_sha256: Some("feedface".into()),
             base_dockerfile: None,
             buildroot_dockerfile: None,
+            compile_cache_mode: buildit_core::CompileCacheMode::Strict,
             created_by: "admin".into(),
             created_at: now,
             finished_at: Some(now),

@@ -9,8 +9,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use buildit_core::{
-    BaseEnvCacheSpec, BuildManifest, BuildState, DistroFamily, ENV_KEY_SCHEMA_VERSION,
-    EnvCacheSpec, EnvImageRecord, EnvLayerKind, Principal, Role, SourceType, format_oci_ref,
+    BaseEnvCacheSpec, BuildManifest, BuildState, CompileCacheMode, DistroFamily,
+    ENV_KEY_SCHEMA_VERSION, EnvCacheSpec, EnvImageRecord, EnvLayerKind, Principal, Role,
+    SourceType, format_oci_ref,
 };
 use buildit_distro::{driver_for_family, parse_and_validate_profile};
 use buildit_signer::{sign_and_index_apk_repo_docker, sign_and_index_rpm_repo_docker};
@@ -837,6 +838,8 @@ struct SubmitBuildReq {
     build_deps: Vec<String>,
     #[serde(default)]
     is_scratch: bool,
+    #[serde(default)]
+    compile_cache_mode: CompileCacheMode,
 }
 
 struct EnqueueBuildParams {
@@ -849,6 +852,7 @@ struct EnqueueBuildParams {
     arches: Vec<String>,
     build_deps: Vec<String>,
     is_scratch: bool,
+    compile_cache_mode: CompileCacheMode,
     actor: String,
 }
 
@@ -866,6 +870,7 @@ async fn enqueue_build(
         arches,
         build_deps,
         is_scratch,
+        compile_cache_mode,
         actor,
     } = params;
 
@@ -1010,6 +1015,7 @@ async fn enqueue_build(
         repo_index_sha256: None,
         base_dockerfile: None,
         buildroot_dockerfile: None,
+        compile_cache_mode,
         created_by: actor.clone(),
         created_at: Utc::now(),
         finished_at: None,
@@ -1100,6 +1106,7 @@ async fn enqueue_build(
             source_sha256: None,
             resolved_build_deps: env_spec.sorted_build_deps,
             network_isolated: true,
+            compile_cache_mode,
             built_at: Utc::now(),
         };
         let mut builds = state_bg.builds.write().await;
@@ -1134,6 +1141,7 @@ async fn submit_build(
             arches: req.arches,
             build_deps: req.build_deps,
             is_scratch: req.is_scratch,
+            compile_cache_mode: req.compile_cache_mode,
             actor: p.subject,
         },
     )
@@ -1212,6 +1220,7 @@ async fn upload_build(
             arches: vec![],
             build_deps: vec![],
             is_scratch,
+            compile_cache_mode: CompileCacheMode::Strict,
             actor: p.subject,
         },
     )
@@ -1297,6 +1306,7 @@ async fn rebuild_build(
             arches: orig.arches,
             build_deps: deps,
             is_scratch: true,
+            compile_cache_mode: CompileCacheMode::Strict,
             actor: p.subject,
         },
     )
@@ -1467,6 +1477,7 @@ async fn verify_build_repro(
             arches: orig.arches,
             build_deps: deps,
             is_scratch: true,
+            compile_cache_mode: CompileCacheMode::Strict,
             actor: p.subject,
         },
     )
@@ -1831,6 +1842,7 @@ async fn lease_task(
         "source_ref": build.source_ref,
         "profile_yaml": profile_yaml,
         "extra_deps": leased.extra_deps,
+        "compile_cache_mode": build.compile_cache_mode,
     }))
     .into_response()
 }
@@ -2427,6 +2439,7 @@ async fn receive_webhook(
             arches: vec![],
             build_deps: vec![],
             is_scratch: hook.scratch_on_pr,
+            compile_cache_mode: CompileCacheMode::Strict,
             actor: format!("webhook:{provider}"),
         },
     )
@@ -2833,6 +2846,7 @@ async fn create_chain(
                     arches: node.arches.clone(),
                     build_deps: node.build_deps.clone(),
                     is_scratch: false,
+                    compile_cache_mode: CompileCacheMode::Strict,
                     actor: p.subject.clone(),
                 },
             )
@@ -3052,6 +3066,7 @@ async fn create_mass_rebuild(
                     arches: vec![],
                     build_deps: vec![],
                     is_scratch: true,
+                    compile_cache_mode: CompileCacheMode::Strict,
                     actor: p.subject.clone(),
                 },
             )
@@ -3195,6 +3210,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                 arches: node.arches,
                 build_deps: node.build_deps,
                 is_scratch: false,
+                compile_cache_mode: CompileCacheMode::Strict,
                 actor,
             },
         )
@@ -3304,6 +3320,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                     arches: vec![],
                     build_deps: vec![],
                     is_scratch: true,
+                    compile_cache_mode: CompileCacheMode::Strict,
                     actor: actor.clone(),
                 },
             )
@@ -3350,6 +3367,8 @@ mod tests {
                 auth_required,
                 real_workers: true,
                 s3: None,
+                oidc: None,
+                sso_user_header: None,
             },
             "bi_test_admin".into(),
             None,

@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use buildit_core::{
-    BuildManifest, BuildState, DistroProfile, EnvImageRecord, LogEntry, Role, SourceType,
+    AuthProvider, BuildManifest, BuildState, CompileCacheMode, DistroProfile, EnvImageRecord,
+    LogEntry, Role, SourceType,
 };
 use buildit_distro::load_profiles_dir;
 use buildit_signer::{PublicKeyMeta, discover_dev_public_keys};
@@ -13,7 +14,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
 
-use crate::auth::{ApiTokenAuthProvider, AuthChain, bootstrap_admin_token};
+use crate::auth::{
+    ApiTokenAuthProvider, AuthChain, OidcAuthProvider, OidcConfig, TrustedHeaderAuthProvider,
+    bootstrap_admin_token,
+};
 use crate::db::Db;
 use crate::orchestration::{ChainBuildRecord, MassRebuildRecord};
 use crate::repro::ReproReport;
@@ -144,6 +148,8 @@ pub struct BuildRecord {
     pub repo_index_sha256: Option<String>,
     pub base_dockerfile: Option<String>,
     pub buildroot_dockerfile: Option<String>,
+    #[serde(default)]
+    pub compile_cache_mode: CompileCacheMode,
     pub created_by: String,
     pub created_at: DateTime<Utc>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -226,6 +232,8 @@ pub struct HubConfig {
     /// When true, submitted builds stay queued for real `buildit-worker` agents.
     pub real_workers: bool,
     pub s3: Option<S3StoreSettings>,
+    pub oidc: Option<OidcConfig>,
+    pub sso_user_header: Option<String>,
 }
 
 #[derive(Clone)]
@@ -393,9 +401,19 @@ impl AppState {
         }
 
         let tokens = Arc::new(RwLock::new(vec![bootstrap_admin_token(&admin_token)]));
-        let auth = Arc::new(AuthChain::new(vec![Arc::new(ApiTokenAuthProvider::new(
-            tokens.clone(),
-        ))]));
+        let mut providers: Vec<Arc<dyn AuthProvider>> = vec![Arc::new(
+            ApiTokenAuthProvider::new(tokens.clone()),
+        )];
+        if let Some(oidc_cfg) = &cfg.oidc {
+            providers.push(Arc::new(OidcAuthProvider::new(oidc_cfg.clone())));
+        }
+        if let Some(user_hdr) = &cfg.sso_user_header {
+            providers.push(Arc::new(TrustedHeaderAuthProvider {
+                user_header: user_hdr.clone(),
+                groups_header: "x-remote-groups".into(),
+            }));
+        }
+        let auth = Arc::new(AuthChain::new(providers));
 
         let tags = vec![
             TagRecord {
