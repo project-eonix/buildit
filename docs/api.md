@@ -1,58 +1,90 @@
 # buildit API Reference
 
 All management routes are prefixed with `/api/v1`. Protected routes authenticate
-through `AuthProvider` (`Authorization: Bearer <token>`) when
-`BUILDIT_AUTH_REQUIRED=1`.
+through `AuthProvider` (`Authorization: Bearer <token>` for API tokens or OIDC
+JWTs, or configured SSO proxy headers) when `BUILDIT_AUTH_REQUIRED=1`.
 
-## Health and Auth
+## Health, Metrics, and Auth
 - `GET /healthz` - Service, PostgreSQL, and worker-mode status
+- `GET /metrics` - Prometheus text exposition metrics
 - `GET /api/v1/auth/me` - Current authenticated `Principal`
 - `GET / POST /api/v1/auth/tokens` - List or create API tokens (admin)
 - `DELETE /api/v1/auth/tokens/{id}` - Revoke an API token (admin)
 
-## Distributions, Tags, Targets, and Packages
+## Distributions, Tags, Side-Tags, Targets, and Packages
 - `GET / POST /api/v1/distros/profiles` - List or import YAML distro profiles
 - `GET / POST /api/v1/tags` - List or create tags with inheritance metadata
 - `GET / POST /api/v1/tags/{tag}/packages` - Koji-style tag allowlist
   (`add-pkg`, including `blocked` flag)
 - `POST /api/v1/tags/{tag}/promote` - Copy signed artifacts to `{tag}` and
   re-run the isolated repository indexer
+- `GET / POST /api/v1/side-tags` - List or create isolated side-tags
+- `POST /api/v1/side-tags/{name}/merge` - Atomically merge side-tag builds into
+  their base tag and re-index once
+- `DELETE /api/v1/side-tags/{name}` - Archive an unmerged side-tag
 - `GET / POST /api/v1/targets` - List or create build targets
 - `GET / POST /api/v1/packages` - List or register first-class packages
 - `GET /api/v1/packages/{name}` - Package detail, tag bindings, and history
 
-## Builds, Artifacts, and Logs
+## Builds, Supply Chain, Reproducibility, and Diagnostics
 - `GET /api/v1/builds` - Filter builds (`distro`, `target`, `arch`, `state`,
   `scratch`)
-- `POST /api/v1/builds` - Queue a Git-backed build
+- `POST /api/v1/builds` - Queue a Git-backed build (supports
+  `compile_cache_mode: "strict" | "fast"`)
 - `POST /api/v1/builds/upload` - Upload `.src.rpm` or `APKBUILD` tarball
 - `GET /api/v1/builds/{id}` - Build details, manifest, artifacts, Dockerfiles
 - `POST /api/v1/builds/{id}/cancel` - Cancel a queued/active build
 - `POST /api/v1/builds/{id}/rebuild` - Trigger a scratch rebuild
 - `GET /api/v1/builds/{id}/logs` - Fetch stored build log lines
 - `GET /api/v1/builds/{id}/logs/stream` - Stream logs via SSE
-- `GET /artifacts/{build_id}/{filename}` - Download a built package artifact
+- `GET /api/v1/builds/{id}/sbom?format=spdx|cyclonedx` - Generate SPDX 2.3 or
+  CycloneDX 1.5 SBOM JSON
+- `GET /api/v1/builds/{id}/provenance` - Generate SLSA v1.0 provenance JSON
+- `POST /api/v1/builds/{id}/verify-repro` - Compare with another build or
+  schedule a double-build reproducibility check (`diffoscope` if installed)
+- `GET /api/v1/builds/{id}/reproducibility` - List reproducibility reports
+- `GET /api/v1/builds/{id}/diagnostics` - Failure log tail, heuristics, and
+  dependency diff vs last succeeded build
+- `GET /artifacts/{build_id}/{filename}` - Download artifact (immutable CDN
+  `Cache-Control` and `ETag`)
+
+## Chain Builds (DAG) and Mass Rebuilds
+- `GET / POST /api/v1/chains` - List or submit multi-package DAG chain builds
+- `GET /api/v1/chains/{id}` - Inspect DAG node states
+- `POST /api/v1/chains/{id}/cancel` - Cancel a running chain build
+- `GET / POST /api/v1/mass-rebuilds` - List or launch wave-based mass rebuilds
+- `GET /api/v1/mass-rebuilds/{id}` - Inspect mass rebuild wave progress
+- `POST /api/v1/mass-rebuilds/{id}/cancel` - Cancel a running mass rebuild
 
 ## Env Image Cache
-- `GET /api/v1/env-images` - List cached base and buildroot images
+- `GET /api/v1/env-images` - List cached base and buildroot images with sizes
 - `POST /api/v1/env-images/{env_key}/pin` - Pin or unpin an image
-- `POST /api/v1/env-images/gc` - Preview (`dry_run`) or run LRU GC
+- `POST /api/v1/env-images/warm` - Pre-warm base images for active profiles
+- `POST /api/v1/env-images/gc` - Preview (`dry_run`) or run reference-counted
+  LRU GC (`max_age_hours`, `max_total_bytes`)
 
 ## Workers and Task Lease Protocol
 - `GET /api/v1/workers` - List registered worker nodes
-- `POST /api/v1/workers/register` - Register worker arch and concurrency
+- `POST /api/v1/workers/register` - Register worker arch, runtime, concurrency
 - `POST /api/v1/workers/{id}/heartbeat` - Update worker heartbeat
 - `POST /api/v1/workers/{id}/lease` - Lease a queued task matching `arch`
   (returns `204` if none available; reclaims expired leases)
 - `POST /api/v1/tasks/{id}/logs` - Append live log lines for SSE streaming
-- `POST /api/v1/tasks/{id}/artifacts` - Upload artifact with SHA-256 check
-- `POST /api/v1/tasks/{id}/complete` - Save manifest and run isolated signer
-- `POST /api/v1/tasks/{id}/fail` - Mark task and build as failed
+- `POST /api/v1/tasks/{id}/artifacts` - Upload artifact (`pkg`/`debug`/`src`)
+  with SHA-256 check
+- `POST /api/v1/tasks/{id}/complete` - Save manifest, SBOM/SLSA, and run signer
+- `POST /api/v1/tasks/{id}/fail` - Mark task failed and trigger status write-back
 
-## Keys, Audit, Webhooks, and Repositories
+## Keys, Audit, Webhooks, Mirrors, and Repositories
 - `GET /api/v1/keys` - List public key metadata only (never private keys)
 - `GET /keys/{key_file}` - Export public key (`.pub` suffix accepted)
 - `GET /api/v1/audit` - List audit log entries
-- `GET / POST /api/v1/webhooks` - List or create webhook rules
+- `GET / POST /api/v1/webhooks` - List or create webhook rules (optional
+  `status_token` for PR/commit check write-back)
 - `POST /api/v1/webhooks/{provider}/{id}` - GitHub/GitLab/Gitea webhook
+- `GET / POST /api/v1/mirrors` - List or register multi-region mirrors / CDN
+- `DELETE /api/v1/mirrors/{id}` - Remove a mirror
+- `POST /api/v1/mirrors/{id}/sync` - Trigger mirror sync
+- `GET /repo/{distro}/{tag}/mirrorlist` - Plain-text mirrorlist for dnf/apk
 - `GET /repo/{distro}/{tag}/{*path}` - Serve signed packages and repo indexes
+  with CDN `Cache-Control` and `ETag`

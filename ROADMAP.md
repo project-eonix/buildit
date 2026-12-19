@@ -28,36 +28,42 @@ The project name is always lowercase **`buildit`**.
   signing, promotion re-indexing, strict HTTP package installs in clean
   containers)
 
-### Phase 2 - Developer Velocity and Supply Chain (P1)
-- [ ] **Full Persistence and Object Storage**: migrate remaining `buildit-hub`
+### Phase 2 - Developer Velocity and Supply Chain (P1 - Completed & Verified)
+- [x] **Full Persistence and Object Storage**: migrate remaining `buildit-hub`
   entities (`builds`, `tasks`, `env_images`, `tags`, `targets`, `webhooks`) to
-  PostgreSQL and implement the MinIO/S3 `ArtifactStore` backend
-- [ ] **Production Deployment Packaging**: production Dockerfiles for
+  PostgreSQL with startup hydration and implement the MinIO/S3 `ArtifactStore`
+  backend (`S3ArtifactStore` with SigV4)
+- [x] **Production Deployment Packaging**: production Dockerfiles for
   `buildit-hub` and `buildit-worker`, production Docker Compose stack, and
   systemd service units
-- [ ] **Chain Build / DAG**: orchestrate ordered multi-package builds once
-  upstream artifacts enter the build tag and generate a new repo snapshot
-- [ ] **Side-Tag**: isolated side tags for large toolchain or dependency
+- [x] **Chain Build / DAG**: orchestrate ordered multi-package builds once
+  upstream artifacts enter the build tag and advance unblocked DAG waves
+- [x] **Side-Tag**: isolated side tags for large toolchain or dependency
   rebuilds before atomic merge back into mainline tags
-- [ ] **Reproducibility Verification**: double-build hash comparison with
-  `diffoscope` diff reports
-- [ ] **SBOM and SLSA Provenance**: generate SPDX / CycloneDX SBOMs and build
-  provenance attestations
-- [ ] **Webhook Status Write-back and Diagnostics**: report GitHub/GitLab/Gitea
-  PR checks, surface failure log tails, and diff deps against last good build
-- [ ] **Debuginfo and Source Archival**: retain `debuginfo` / `debugsource`
-  packages alongside SRPMs and source tarballs
-- [ ] **Cache Warming and Automatic GC**: scheduled base image pre-warming and
+- [x] **Reproducibility Verification**: double-build hash comparison with
+  optional `diffoscope` diff reports
+- [x] **SBOM and SLSA Provenance**: generate SPDX 2.3 / CycloneDX 1.5 SBOMs
+  and SLSA v1.0 provenance attestations
+- [x] **Webhook Status Write-back and Diagnostics**: report GitHub/GitLab/Gitea
+  PR/commit checks, surface failure log tails, and diff deps against last good
+  build
+- [x] **Debuginfo and Source Archival**: classify and retain `debuginfo` /
+  `debugsource` packages alongside SRPMs and source tarballs
+- [x] **Cache Warming and Automatic GC**: base image pre-warming and
   reference-counted LRU eviction for unpinned base/buildroot images
 
-### Phase 3 - Scale and Multi-Tenancy (P2)
-- [ ] **Kubernetes Deployment and Pod Runtime**: Kubernetes deployment
-  manifests / Helm chart for `buildit-hub` and `buildit-worker`, plus a K8s Pod
-  `ContainerRuntime` with rootless BuildKit, Kata Containers, or gVisor
-- [ ] **OIDC / SSO Auth Plugin**: plug OIDC/OAuth2/LDAP and RBAC into the
-  existing `AuthProvider` trait
-- [ ] **Distributed Compile Cache (`sccache` / `ccache`)**: S3/MinIO-backed
-  object cache with an explicit strict-vs-fast toggle
-- [ ] **Mass Rebuild**: distribution-wide rebuild and bootstrap orchestration
-- [ ] **Observability and Distribution**: Prometheus metrics, OpenTelemetry
-  tracing, and multi-region mirrors / CDN
+### Phase 3 - Scale and Multi-Tenancy (P2 - Completed & Verified)
+- [x] **Kubernetes Deployment and Pod Runtime**: Kubernetes deployment
+  manifests and Helm chart for `buildit-hub` and `buildit-worker`, plus
+  `KubernetesPodRuntime` with rootless BuildKit, Kata Containers, or gVisor
+  and deny-all egress NetworkPolicy
+- [x] **OIDC / SSO Auth Plugin**: plug `OidcAuthProvider` (HS256/RS256 JWT +
+  RBAC claim mapping) and `TrustedHeaderAuthProvider` into `AuthProvider`
+- [x] **Distributed Compile Cache (`sccache` / `ccache`)**: S3/MinIO-backed
+  object cache with an explicit strict-vs-fast toggle while keeping Stage 2
+  offline (`--network=none`)
+- [x] **Mass Rebuild**: distribution-wide rebuild and wave orchestration with
+  optional side-tag isolation
+- [x] **Observability and Distribution**: Prometheus `/metrics` exposition,
+  OpenTelemetry tracing correlation, CDN `Cache-Control`/`ETag` headers, and
+  multi-region mirrors / mirrorlist endpoints
