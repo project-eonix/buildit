@@ -20,7 +20,7 @@ The project name is always lowercase **`buildit`**.
   `AuthProvider` enforcement, PostgreSQL adapter, task lease queue,
   Git/upload/webhook intake, isolated signing with `createrepo_c` and
   `apk index`, tag promotion with real re-indexing)
-- [ ] **Stage 5**: `buildit-web` (clean white-theme React UI with SSE logs and
+- [x] **Stage 5**: `buildit-web` (clean white-theme React UI with SSE logs and
   artifact downloads) and `buildit-cli`
 - [ ] **Stage 6**: Real E2E verification with Tsinghua TUNA mirrors and
   a sample package across Alpine 3.24 and

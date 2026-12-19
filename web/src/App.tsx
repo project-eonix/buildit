@@ -1,0 +1,1107 @@
+import { useEffect, useState } from "react";
+import {
+  Activity,
+  Box,
+  Copy,
+  KeyRound,
+  Layers,
+  Package,
+  Pin,
+  Plus,
+  RefreshCw,
+  Server,
+  Trash2,
+  X,
+} from "lucide-react";
+import { api, formatBytes } from "./api";
+import { StatusBadge } from "./components/StatusBadge";
+import type {
+  AuditLogEntry,
+  BuildRecord,
+  DistroProfileDto,
+  EnvImageRecord,
+  LogEntry,
+  OverviewStats,
+  PublicKeyMeta,
+  TagRecord,
+  TargetRecord,
+  WebhookRecord,
+  WorkerRecord,
+} from "./types";
+
+type NavKey = "overview" | "builds" | "submit" | "distros" | "env" | "repos" | "workers";
+
+const NAV_ITEMS: { key: NavKey; label: string; icon: typeof Activity }[] = [
+  { key: "overview", label: "Overview", icon: Activity },
+  { key: "builds", label: "Builds", icon: Package },
+  { key: "submit", label: "Submit Build", icon: Plus },
+  { key: "distros", label: "Distros & Targets", icon: Layers },
+  { key: "env", label: "Env Cache", icon: Box },
+  { key: "repos", label: "Repos & Keys", icon: KeyRound },
+  { key: "workers", label: "Workers & Hooks", icon: Server },
+];
+
+export function App() {
+  const [nav, setNav] = useState<NavKey>("overview");
+  const [stats, setStats] = useState<OverviewStats | null>(null);
+  const [builds, setBuilds] = useState<BuildRecord[]>([]);
+  const [profiles, setProfiles] = useState<DistroProfileDto[]>([]);
+  const [tags, setTags] = useState<TagRecord[]>([]);
+  const [targets, setTargets] = useState<TargetRecord[]>([]);
+  const [envs, setEnvs] = useState<EnvImageRecord[]>([]);
+  const [workers, setWorkers] = useState<WorkerRecord[]>([]);
+  const [keys, setKeys] = useState<PublicKeyMeta[]>([]);
+  const [webhooks, setWebhooks] = useState<WebhookRecord[]>([]);
+  const [audit, setAudit] = useState<AuditLogEntry[]>([]);
+  const [selectedBuild, setSelectedBuild] = useState<BuildRecord | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  const loadAll = async () => {
+    try {
+      const [ov, bs, ps, ts, tgs, es, ws, ks, whs, au] = await Promise.all([
+        api.overview(),
+        api.builds(),
+        api.profiles(),
+        api.tags(),
+        api.targets(),
+        api.envImages(),
+        api.workers(),
+        api.keys(),
+        api.webhooks(),
+        api.audit(),
+      ]);
+      setStats(ov);
+      setBuilds(bs);
+      setProfiles(ps);
+      setTags(ts);
+      setTargets(tgs);
+      setEnvs(es);
+      setWorkers(ws);
+      setKeys(ks);
+      setWebhooks(whs);
+      setAudit(au);
+      if (selectedBuild) {
+        const updated = bs.find((b) => b.id === selectedBuild.id);
+        if (updated) setSelectedBuild(updated);
+      }
+    } catch (e) {
+      setNotice((e as Error).message);
+    }
+  };
+
+  useEffect(() => {
+    loadAll();
+    const timer = setInterval(loadAll, 2500);
+    return () => clearInterval(timer);
+  }, [selectedBuild?.id]);
+
+  const flash = (msg: string) => {
+    setNotice(msg);
+    setTimeout(() => setNotice(null), 3500);
+  };
+
+  return (
+    <div className="min-h-screen bg-white text-gray-900 flex">
+      {/* Sidebar */}
+      <aside className="w-60 shrink-0 border-r border-gray-200 bg-white flex flex-col">
+        <div className="h-14 px-5 flex items-center gap-2 border-b border-gray-200">
+          <div className="w-6 h-6 rounded-md bg-blue-600 text-white flex items-center justify-center font-mono text-xs font-bold">
+            b
+          </div>
+          <span className="font-semibold tracking-tight text-gray-900">buildit</span>
+          <span className="ml-auto text-[11px] font-mono text-gray-400">v0.1</span>
+        </div>
+        <nav className="p-3 space-y-0.5 flex-1">
+          {NAV_ITEMS.map(({ key, label, icon: Icon }) => {
+            const active = nav === key;
+            return (
+              <button
+                key={key}
+                onClick={() => setNav(key)}
+                className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-sm transition-colors ${
+                  active
+                    ? "bg-blue-50 text-blue-700 font-medium"
+                    : "text-gray-600 hover:bg-gray-50 hover:text-gray-900"
+                }`}
+              >
+                <Icon className="w-4 h-4" />
+                {label}
+              </button>
+            );
+          })}
+        </nav>
+        <div className="p-4 border-t border-gray-200 text-xs text-gray-500">
+          <div className="font-mono text-[11px] text-gray-400">default mode</div>
+          <div className="mt-0.5 font-medium text-gray-700">repo-scratch (TUNA)</div>
+        </div>
+      </aside>
+
+      {/* Main */}
+      <main className="flex-1 min-w-0 flex flex-col bg-white">
+        <header className="h-14 px-8 border-b border-gray-200 flex items-center justify-between">
+          <h1 className="text-base font-semibold text-gray-900">
+            {NAV_ITEMS.find((i) => i.key === nav)?.label}
+          </h1>
+          <div className="flex items-center gap-2">
+            {notice && (
+              <span className="text-xs px-2.5 py-1 rounded-md bg-blue-50 text-blue-700 border border-blue-200">
+                {notice}
+              </span>
+            )}
+            <button
+              onClick={loadAll}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-gray-200 rounded-md hover:bg-gray-50 text-gray-700"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Refresh
+            </button>
+          </div>
+        </header>
+
+        <div className="p-8 max-w-6xl w-full space-y-6">
+          {nav === "overview" && (
+            <OverviewView
+              stats={stats}
+              builds={builds}
+              workers={workers}
+              onSelectBuild={setSelectedBuild}
+              onNewBuild={() => setNav("submit")}
+            />
+          )}
+          {nav === "builds" && (
+            <BuildsView
+              builds={builds}
+              tags={tags}
+              onSelect={setSelectedBuild}
+              onRefresh={loadAll}
+              onNotify={flash}
+            />
+          )}
+          {nav === "submit" && (
+            <SubmitView
+              targets={targets}
+              onSubmitted={async (b) => {
+                await loadAll();
+                setSelectedBuild(b);
+                setNav("builds");
+                flash(`Submitted ${b.nvr}`);
+              }}
+              onNotify={flash}
+            />
+          )}
+          {nav === "distros" && (
+            <DistrosView
+              profiles={profiles}
+              tags={tags}
+              targets={targets}
+              onRefresh={loadAll}
+              onNotify={flash}
+            />
+          )}
+          {nav === "env" && (
+            <EnvCacheView envs={envs} onRefresh={loadAll} onNotify={flash} />
+          )}
+          {nav === "repos" && (
+            <ReposKeysView profiles={profiles} keys={keys} onNotify={flash} />
+          )}
+          {nav === "workers" && (
+            <WorkersHooksView
+              workers={workers}
+              webhooks={webhooks}
+              targets={targets}
+              audit={audit}
+              onRefresh={loadAll}
+              onNotify={flash}
+            />
+          )}
+        </div>
+      </main>
+
+      {selectedBuild && (
+        <BuildDetailDrawer
+          build={selectedBuild}
+          onClose={() => setSelectedBuild(null)}
+          onRefresh={loadAll}
+          onNotify={flash}
+        />
+      )}
+    </div>
+  );
+}
+
+function MetricCard({ label, value, sub }: { label: string; value: string; sub?: string }) {
+  return (
+    <div className="border border-gray-200 rounded-lg p-5 bg-white">
+      <div className="text-xs font-medium text-gray-500">{label}</div>
+      <div className="mt-2 text-2xl font-semibold tracking-tight text-gray-900">{value}</div>
+      {sub && <div className="mt-1 text-xs text-gray-500">{sub}</div>}
+    </div>
+  );
+}
+
+function OverviewView({
+  stats,
+  builds,
+  workers,
+  onSelectBuild,
+  onNewBuild,
+}: {
+  stats: OverviewStats | null;
+  builds: BuildRecord[];
+  workers: WorkerRecord[];
+  onSelectBuild: (b: BuildRecord) => void;
+  onNewBuild: () => void;
+}) {
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+        <MetricCard
+          label="Total Builds"
+          value={String(stats?.total_builds ?? 0)}
+          sub={`${stats?.succeeded_builds ?? 0} succeeded · ${stats?.active_builds ?? 0} active`}
+        />
+        <MetricCard
+          label="Env Cache Hit Rate"
+          value={`${stats?.cache_hit_rate ?? 0}%`}
+          sub={`${stats?.env_image_count ?? 0} cached images (${formatBytes(stats?.env_storage_bytes ?? 0)})`}
+        />
+        <MetricCard
+          label="Online Workers"
+          value={String(stats?.online_workers ?? 0)}
+          sub={workers.map((w) => w.arch).join(", ") || "none"}
+        />
+        <MetricCard
+          label="Distro Profiles"
+          value={String(stats?.distro_count ?? 0)}
+          sub="Fedora 44 · Alpine 3.24 · custom"
+        />
+      </div>
+
+      <section className="border border-gray-200 rounded-lg bg-white overflow-hidden">
+        <div className="px-5 py-3.5 border-b border-gray-200 flex items-center justify-between">
+          <h2 className="text-sm font-semibold text-gray-900">Recent Builds</h2>
+          <button
+            onClick={onNewBuild}
+            className="text-xs font-medium text-blue-600 hover:text-blue-700"
+          >
+            + Submit build
+          </button>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="bg-gray-50 text-gray-500 text-xs uppercase">
+              <tr>
+                <th className="text-left px-5 py-2.5 font-medium">NVR</th>
+                <th className="text-left px-4 py-2.5 font-medium">Distro</th>
+                <th className="text-left px-4 py-2.5 font-medium">Arch</th>
+                <th className="text-left px-4 py-2.5 font-medium">Env Cache</th>
+                <th className="text-left px-4 py-2.5 font-medium">State</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-200">
+              {builds.slice(0, 8).map((b) => (
+                <tr
+                  key={b.id}
+                  onClick={() => onSelectBuild(b)}
+                  className="hover:bg-gray-50 cursor-pointer"
+                >
+                  <td className="px-5 py-3 font-mono text-xs font-medium text-gray-900">
+                    {b.nvr}
+                    {b.is_scratch && (
+                      <span className="ml-2 text-[10px] font-sans px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                        scratch
+                      </span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 text-xs text-gray-600">{b.distro_profile_id}</td>
+                  <td className="px-4 py-3 font-mono text-xs text-gray-600">
+                    {b.arches.join(", ")}
+                  </td>
+                  <td className="px-4 py-3 text-xs text-gray-600">
+                    {b.env_cache_hit === true ? "L1 HIT" : b.env_cache_hit === false ? "REBUILT" : "—"}
+                  </td>
+                  <td className="px-4 py-3">
+                    <StatusBadge state={b.state} />
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function BuildsView({
+  builds,
+  tags,
+  onSelect,
+  onRefresh,
+  onNotify,
+}: {
+  builds: BuildRecord[];
+  tags: TagRecord[];
+  onSelect: (b: BuildRecord) => void;
+  onRefresh: () => void;
+  onNotify: (m: string) => void;
+}) {
+  const [distroFilter, setDistroFilter] = useState("");
+  const filtered = builds.filter((b) => !distroFilter || b.distro_profile_id === distroFilter);
+
+  const promoteToStable = async (b: BuildRecord) => {
+    const stableTag = tags.find(
+      (t) => t.distro_profile_id === b.distro_profile_id && t.name.endsWith("-stable")
+    );
+    if (!stableTag) return;
+    try {
+      await api.promote(stableTag.name, b.id);
+      onNotify(`Promoted ${b.nvr} -> ${stableTag.name}`);
+      onRefresh();
+    } catch (e) {
+      onNotify((e as Error).message);
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center gap-3">
+        <select
+          value={distroFilter}
+          onChange={(e) => setDistroFilter(e.target.value)}
+          className="border border-gray-200 rounded-md px-3 py-1.5 text-sm bg-white"
+        >
+          <option value="">All distros</option>
+          <option value="fedora-44">fedora-44</option>
+          <option value="alpine-3.24">alpine-3.24</option>
+        </select>
+      </div>
+      <div className="border border-gray-200 rounded-lg overflow-hidden bg-white">
+        <table className="w-full text-sm">
+          <thead className="bg-gray-50 text-gray-500 text-xs uppercase">
+            <tr>
+              <th className="text-left px-5 py-2.5 font-medium">NVR</th>
+              <th className="text-left px-4 py-2.5 font-medium">Target</th>
+              <th className="text-left px-4 py-2.5 font-medium">Tags</th>
+              <th className="text-left px-4 py-2.5 font-medium">Cache</th>
+              <th className="text-left px-4 py-2.5 font-medium">State</th>
+              <th className="text-right px-5 py-2.5 font-medium">Actions</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-200">
+            {filtered.map((b) => (
+              <tr key={b.id} className="hover:bg-gray-50">
+                <td
+                  onClick={() => onSelect(b)}
+                  className="px-5 py-3 font-mono text-xs font-medium text-blue-600 cursor-pointer"
+                >
+                  {b.nvr}
+                </td>
+                <td className="px-4 py-3 text-xs text-gray-600">{b.target_name}</td>
+                <td className="px-4 py-3 text-xs text-gray-600">
+                  {b.tags.length ? b.tags.join(", ") : b.is_scratch ? "(scratch)" : "—"}
+                </td>
+                <td className="px-4 py-3 font-mono text-xs text-gray-600">
+                  {b.env_cache_hit === true ? "HIT" : b.env_cache_hit === false ? "MISS" : "—"}
+                </td>
+                <td className="px-4 py-3">
+                  <StatusBadge state={b.state} />
+                </td>
+                <td className="px-5 py-3 text-right space-x-2">
+                  {!b.is_scratch && b.state === "succeeded" && (
+                    <button
+                      onClick={() => promoteToStable(b)}
+                      className="text-xs font-medium text-gray-700 border border-gray-200 rounded px-2 py-1 hover:bg-gray-50"
+                    >
+                      Promote
+                    </button>
+                  )}
+                  <button
+                    onClick={() => onSelect(b)}
+                    className="text-xs font-medium text-blue-600 hover:text-blue-700"
+                  >
+                    Inspect
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function SubmitView({
+  targets,
+  onSubmitted,
+  onNotify,
+}: {
+  targets: TargetRecord[];
+  onSubmitted: (b: BuildRecord) => Promise<void>;
+  onNotify: (m: string) => void;
+}) {
+  const [mode, setMode] = useState<"git" | "upload">("git");
+  const [targetName, setTargetName] = useState(targets[0]?.name ?? "alpine-3.24-release");
+  const [packageName, setPackageName] = useState("samplepkg");
+  const [nvr, setNvr] = useState("samplepkg-0.1.0-r1");
+  const [sourceUri, setSourceUri] = useState("https://git.example.com/org/samplepkg");
+  const [sourceRef, setSourceRef] = useState("v0.1.0");
+  const [deps, setDeps] = useState("python3,iproute2,make");
+  const [isScratch, setIsScratch] = useState(false);
+  const [file, setFile] = useState<File | null>(null);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      if (mode === "git") {
+        const b = await api.submitBuild({
+          target_name: targetName,
+          package_name: packageName,
+          nvr,
+          source_uri: sourceUri,
+          source_ref: sourceRef,
+          arches: [],
+          build_deps: deps.split(",").map((s) => s.trim()).filter(Boolean),
+          is_scratch: isScratch,
+        });
+        await onSubmitted(b);
+      } else {
+        if (!file) return onNotify("Please select a .src.rpm or tarball file");
+        const fd = new FormData();
+        fd.append("target_name", targetName);
+        fd.append("package_name", packageName);
+        fd.append("nvr", nvr);
+        fd.append("is_scratch", String(isScratch));
+        fd.append("file", file);
+        const b = await api.uploadBuild(fd);
+        await onSubmitted(b);
+      }
+    } catch (err) {
+      onNotify((err as Error).message);
+    }
+  };
+
+  return (
+    <div className="max-w-2xl border border-gray-200 rounded-lg p-6 bg-white space-y-5">
+      <div className="flex gap-2 border-b border-gray-200 pb-3">
+        {(["git", "upload"] as const).map((m) => (
+          <button
+            key={m}
+            type="button"
+            onClick={() => setMode(m)}
+            className={`px-3 py-1.5 text-xs font-medium rounded-md ${
+              mode === m ? "bg-blue-50 text-blue-700" : "text-gray-600 hover:bg-gray-50"
+            }`}
+          >
+            {m === "git" ? "Git Repository" : "Upload Source Package"}
+          </button>
+        ))}
+      </div>
+
+      <form onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-2 gap-4">
+          <label className="block text-xs font-medium text-gray-700">
+            Target
+            <select
+              value={targetName}
+              onChange={(e) => setTargetName(e.target.value)}
+              className="mt-1 w-full border border-gray-200 rounded-md px-3 py-2 text-sm bg-white"
+            >
+              {targets.map((t) => (
+                <option key={t.id} value={t.name}>
+                  {t.name} ({t.distro_profile_id})
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block text-xs font-medium text-gray-700">
+            Package Name
+            <input
+              value={packageName}
+              onChange={(e) => setPackageName(e.target.value)}
+              className="mt-1 w-full border border-gray-200 rounded-md px-3 py-2 text-sm font-mono"
+              required
+            />
+          </label>
+        </div>
+
+        <label className="block text-xs font-medium text-gray-700">
+          NVR (Name-Version-Release)
+          <input
+            value={nvr}
+            onChange={(e) => setNvr(e.target.value)}
+            className="mt-1 w-full border border-gray-200 rounded-md px-3 py-2 text-sm font-mono"
+            required
+          />
+        </label>
+
+        {mode === "git" ? (
+          <>
+            <label className="block text-xs font-medium text-gray-700">
+              Git URL
+              <input
+                value={sourceUri}
+                onChange={(e) => setSourceUri(e.target.value)}
+                className="mt-1 w-full border border-gray-200 rounded-md px-3 py-2 text-sm font-mono"
+                required
+              />
+            </label>
+            <div className="grid grid-cols-2 gap-4">
+              <label className="block text-xs font-medium text-gray-700">
+                Branch / Tag / Commit
+                <input
+                  value={sourceRef}
+                  onChange={(e) => setSourceRef(e.target.value)}
+                  className="mt-1 w-full border border-gray-200 rounded-md px-3 py-2 text-sm font-mono"
+                />
+              </label>
+              <label className="block text-xs font-medium text-gray-700">
+                Build Deps (comma separated)
+                <input
+                  value={deps}
+                  onChange={(e) => setDeps(e.target.value)}
+                  className="mt-1 w-full border border-gray-200 rounded-md px-3 py-2 text-sm font-mono"
+                />
+              </label>
+            </div>
+          </>
+        ) : (
+          <label className="block text-xs font-medium text-gray-700">
+            Source Package (`.src.rpm` / `APKBUILD` tarball)
+            <input
+              type="file"
+              onChange={(e) => setFile(e.target.files?.[0] ?? null)}
+              className="mt-1 w-full border border-gray-200 rounded-md px-3 py-2 text-sm"
+            />
+          </label>
+        )}
+
+        <label className="flex items-center gap-2 text-xs text-gray-700">
+          <input
+            type="checkbox"
+            checked={isScratch}
+            onChange={(e) => setIsScratch(e.target.checked)}
+          />
+          Scratch build（试构建：不签名、不占正式 NVR、不入正式源）
+        </label>
+
+        <button
+          type="submit"
+          className="px-4 py-2 rounded-md bg-blue-600 text-white text-sm font-medium hover:bg-blue-700"
+        >
+          Submit Build
+        </button>
+      </form>
+    </div>
+  );
+}
+
+function DistrosView({
+  profiles,
+  tags,
+  targets,
+  onRefresh,
+  onNotify,
+}: {
+  profiles: DistroProfileDto[];
+  tags: TagRecord[];
+  targets: TargetRecord[];
+  onRefresh: () => void;
+  onNotify: (m: string) => void;
+}) {
+  const [yaml, setYaml] = useState("");
+  const importYaml = async () => {
+    try {
+      const dto = await api.importProfile(yaml);
+      setYaml("");
+      onNotify(`Imported profile ${dto.id}`);
+      onRefresh();
+    } catch (e) {
+      onNotify((e as Error).message);
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+        {profiles.map((p) => (
+          <div key={p.id} className="border border-gray-200 rounded-lg p-5 bg-white space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold text-sm text-gray-900">{p.display_name}</span>
+              <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-gray-100 text-gray-700">
+                {p.family}
+              </span>
+            </div>
+            <div className="text-xs text-gray-500 font-mono">
+              mode: {p.buildroot.mode} · arches: {p.arches.join(", ")}
+            </div>
+            <div className="text-xs text-gray-500 truncate">
+              {p.repositories[0]?.url_template}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+        <div className="border border-gray-200 rounded-lg overflow-hidden">
+          <div className="px-5 py-3 border-b border-gray-200 text-sm font-semibold">Tags</div>
+          <div className="divide-y divide-gray-200">
+            {tags.map((t) => (
+              <div key={t.id} className="px-5 py-2.5 flex items-center justify-between text-xs">
+                <div>
+                  <div className="font-mono font-medium text-gray-900">{t.name}</div>
+                  <div className="text-gray-500">{t.description}</div>
+                </div>
+                <span className="text-gray-500 font-mono">
+                  {t.parent_tags.length ? `← ${t.parent_tags.join(", ")}` : "root"}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="border border-gray-200 rounded-lg overflow-hidden">
+          <div className="px-5 py-3 border-b border-gray-200 text-sm font-semibold">Targets</div>
+          <div className="divide-y divide-gray-200">
+            {targets.map((tg) => (
+              <div key={tg.id} className="px-5 py-2.5 text-xs space-y-0.5">
+                <div className="font-mono font-medium text-gray-900">{tg.name}</div>
+                <div className="text-gray-500 font-mono">
+                  {tg.build_tag} → {tg.dest_tag} ({tg.enabled_arches.join(", ")})
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="border border-gray-200 rounded-lg p-5 space-y-3">
+        <h3 className="text-sm font-semibold">Import Custom Distro Profile (YAML)</h3>
+        <textarea
+          value={yaml}
+          onChange={(e) => setYaml(e.target.value)}
+          rows={5}
+          placeholder="Paste declarative DistroProfile YAML (see profiles/example-custom.yaml)"
+          className="w-full border border-gray-200 rounded-md p-3 font-mono text-xs bg-gray-50"
+        />
+        <button
+          onClick={importYaml}
+          className="px-3 py-1.5 rounded-md bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+        >
+          Validate & Import
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function EnvCacheView({
+  envs,
+  onRefresh,
+  onNotify,
+}: {
+  envs: EnvImageRecord[];
+  onRefresh: () => void;
+  onNotify: (m: string) => void;
+}) {
+  const runGc = async (dry: boolean) => {
+    const res = await api.gcEnv(dry);
+    onNotify(
+      dry
+        ? `GC dry-run: ${res.reclaimable_count} reclaimable`
+        : `GC removed ${res.reclaimable_count} unused images`
+    );
+    onRefresh();
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex items-center justify-end gap-2">
+        <button
+          onClick={() => runGc(true)}
+          className="px-3 py-1.5 text-xs border border-gray-200 rounded-md hover:bg-gray-50"
+        >
+          GC Dry-Run
+        </button>
+        <button
+          onClick={() => runGc(false)}
+          className="inline-flex items-center gap-1 px-3 py-1.5 text-xs border border-gray-200 rounded-md hover:bg-gray-50 text-rose-600"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+          Run GC
+        </button>
+      </div>
+      <div className="border border-gray-200 rounded-lg overflow-hidden">
+        <table className="w-full text-sm">
+          <thead className="bg-gray-50 text-gray-500 text-xs uppercase">
+            <tr>
+              <th className="text-left px-5 py-2.5 font-medium">Layer / Key</th>
+              <th className="text-left px-4 py-2.5 font-medium">Distro / Arch</th>
+              <th className="text-left px-4 py-2.5 font-medium">Mode</th>
+              <th className="text-left px-4 py-2.5 font-medium">Hits</th>
+              <th className="text-left px-4 py-2.5 font-medium">Size</th>
+              <th className="text-right px-5 py-2.5 font-medium">Pin</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-200">
+            {envs.map((e) => (
+              <tr key={e.env_key} className="hover:bg-gray-50">
+                <td className="px-5 py-3">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-gray-100 text-gray-700">
+                      {e.layer_kind}
+                    </span>
+                    <span className="font-mono text-xs text-gray-900">
+                      {e.env_key.slice(0, 16)}
+                    </span>
+                  </div>
+                </td>
+                <td className="px-4 py-3 font-mono text-xs text-gray-600">
+                  {e.distro_profile_id} / {e.arch}
+                </td>
+                <td className="px-4 py-3 text-xs text-gray-600">{e.buildroot_mode}</td>
+                <td className="px-4 py-3 font-mono text-xs text-gray-700">{e.hit_count}</td>
+                <td className="px-4 py-3 font-mono text-xs text-gray-600">
+                  {formatBytes(e.size_bytes)}
+                </td>
+                <td className="px-5 py-3 text-right">
+                  <button
+                    onClick={async () => {
+                      await api.pinEnv(e.env_key, !e.pinned);
+                      onRefresh();
+                    }}
+                    className={`inline-flex items-center gap-1 text-xs px-2 py-1 rounded border ${
+                      e.pinned
+                        ? "border-blue-200 bg-blue-50 text-blue-700"
+                        : "border-gray-200 text-gray-600 hover:bg-gray-50"
+                    }`}
+                  >
+                    <Pin className="w-3 h-3" />
+                    {e.pinned ? "Pinned" : "Pin"}
+                  </button>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function ReposKeysView({
+  profiles,
+  keys,
+  onNotify,
+}: {
+  profiles: DistroProfileDto[];
+  keys: PublicKeyMeta[];
+  onNotify: (m: string) => void;
+}) {
+  const copy = async (text: string) => {
+    await navigator.clipboard.writeText(text);
+    onNotify("Copied to clipboard");
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {profiles.map((p) => {
+          const snippet =
+            p.family === "rpm"
+              ? `[buildit-${p.id}]\nname=buildit ${p.display_name}\nbaseurl=${window.location.origin}/repo/${p.id}/f44-stable/$basearch/\nenabled=1\ngpgcheck=1\ngpgkey=${window.location.origin}/keys/dev-gpg-rpm.pub`
+              : `${window.location.origin}/repo/${p.id}/alpine-3.24-stable\n# TUNA upstream mirror:\nhttps://mirrors.tuna.tsinghua.edu.cn/alpine/v${p.version}/main`;
+          return (
+            <div key={p.id} className="border border-gray-200 rounded-lg p-5 space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="text-sm font-semibold">{p.display_name}</span>
+                <button
+                  onClick={() => copy(snippet)}
+                  className="inline-flex items-center gap-1 text-xs text-gray-600 hover:text-gray-900"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  Copy
+                </button>
+              </div>
+              <pre className="bg-gray-50 border border-gray-200 rounded-md p-3 font-mono text-[11px] overflow-x-auto text-gray-700">
+                {snippet}
+              </pre>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="border border-gray-200 rounded-lg overflow-hidden">
+        <div className="px-5 py-3 border-b border-gray-200 text-sm font-semibold">
+          Signing Public Keys (private keys stay isolated in buildit-signer)
+        </div>
+        <div className="divide-y divide-gray-200">
+          {keys.length === 0 ? (
+            <div className="px-5 py-4 text-xs text-gray-500">
+              No public keys discovered. Run <code>./scripts/gen-dev-keys.sh</code>.
+            </div>
+          ) : (
+            keys.map((k) => (
+              <div key={k.id} className="px-5 py-3 flex items-center justify-between text-xs">
+                <div>
+                  <div className="font-medium text-gray-900">
+                    {k.name}{" "}
+                    <span className="ml-2 font-mono text-[10px] px-1.5 py-0.5 rounded bg-gray-100">
+                      {k.algo}
+                    </span>
+                  </div>
+                  <div className="font-mono text-gray-500 mt-0.5">fp: {k.fingerprint}</div>
+                </div>
+                <a
+                  href={`/keys/${k.id}.pub`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-blue-600 hover:text-blue-700 font-medium"
+                >
+                  Download .pub
+                </a>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function WorkersHooksView({
+  workers,
+  webhooks,
+  targets,
+  audit,
+  onRefresh,
+  onNotify,
+}: {
+  workers: WorkerRecord[];
+  webhooks: WebhookRecord[];
+  targets: TargetRecord[];
+  audit: AuditLogEntry[];
+  onRefresh: () => void;
+  onNotify: (m: string) => void;
+}) {
+  const [name, setName] = useState("samplepkg-github");
+  const [repoUrl, setRepoUrl] = useState("https://git.example.com/org/samplepkg");
+  const [secret, setSecret] = useState("dev-webhook-secret");
+
+  return (
+    <div className="space-y-6">
+      <div className="border border-gray-200 rounded-lg overflow-hidden">
+        <div className="px-5 py-3 border-b border-gray-200 text-sm font-semibold">
+          Multi-Arch Workers
+        </div>
+        <div className="divide-y divide-gray-200">
+          {workers.map((w) => (
+            <div key={w.id} className="px-5 py-3 flex items-center justify-between text-xs">
+              <div>
+                <div className="font-mono font-medium text-gray-900">{w.name}</div>
+                <div className="text-gray-500">
+                  runtime: {w.runtime_kind} · concurrency: {w.concurrency}
+                </div>
+              </div>
+              <div className="flex items-center gap-3">
+                <span className="font-mono px-2 py-0.5 rounded bg-gray-100 text-gray-700">
+                  {w.arch}
+                </span>
+                <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  {w.status}
+                </span>
+              </div>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="border border-gray-200 rounded-lg p-5 space-y-3">
+        <h3 className="text-sm font-semibold">Webhooks (GitHub / GitLab / Gitea)</h3>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className="border border-gray-200 rounded-md px-3 py-1.5 text-xs"
+            placeholder="Webhook name"
+          />
+          <input
+            value={repoUrl}
+            onChange={(e) => setRepoUrl(e.target.value)}
+            className="border border-gray-200 rounded-md px-3 py-1.5 text-xs font-mono"
+            placeholder="Repo URL"
+          />
+          <input
+            value={secret}
+            onChange={(e) => setSecret(e.target.value)}
+            className="border border-gray-200 rounded-md px-3 py-1.5 text-xs font-mono"
+            placeholder="Secret"
+          />
+        </div>
+        <button
+          onClick={async () => {
+            await api.createWebhook({
+              name,
+              provider: "github",
+              repo_url: repoUrl,
+              branch_pattern: "main",
+              target_name: targets[0]?.name ?? "alpine-3.24-release",
+              secret,
+              scratch_on_pr: true,
+            });
+            onNotify("Webhook created");
+            onRefresh();
+          }}
+          className="px-3 py-1.5 rounded-md bg-blue-600 text-white text-xs font-medium hover:bg-blue-700"
+        >
+          Add GitHub Webhook
+        </button>
+        {webhooks.map((wh) => (
+          <div key={wh.id} className="text-xs font-mono text-gray-600 bg-gray-50 p-2 rounded border border-gray-200">
+            POST /api/v1/webhooks/{wh.provider}/{wh.id} → {wh.target_name}
+          </div>
+        ))}
+      </div>
+
+      <div className="border border-gray-200 rounded-lg overflow-hidden">
+        <div className="px-5 py-3 border-b border-gray-200 text-sm font-semibold">Audit Log</div>
+        <div className="divide-y divide-gray-200 max-h-60 overflow-y-auto">
+          {audit.length === 0 ? (
+            <div className="px-5 py-3 text-xs text-gray-500">No audit events yet.</div>
+          ) : (
+            audit.map((a) => (
+              <div key={a.id} className="px-5 py-2 text-xs flex items-center justify-between">
+                <span className="font-mono text-gray-700">
+                  {a.actor} · {a.action} · {a.resource_id}
+                </span>
+                <span className="text-gray-400">{new Date(a.created_at).toLocaleTimeString()}</span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BuildDetailDrawer({
+  build,
+  onClose,
+  onRefresh,
+  onNotify,
+}: {
+  build: BuildRecord;
+  onClose: () => void;
+  onRefresh: () => void;
+  onNotify: (m: string) => void;
+}) {
+  const [tab, setTab] = useState<"logs" | "manifest" | "dockerfiles">("logs");
+  const [logs, setLogs] = useState<LogEntry[]>([]);
+
+  useEffect(() => {
+    setLogs([]);
+    const es = new EventSource(`/api/v1/builds/${build.id}/logs/stream`);
+    es.onmessage = (evt) => {
+      try {
+        const entry = JSON.parse(evt.data) as LogEntry;
+        setLogs((prev) => (prev.some((l) => l.id === entry.id) ? prev : [...prev, entry]));
+      } catch {
+        // ignore malformed line
+      }
+    };
+    return () => es.close();
+  }, [build.id]);
+
+  return (
+    <div className="fixed inset-0 z-50 bg-black/20 flex justify-end">
+      <div className="w-full max-w-2xl bg-white border-l border-gray-200 h-full flex flex-col">
+        <div className="px-6 py-4 border-b border-gray-200 flex items-center justify-between">
+          <div>
+            <div className="flex items-center gap-2">
+              <span className="font-mono text-sm font-semibold">{build.nvr}</span>
+              <StatusBadge state={build.state} />
+            </div>
+            <div className="text-xs text-gray-500 mt-0.5 font-mono">
+              {build.distro_profile_id} · {build.arches.join(", ")} · {build.target_name}
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={async () => {
+                await api.rebuild(build.id);
+                onNotify("Triggered scratch rebuild");
+                onRefresh();
+              }}
+              className="px-2.5 py-1 text-xs border border-gray-200 rounded hover:bg-gray-50"
+            >
+              Rebuild
+            </button>
+            <button onClick={onClose} className="p-1 text-gray-400 hover:text-gray-700">
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="px-6 border-b border-gray-200 flex gap-5">
+          {(["logs", "manifest", "dockerfiles"] as const).map((t) => (
+            <button
+              key={t}
+              onClick={() => setTab(t)}
+              className={`py-2.5 text-xs font-medium border-b-2 transition-colors ${
+                tab === t
+                  ? "border-blue-600 text-blue-600"
+                  : "border-transparent text-gray-500 hover:text-gray-900"
+              }`}
+            >
+              {t === "logs" ? "Live Logs (SSE)" : t === "manifest" ? "Manifest" : "L2/L1 Dockerfiles"}
+            </button>
+          ))}
+        </div>
+
+        <div className="p-6 overflow-y-auto flex-1 bg-white">
+          {tab === "logs" && (
+            <div className="bg-gray-50 border border-gray-200 rounded-md p-4 font-mono text-xs space-y-1">
+              {logs.length === 0 ? (
+                <div className="text-gray-400">Waiting for logs...</div>
+              ) : (
+                logs.map((l) => (
+                  <div key={l.id} className="whitespace-pre-wrap text-gray-800">
+                    <span className="text-gray-400 mr-2">[{l.stage}]</span>
+                    {l.line}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {tab === "manifest" && (
+            <pre className="bg-gray-50 border border-gray-200 rounded-md p-4 font-mono text-[11px] overflow-x-auto text-gray-800">
+              {build.manifest ? JSON.stringify(build.manifest, null, 2) : "Manifest pending..."}
+            </pre>
+          )}
+
+          {tab === "dockerfiles" && (
+            <div className="space-y-4">
+              <div>
+                <div className="text-xs font-semibold text-gray-700 mb-1">
+                  L2 Base Image Dockerfile (repo-scratch → FROM scratch)
+                </div>
+                <pre className="bg-gray-50 border border-gray-200 rounded-md p-3 font-mono text-[11px] overflow-x-auto">
+                  {build.l2_dockerfile ?? "Not rendered yet"}
+                </pre>
+              </div>
+              <div>
+                <div className="text-xs font-semibold text-gray-700 mb-1">
+                  L1 Env Image Dockerfile (layered BuildDeps)
+                </div>
+                <pre className="bg-gray-50 border border-gray-200 rounded-md p-3 font-mono text-[11px] overflow-x-auto">
+                  {build.l1_dockerfile ?? "Not rendered yet"}
+                </pre>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
