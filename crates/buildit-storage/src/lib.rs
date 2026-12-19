@@ -2,9 +2,11 @@
 
 pub mod artifact;
 pub mod oci;
+pub mod s3;
 
 pub use artifact::{ArtifactStore, LocalArtifactStore, S3Config, StoredObjectMeta};
 pub use oci::{OciRegistryClient, ParsedImageRef, StorageError, parse_image_ref};
+pub use s3::S3ArtifactStore;
 
 #[cfg(test)]
 mod tests {

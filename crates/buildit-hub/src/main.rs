@@ -16,7 +16,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::api::build_router;
 use crate::db::Db;
-use crate::state::{AppState, HubConfig};
+use crate::state::{AppState, HubConfig, S3StoreSettings};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -60,6 +60,29 @@ async fn main() -> Result<()> {
         None
     };
 
+    let s3 = match (
+        std::env::var("BUILDIT_S3_ENDPOINT").ok(),
+        std::env::var("BUILDIT_S3_BUCKET").ok(),
+    ) {
+        (Some(endpoint), Some(bucket)) if !endpoint.is_empty() && !bucket.is_empty() => {
+            let region =
+                std::env::var("BUILDIT_S3_REGION").unwrap_or_else(|_| "us-east-1".into());
+            let access_key =
+                std::env::var("BUILDIT_S3_ACCESS_KEY").unwrap_or_else(|_| "buildit".into());
+            let secret_key = std::env::var("BUILDIT_S3_SECRET_KEY")
+                .unwrap_or_else(|_| "buildit_dev_secret".into());
+            info!(endpoint = %endpoint, bucket = %bucket, "configured S3/MinIO artifact store");
+            Some(S3StoreSettings {
+                endpoint,
+                bucket,
+                region,
+                access_key,
+                secret_key,
+            })
+        }
+        _ => None,
+    };
+
     let cfg = HubConfig {
         registry,
         data_dir,
@@ -68,8 +91,10 @@ async fn main() -> Result<()> {
         apk_signer_image,
         auth_required,
         real_workers,
+        s3,
     };
     let state = AppState::bootstrap(profiles_dir, cfg, admin_token, db);
+    state.ensure_storage_ready().await;
 
     let web_dist = PathBuf::from("web/dist");
     let mut app = build_router(state)

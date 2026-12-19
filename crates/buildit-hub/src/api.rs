@@ -14,7 +14,6 @@ use buildit_core::{
 };
 use buildit_distro::{driver_for_family, parse_and_validate_profile};
 use buildit_signer::{sign_and_index_apk_repo_docker, sign_and_index_rpm_repo_docker};
-use buildit_storage::ArtifactStore;
 use chrono::Utc;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
@@ -569,19 +568,7 @@ async fn promote_build(
             .find(|pr| pr.id == snapshot.distro_profile_id)
             .cloned()
     {
-        let paths: Vec<PathBuf> = snapshot
-            .artifacts
-            .iter()
-            .map(|a| {
-                state
-                    .cfg
-                    .data_dir
-                    .join("build-artifacts")
-                    .join(snapshot.id.to_string())
-                    .join(&a.filename)
-            })
-            .filter(|path| path.exists())
-            .collect();
+        let paths = stage_artifacts_for_signing(&state, snapshot.id, &snapshot.artifacts).await;
         if !paths.is_empty() {
             let repo_root = state
                 .cfg
@@ -595,7 +582,11 @@ async fn promote_build(
                 .map(String::as_str)
                 .unwrap_or("aarch64");
             match sign_and_index_for_profile(&state, &profile_dto, &paths, &repo_root, arch).await {
-                Ok(res) => new_index_sha = Some(res.index_sha256),
+                Ok(res) => {
+                    let prefix = format!("repo/{}/{dest_tag}", snapshot.distro_profile_id);
+                    sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
+                    new_index_sha = Some(res.index_sha256);
+                }
                 Err(e) => {
                     return Err((
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -628,6 +619,64 @@ async fn promote_build(
         )
         .await;
     Ok(Json(updated))
+}
+
+async fn stage_artifacts_for_signing(
+    state: &AppState,
+    build_id: Uuid,
+    artifacts: &[BuildArtifactDto],
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for a in artifacts {
+        let key = format!("build-artifacts/{build_id}/{}", a.filename);
+        if let Some(local) = state.store.resolve_local_path(&key)
+            && local.exists()
+        {
+            paths.push(local);
+            continue;
+        }
+        if let Ok(bytes) = state.store.get_bytes(&key).await {
+            let staged = state
+                .cfg
+                .data_dir
+                .join("build-artifacts")
+                .join(build_id.to_string())
+                .join(&a.filename);
+            if let Some(parent) = staged.parent() {
+                let _ = tokio::fs::create_dir_all(parent).await;
+            }
+            if tokio::fs::write(&staged, bytes).await.is_ok() {
+                paths.push(staged);
+            }
+        }
+    }
+    paths
+}
+
+async fn sync_repo_dir_to_store(state: &AppState, repo_root: &StdPath, prefix: &str) {
+    if state.cfg.s3.is_none() {
+        return;
+    }
+    fn walk(base: &StdPath, dir: &StdPath, out: &mut Vec<(String, PathBuf)>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk(base, &p, out);
+                } else if let Ok(rel) = p.strip_prefix(base) {
+                    out.push((rel.to_string_lossy().replace('\\', "/"), p));
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    walk(repo_root, repo_root, &mut files);
+    for (rel, path) in files {
+        if let Ok(bytes) = tokio::fs::read(&path).await {
+            let key = format!("{}/{}", prefix.trim_end_matches('/'), rel);
+            let _ = state.store.put_bytes(&key, &bytes).await;
+        }
+    }
 }
 
 async fn sign_and_index_for_profile(
@@ -1683,18 +1732,8 @@ async fn complete_task(
             .map(|t| t.dest_tag.clone())
             .unwrap_or_else(|| "candidate".into());
 
-        let artifact_paths: Vec<PathBuf> = build_snap
-            .artifacts
-            .iter()
-            .map(|a| {
-                state
-                    .cfg
-                    .data_dir
-                    .join("build-artifacts")
-                    .join(build_id.to_string())
-                    .join(&a.filename)
-            })
-            .collect();
+        let artifact_paths =
+            stage_artifacts_for_signing(&state, build_id, &build_snap.artifacts).await;
 
         let repo_root = state
             .cfg
@@ -1719,6 +1758,8 @@ async fn complete_task(
             .await
         {
             Ok(signed) => {
+                let prefix = format!("repo/{}/{dest_tag}", build_snap.distro_profile_id);
+                sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
                 info!(build_id = %build_id, index_sha = %signed.index_sha256, "isolated sign & repo index complete");
                 state
                     .append_log(
@@ -1980,6 +2021,7 @@ mod tests {
                 apk_signer_image: "127.0.0.1:5000/buildit-env/alpine-3.24/aarch64:base-test".into(),
                 auth_required,
                 real_workers: true,
+                s3: None,
             },
             "bi_test_admin".into(),
             None,

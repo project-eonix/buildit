@@ -12,6 +12,8 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("invalid path: {0}")]
     InvalidPath(String),
+    #[error("storage backend error: {0}")]
+    Backend(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

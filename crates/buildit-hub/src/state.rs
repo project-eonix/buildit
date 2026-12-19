@@ -7,7 +7,7 @@ use buildit_core::{
 };
 use buildit_distro::load_profiles_dir;
 use buildit_signer::{PublicKeyMeta, discover_dev_public_keys};
-use buildit_storage::LocalArtifactStore;
+use buildit_storage::{ArtifactStore, LocalArtifactStore, S3ArtifactStore};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast};
@@ -189,6 +189,15 @@ impl ProfileDto {
 }
 
 #[derive(Clone)]
+pub struct S3StoreSettings {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key: String,
+    pub secret_key: String,
+}
+
+#[derive(Clone)]
 pub struct HubConfig {
     pub registry: String,
     pub data_dir: PathBuf,
@@ -198,6 +207,7 @@ pub struct HubConfig {
     pub auth_required: bool,
     /// When true, submitted builds stay queued for real `buildit-worker` agents.
     pub real_workers: bool,
+    pub s3: Option<S3StoreSettings>,
 }
 
 #[derive(Clone)]
@@ -205,7 +215,7 @@ pub struct AppState {
     pub cfg: HubConfig,
     pub db: Option<Db>,
     pub auth: Arc<AuthChain>,
-    pub store: Arc<LocalArtifactStore>,
+    pub store: Arc<dyn ArtifactStore>,
     pub tokens: Arc<RwLock<Vec<ApiTokenRecord>>>,
     pub profiles: Arc<RwLock<Vec<ProfileDto>>>,
     pub tags: Arc<RwLock<Vec<TagRecord>>>,
@@ -224,6 +234,35 @@ pub struct AppState {
 }
 
 impl AppState {
+    fn build_artifact_store(cfg: &HubConfig) -> Arc<dyn ArtifactStore> {
+        if let Some(s3) = &cfg.s3 {
+            Arc::new(S3ArtifactStore::new(
+                &s3.endpoint,
+                &s3.bucket,
+                &s3.region,
+                &s3.access_key,
+                &s3.secret_key,
+            ))
+        } else {
+            Arc::new(LocalArtifactStore::new(cfg.data_dir.clone()))
+        }
+    }
+
+    pub async fn ensure_storage_ready(&self) {
+        if let Some(s3) = &self.cfg.s3 {
+            let client = S3ArtifactStore::new(
+                &s3.endpoint,
+                &s3.bucket,
+                &s3.region,
+                &s3.access_key,
+                &s3.secret_key,
+            );
+            if let Err(e) = client.ensure_bucket().await {
+                tracing::warn!(error = %e, bucket = %s3.bucket, "failed to ensure S3 bucket");
+            }
+        }
+    }
+
     pub fn bootstrap(
         profiles_dir: PathBuf,
         cfg: HubConfig,
@@ -341,7 +380,7 @@ impl AppState {
         .collect();
 
         let keys = discover_dev_public_keys(&cfg.dev_secrets_dir);
-        let store = Arc::new(LocalArtifactStore::new(cfg.data_dir.clone()));
+        let store: Arc<dyn ArtifactStore> = Self::build_artifact_store(&cfg);
 
         Self {
             cfg,
