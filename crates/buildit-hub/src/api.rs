@@ -883,13 +883,13 @@ async fn enqueue_build(
         state: BuildState::Queued,
         env_key: None,
         env_cache_hit: None,
-        l2_cache_hit: None,
+        base_cache_hit: None,
         error_summary: None,
         manifest: None,
         artifacts: vec![],
         repo_index_sha256: None,
-        l2_dockerfile: None,
-        l1_dockerfile: None,
+        base_dockerfile: None,
+        buildroot_dockerfile: None,
         created_by: actor.clone(),
         created_at: Utc::now(),
         finished_at: None,
@@ -940,17 +940,17 @@ async fn enqueue_build(
         let base_key = base_spec.compute_key();
         let env_spec = EnvCacheSpec::from_base_and_deps(&base_spec, &build_deps, Default::default());
         let env_key = env_spec.compute_key();
-        let l2_ref = format_oci_ref(
+        let base_ref = format_oci_ref(
             &state_bg.cfg.registry,
             &profile_dto.id,
             &primary_arch,
             &format!("base-{}", &base_key[..16]),
         );
-        let l1_ref =
+        let buildroot_ref =
             format_oci_ref(&state_bg.cfg.registry, &profile_dto.id, &primary_arch, &env_key[..16]);
-        let l2_df = driver.render_l2_dockerfile(&base_spec, &profile_dto.profile).ok();
-        let l1_df = driver
-            .render_l1_dockerfile(&l2_ref, &env_spec, &profile_dto.profile)
+        let base_df = driver.render_base_dockerfile(&base_spec, &profile_dto.profile).ok();
+        let buildroot_df = driver
+            .render_buildroot_dockerfile(&base_ref, &env_spec, &profile_dto.profile)
             .ok();
 
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -961,10 +961,10 @@ async fn enqueue_build(
             buildroot_mode: profile_dto.profile.buildroot.mode,
             base_env_key: base_key,
             env_key: env_key.clone(),
-            env_image_ref: l1_ref,
+            env_image_ref: buildroot_ref,
             env_image_digest: None,
             env_cache_hit: false,
-            l2_cache_hit: false,
+            base_cache_hit: false,
             repo_snapshot_id: snap,
             source_uri,
             source_ref,
@@ -979,8 +979,8 @@ async fn enqueue_build(
             b.state = BuildState::Succeeded;
             b.env_key = Some(env_key);
             b.manifest = Some(manifest);
-            b.l2_dockerfile = l2_df;
-            b.l1_dockerfile = l1_df;
+            b.base_dockerfile = base_df;
+            b.buildroot_dockerfile = buildroot_df;
             b.finished_at = Some(Utc::now());
         }
     });
@@ -1235,7 +1235,7 @@ async fn gc_env_images(
     let mut envs = state.env_images.write().await;
     let candidates: Vec<String> = envs
         .iter()
-        .filter(|e| !e.pinned && e.layer_kind == EnvLayerKind::L1Env && e.hit_count <= 1)
+        .filter(|e| !e.pinned && e.layer_kind == EnvLayerKind::Buildroot && e.hit_count <= 1)
         .map(|e| e.env_key.clone())
         .collect();
     if !req.dry_run {
@@ -1569,7 +1569,7 @@ async fn complete_task(
             .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "build not found" }))))?;
         b.env_key = Some(manifest.env_key.clone());
         b.env_cache_hit = Some(manifest.env_cache_hit);
-        b.l2_cache_hit = Some(manifest.l2_cache_hit);
+        b.base_cache_hit = Some(manifest.base_cache_hit);
         b.source_commit = manifest.source_commit.clone();
         b.manifest = Some(manifest.clone());
         b.state = if b.is_scratch {
@@ -1601,33 +1601,33 @@ async fn complete_task(
             &manifest.resolved_build_deps,
             Default::default(),
         );
-        let l2_ref = format_oci_ref(
+        let base_ref = format_oci_ref(
             &state.cfg.registry,
             &pdto.id,
             &manifest.arch,
             &format!("base-{}", &manifest.base_env_key[..16]),
         );
-        let l2_df = driver.render_l2_dockerfile(&base_spec, &pdto.profile).ok();
-        let l1_df = driver
-            .render_l1_dockerfile(&l2_ref, &env_spec, &pdto.profile)
+        let base_df = driver.render_base_dockerfile(&base_spec, &pdto.profile).ok();
+        let buildroot_df = driver
+            .render_buildroot_dockerfile(&base_ref, &env_spec, &pdto.profile)
             .ok();
 
         let mut envs = state.env_images.write().await;
-        if let Some(l2) = envs.iter_mut().find(|e| e.env_key == manifest.base_env_key) {
-            if manifest.l2_cache_hit {
-                l2.hit_count += 1;
+        if let Some(base_img) = envs.iter_mut().find(|e| e.env_key == manifest.base_env_key) {
+            if manifest.base_cache_hit {
+                base_img.hit_count += 1;
             }
-            l2.last_used_at = Utc::now();
+            base_img.last_used_at = Utc::now();
         } else {
             envs.push(EnvImageRecord {
                 env_key: manifest.base_env_key.clone(),
-                layer_kind: EnvLayerKind::L2Base,
+                layer_kind: EnvLayerKind::Base,
                 parent_env_key: None,
                 distro_profile_id: pdto.id.clone(),
                 arch: manifest.arch.clone(),
                 buildroot_mode: manifest.buildroot_mode,
                 repo_snapshot_id: Some(manifest.repo_snapshot_id.clone()),
-                oci_ref: l2_ref,
+                oci_ref: base_ref,
                 oci_digest: None,
                 deps: pdto.profile.buildroot.base_packages.clone(),
                 size_bytes: 0,
@@ -1637,15 +1637,15 @@ async fn complete_task(
                 created_at: Utc::now(),
             });
         }
-        if let Some(l1) = envs.iter_mut().find(|e| e.env_key == manifest.env_key) {
+        if let Some(buildroot_img) = envs.iter_mut().find(|e| e.env_key == manifest.env_key) {
             if manifest.env_cache_hit {
-                l1.hit_count += 1;
+                buildroot_img.hit_count += 1;
             }
-            l1.last_used_at = Utc::now();
+            buildroot_img.last_used_at = Utc::now();
         } else {
             envs.push(EnvImageRecord {
                 env_key: manifest.env_key.clone(),
-                layer_kind: EnvLayerKind::L1Env,
+                layer_kind: EnvLayerKind::Buildroot,
                 parent_env_key: Some(manifest.base_env_key.clone()),
                 distro_profile_id: pdto.id.clone(),
                 arch: manifest.arch.clone(),
@@ -1665,8 +1665,8 @@ async fn complete_task(
 
         let mut builds = state.builds.write().await;
         if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
-            b.l2_dockerfile = l2_df;
-            b.l1_dockerfile = l1_df;
+            b.base_dockerfile = base_df;
+            b.buildroot_dockerfile = buildroot_df;
         }
     }
 

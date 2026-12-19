@@ -25,7 +25,7 @@ where
     set.into_iter().collect()
 }
 
-/// Specification hashed to produce the L2 base buildroot image key.
+/// Specification hashed to produce the base image key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaseEnvCacheSpec {
     pub schema_version: u32,
@@ -41,7 +41,7 @@ pub struct BaseEnvCacheSpec {
     pub sorted_base_packages: Vec<String>,
 }
 
-/// Specification hashed to produce the L1 package-specific buildroot image key.
+/// Specification hashed to produce the package-specific buildroot image key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvCacheSpec {
     pub schema_version: u32,

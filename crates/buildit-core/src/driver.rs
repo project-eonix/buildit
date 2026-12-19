@@ -67,17 +67,17 @@ pub trait DistroDriver: Send + Sync {
     /// Stage 0: sandboxed dependency extraction step (never runs on hub host).
     fn prepare_source_plan(&self, ctx: &BuildContext, profile: &DistroProfile) -> ContainerStep;
 
-    /// Stage 1a: render Dockerfile for L2 base buildroot image.
+    /// Stage 1a: render Dockerfile for base image.
     /// In `repo-scratch` mode this bootstraps from repositories into `FROM scratch`.
-    fn render_l2_dockerfile(
+    fn render_base_dockerfile(
         &self,
         spec: &BaseEnvCacheSpec,
         profile: &DistroProfile,
     ) -> Result<String, DriverError>;
 
-    /// Stage 1b: render Dockerfile for L1 package-specific buildroot image,
-    /// layered directly on top of the cached L2 base image reference.
-    fn render_l1_dockerfile(
+    /// Stage 1b: render Dockerfile for package-specific buildroot image,
+    /// layered directly on top of the cached base image reference.
+    fn render_buildroot_dockerfile(
         &self,
         base_image_ref: &str,
         spec: &EnvCacheSpec,

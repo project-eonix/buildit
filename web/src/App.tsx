@@ -333,7 +333,7 @@ function OverviewView({
                     {b.arches.join(", ")}
                   </td>
                   <td className="px-4 py-3 text-xs text-gray-600">
-                    {b.env_cache_hit === true ? "L1 HIT" : b.env_cache_hit === false ? "REBUILT" : "—"}
+                    {b.env_cache_hit === true ? "BUILDROOT HIT" : b.env_cache_hit === false ? "REBUILT" : "—"}
                   </td>
                   <td className="px-4 py-3">
                     <StatusBadge state={b.state} />
@@ -1262,7 +1262,7 @@ function BuildDetailDrawer({
                 ? `Artifacts (${build.artifacts.length})`
                 : t === "manifest"
                 ? "Manifest"
-                : "L2/L1 Dockerfiles"}
+                : "Base/Buildroot Dockerfiles"}
             </button>
           ))}
         </div>
@@ -1325,18 +1325,18 @@ function BuildDetailDrawer({
             <div className="space-y-4">
               <div>
                 <div className="text-xs font-semibold text-gray-700 mb-1">
-                  L2 Base Image Dockerfile (repo-scratch → FROM scratch)
+                  Base Image Dockerfile (repo-scratch → FROM scratch)
                 </div>
                 <pre className="bg-gray-50 border border-gray-200 rounded-md p-3 font-mono text-[11px] overflow-x-auto">
-                  {build.l2_dockerfile ?? "Not rendered yet"}
+                  {build.base_dockerfile ?? "Not rendered yet"}
                 </pre>
               </div>
               <div>
                 <div className="text-xs font-semibold text-gray-700 mb-1">
-                  L1 Env Image Dockerfile (layered BuildDeps)
+                  Buildroot Image Dockerfile (layered BuildDeps)
                 </div>
                 <pre className="bg-gray-50 border border-gray-200 rounded-md p-3 font-mono text-[11px] overflow-x-auto">
-                  {build.l1_dockerfile ?? "Not rendered yet"}
+                  {build.buildroot_dockerfile ?? "Not rendered yet"}
                 </pre>
               </div>
             </div>

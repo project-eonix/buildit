@@ -69,7 +69,7 @@ enum Commands {
         #[arg(long)]
         tag: String,
     },
-    /// List cached buildroot images (L1 / L2).
+    /// List cached images (base / buildroot).
     Env,
     /// List loaded distribution profiles.
     Profiles,

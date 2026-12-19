@@ -45,7 +45,7 @@ export interface BuildManifest {
   env_image_ref: string;
   env_image_digest: string | null;
   env_cache_hit: boolean;
-  l2_cache_hit: boolean;
+  base_cache_hit: boolean;
   repo_snapshot_id: string;
   source_uri: string;
   source_ref: string;
@@ -82,13 +82,13 @@ export interface BuildRecord {
   state: BuildState;
   env_key: string | null;
   env_cache_hit: boolean | null;
-  l2_cache_hit: boolean | null;
+  base_cache_hit: boolean | null;
   error_summary: string | null;
   manifest: BuildManifest | null;
   artifacts: BuildArtifactDto[];
   repo_index_sha256: string | null;
-  l2_dockerfile: string | null;
-  l1_dockerfile: string | null;
+  base_dockerfile: string | null;
+  buildroot_dockerfile: string | null;
   created_by: string;
   created_at: string;
   finished_at: string | null;
@@ -137,7 +137,7 @@ export interface TargetRecord {
 
 export interface EnvImageRecord {
   env_key: string;
-  layer_kind: "l1-env" | "l2-base";
+  layer_kind: "buildroot" | "base";
   parent_env_key: string | null;
   distro_profile_id: string;
   arch: string;

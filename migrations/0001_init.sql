@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS repo_snapshots (
 
 CREATE TABLE IF NOT EXISTS env_images (
     env_key TEXT PRIMARY KEY,
-    layer_kind TEXT NOT NULL CHECK (layer_kind IN ('l1-env', 'l2-base')),
+    layer_kind TEXT NOT NULL CHECK (layer_kind IN ('buildroot', 'base')),
     parent_env_key TEXT REFERENCES env_images(env_key) ON DELETE SET NULL,
     distro_profile_id TEXT NOT NULL REFERENCES distro_profiles(id) ON DELETE CASCADE,
     arch TEXT NOT NULL,

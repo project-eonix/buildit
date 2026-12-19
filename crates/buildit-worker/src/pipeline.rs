@@ -19,13 +19,13 @@ pub struct PipelinePlan {
     pub env_spec: EnvCacheSpec,
     pub base_env_key: String,
     pub env_key: String,
-    pub l2_image_ref: String,
-    pub l1_image_ref: String,
-    pub l2_dockerfile: String,
-    pub l1_dockerfile: String,
+    pub base_image_ref: String,
+    pub buildroot_image_ref: String,
+    pub base_dockerfile: String,
+    pub buildroot_dockerfile: String,
 }
 
-/// Pure planning step: compute deterministic L2/L1 cache keys, OCI refs, and Dockerfiles.
+/// Pure planning step: compute deterministic base/buildroot cache keys, OCI refs, and Dockerfiles.
 pub fn build_pipeline_plan(
     profile: &DistroProfile,
     arch: &str,
@@ -42,26 +42,26 @@ pub fn build_pipeline_plan(
     let env_key = env_spec.compute_key();
 
     let profile_key = profile.profile_key();
-    let l2_image_ref = format_oci_ref(
+    let base_image_ref = format_oci_ref(
         registry,
         &profile_key,
         arch,
         &format!("base-{}", &base_env_key[..16]),
     );
-    let l1_image_ref = format_oci_ref(registry, &profile_key, arch, &env_key[..16]);
+    let buildroot_image_ref = format_oci_ref(registry, &profile_key, arch, &env_key[..16]);
 
-    let l2_dockerfile = driver.render_l2_dockerfile(&base_spec, profile)?;
-    let l1_dockerfile = driver.render_l1_dockerfile(&l2_image_ref, &env_spec, profile)?;
+    let base_dockerfile = driver.render_base_dockerfile(&base_spec, profile)?;
+    let buildroot_dockerfile = driver.render_buildroot_dockerfile(&base_image_ref, &env_spec, profile)?;
 
     Ok(PipelinePlan {
         base_spec,
         env_spec,
         base_env_key,
         env_key,
-        l2_image_ref,
-        l1_image_ref,
-        l2_dockerfile,
-        l1_dockerfile,
+        base_image_ref,
+        buildroot_image_ref,
+        base_dockerfile,
+        buildroot_dockerfile,
     })
 }
 
@@ -114,97 +114,125 @@ pub async fn run_build_pipeline(
     )
     .await;
 
-    // 1. Check L1 cache (OCI registry first, then local runtime cache)
-    let mut l1_cache_hit = false;
-    let mut l2_cache_hit = false;
+    // 1. Check buildroot cache (OCI registry first, then local runtime cache)
+    let mut buildroot_cache_hit = false;
+    let mut base_cache_hit = false;
     let mut env_digest: Option<String> = None;
 
-    if let Ok(Some(digest)) = oci.head_manifest(&plan.l1_image_ref).await {
+    if let Ok(Some(digest)) = oci.head_manifest(&plan.buildroot_image_ref).await {
         emit(
             &log_tx,
-            format!("[cache] L1 HIT in OCI registry: {} ({digest})", plan.l1_image_ref),
+            format!(
+                "[cache] buildroot HIT in OCI registry: {} ({digest})",
+                plan.buildroot_image_ref
+            ),
         )
         .await;
         env_digest = Some(digest);
-        l1_cache_hit = true;
-        l2_cache_hit = true;
-        if !runtime.image_exists_local(&plan.l1_image_ref).await.unwrap_or(false) {
-            runtime.pull_image(&plan.l1_image_ref).await?;
+        buildroot_cache_hit = true;
+        base_cache_hit = true;
+        if !runtime
+            .image_exists_local(&plan.buildroot_image_ref)
+            .await
+            .unwrap_or(false)
+        {
+            runtime.pull_image(&plan.buildroot_image_ref).await?;
         }
-    } else if runtime.image_exists_local(&plan.l1_image_ref).await.unwrap_or(false) {
+    } else if runtime
+        .image_exists_local(&plan.buildroot_image_ref)
+        .await
+        .unwrap_or(false)
+    {
         emit(
             &log_tx,
-            format!("[cache] L1 HIT in local docker: {}", plan.l1_image_ref),
+            format!(
+                "[cache] buildroot HIT in local docker: {}",
+                plan.buildroot_image_ref
+            ),
         )
         .await;
-        l1_cache_hit = true;
-        l2_cache_hit = true;
+        buildroot_cache_hit = true;
+        base_cache_hit = true;
         if req.push_to_registry {
-            let _ = runtime.push_image(&plan.l1_image_ref).await;
+            let _ = runtime.push_image(&plan.buildroot_image_ref).await;
         }
     }
 
-    // 2. On L1 miss, ensure L2 base exists (repo-scratch bootstrap -> FROM scratch)
-    if !l1_cache_hit {
-        if let Ok(Some(digest)) = oci.head_manifest(&plan.l2_image_ref).await {
+    // 2. On buildroot miss, ensure base image exists (repo-scratch bootstrap -> FROM scratch)
+    if !buildroot_cache_hit {
+        if let Ok(Some(digest)) = oci.head_manifest(&plan.base_image_ref).await {
             emit(
                 &log_tx,
-                format!("[cache] L2 HIT in OCI registry: {} ({digest})", plan.l2_image_ref),
+                format!(
+                    "[cache] base HIT in OCI registry: {} ({digest})",
+                    plan.base_image_ref
+                ),
             )
             .await;
-            l2_cache_hit = true;
-            if !runtime.image_exists_local(&plan.l2_image_ref).await.unwrap_or(false) {
-                runtime.pull_image(&plan.l2_image_ref).await?;
+            base_cache_hit = true;
+            if !runtime
+                .image_exists_local(&plan.base_image_ref)
+                .await
+                .unwrap_or(false)
+            {
+                runtime.pull_image(&plan.base_image_ref).await?;
             }
-        } else if runtime.image_exists_local(&plan.l2_image_ref).await.unwrap_or(false) {
+        } else if runtime
+            .image_exists_local(&plan.base_image_ref)
+            .await
+            .unwrap_or(false)
+        {
             emit(
                 &log_tx,
-                format!("[cache] L2 HIT in local docker: {}", plan.l2_image_ref),
+                format!("[cache] base HIT in local docker: {}", plan.base_image_ref),
             )
             .await;
-            l2_cache_hit = true;
+            base_cache_hit = true;
         } else {
             emit(
                 &log_tx,
                 format!(
-                    "[cache] L2 MISS — building {} base image: {}",
+                    "[cache] base MISS — building {} base image: {}",
                     req.profile.buildroot.mode.as_str(),
-                    plan.l2_image_ref
+                    plan.base_image_ref
                 ),
             )
             .await;
-            let l2_ctx = req.work_dir.join("l2-ctx");
-            tokio::fs::create_dir_all(&l2_ctx).await?;
+            let base_ctx = req.work_dir.join("base-ctx");
+            tokio::fs::create_dir_all(&base_ctx).await?;
             runtime
                 .build_image(
                     ImageBuildSpec {
-                        tag: plan.l2_image_ref.clone(),
-                        context_dir: l2_ctx,
-                        dockerfile_content: plan.l2_dockerfile.clone(),
+                        tag: plan.base_image_ref.clone(),
+                        context_dir: base_ctx,
+                        dockerfile_content: plan.base_dockerfile.clone(),
                         platform: req.platform.clone(),
                     },
                     log_tx.clone(),
                 )
                 .await?;
             if req.push_to_registry {
-                runtime.push_image(&plan.l2_image_ref).await?;
+                runtime.push_image(&plan.base_image_ref).await?;
             }
         }
 
-        // Build L1 layered on top of L2
+        // Build buildroot image layered on top of base image
         emit(
             &log_tx,
-            format!("[cache] L1 MISS — building env image: {}", plan.l1_image_ref),
+            format!(
+                "[cache] buildroot MISS — building buildroot image: {}",
+                plan.buildroot_image_ref
+            ),
         )
         .await;
-        let l1_ctx = req.work_dir.join("l1-ctx");
-        tokio::fs::create_dir_all(&l1_ctx).await?;
+        let buildroot_ctx = req.work_dir.join("buildroot-ctx");
+        tokio::fs::create_dir_all(&buildroot_ctx).await?;
         let id = runtime
             .build_image(
                 ImageBuildSpec {
-                    tag: plan.l1_image_ref.clone(),
-                    context_dir: l1_ctx,
-                    dockerfile_content: plan.l1_dockerfile.clone(),
+                    tag: plan.buildroot_image_ref.clone(),
+                    context_dir: buildroot_ctx,
+                    dockerfile_content: plan.buildroot_dockerfile.clone(),
                     platform: req.platform.clone(),
                 },
                 log_tx.clone(),
@@ -212,7 +240,7 @@ pub async fn run_build_pipeline(
             .await?;
         env_digest = Some(id);
         if req.push_to_registry {
-            runtime.push_image(&plan.l1_image_ref).await?;
+            runtime.push_image(&plan.buildroot_image_ref).await?;
         }
     }
 
@@ -236,15 +264,18 @@ pub async fn run_build_pipeline(
 
     emit(
         &log_tx,
-        format!("[stage2] running isolated offline build (network=none) in {}", plan.l1_image_ref),
+        format!(
+            "[stage2] running isolated offline build (network=none) in {}",
+            plan.buildroot_image_ref
+        ),
     )
     .await;
-    info!(build_id = %req.build_id, image = %plan.l1_image_ref, "starting stage 2 offline build");
+    info!(build_id = %req.build_id, image = %plan.buildroot_image_ref, "starting stage 2 offline build");
 
     runtime
         .run_step(
             RunOptions {
-                image: plan.l1_image_ref.clone(),
+                image: plan.buildroot_image_ref.clone(),
                 step,
                 mounts: vec![
                     BindMount {
@@ -274,10 +305,10 @@ pub async fn run_build_pipeline(
         buildroot_mode: req.profile.buildroot.mode,
         base_env_key: plan.base_env_key,
         env_key: plan.env_key,
-        env_image_ref: plan.l1_image_ref,
+        env_image_ref: plan.buildroot_image_ref,
         env_image_digest: env_digest,
-        env_cache_hit: l1_cache_hit,
-        l2_cache_hit,
+        env_cache_hit: buildroot_cache_hit,
+        base_cache_hit,
         repo_snapshot_id: req.repo_snapshot_id.clone(),
         source_uri: req.source_uri.clone(),
         source_ref: req.source_ref.clone(),
@@ -373,7 +404,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pipeline_builds_l2_and_l1_then_hits_cache_offline() {
+    async fn pipeline_builds_base_and_buildroot_then_hits_cache_offline() {
         let profile_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -402,17 +433,17 @@ mod tests {
         let rt = MockRuntime::default();
         let oci = OciRegistryClient::new(true);
 
-        // Run 1: misses both L2 and L1 -> builds 2 images
+        // Run 1: misses both base and buildroot -> builds 2 images
         let m1 = run_build_pipeline(&req, &rt, &oci, None).await.unwrap();
         assert!(!m1.env_cache_hit);
-        assert!(!m1.l2_cache_hit);
+        assert!(!m1.base_cache_hit);
         assert!(m1.network_isolated);
         assert_eq!(rt.built_tags.lock().unwrap().len(), 2);
 
-        // Run 2: same deps & snapshot -> hits L1 cache directly (no new builds!)
+        // Run 2: same deps & snapshot -> hits buildroot cache directly (no new builds!)
         let m2 = run_build_pipeline(&req, &rt, &oci, None).await.unwrap();
         assert!(m2.env_cache_hit);
-        assert!(m2.l2_cache_hit);
+        assert!(m2.base_cache_hit);
         assert_eq!(rt.built_tags.lock().unwrap().len(), 2);
         assert_eq!(*rt.ran_network_flags.lock().unwrap(), vec![false, false]);
 

@@ -51,7 +51,7 @@ pub fn parse_image_ref(image_ref: &str) -> Result<ParsedImageRef, StorageError> 
 }
 
 /// Lightweight OCI Distribution v2 client used by workers to check whether
-/// an L1 or L2 buildroot image is already cached in the Registry.
+/// a base or buildroot image is already cached in the Registry.
 #[derive(Clone)]
 pub struct OciRegistryClient {
     http: reqwest::Client,

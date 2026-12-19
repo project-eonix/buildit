@@ -57,21 +57,21 @@ mod tests {
             "snap-f44-001",
             driver.driver_version(),
         );
-        let l2 = driver.render_l2_dockerfile(&base, &profile).unwrap();
-        assert!(l2.contains("FROM scratch"));
-        assert!(l2.contains("dnf5 --installroot=/rootfs"));
-        assert!(l2.contains("mirrors.tuna.tsinghua.edu.cn/fedora/releases/44/Everything/x86_64/os/"));
+        let base_df = driver.render_base_dockerfile(&base, &profile).unwrap();
+        assert!(base_df.contains("FROM scratch"));
+        assert!(base_df.contains("dnf5 --installroot=/rootfs"));
+        assert!(base_df.contains("mirrors.tuna.tsinghua.edu.cn/fedora/releases/44/Everything/x86_64/os/"));
 
         let env = EnvCacheSpec::from_base_and_deps(
             &base,
             &["python3".into(), "iproute".into()],
             BTreeMap::new(),
         );
-        let l1 = driver
-            .render_l1_dockerfile("localhost:5000/buildit-env/fedora-44/x86_64:base-abc", &env, &profile)
+        let buildroot_df = driver
+            .render_buildroot_dockerfile("localhost:5000/buildit-env/fedora-44/x86_64:base-abc", &env, &profile)
             .unwrap();
-        assert!(l1.contains("dnf5 --setopt=install_weak_deps=False"));
-        assert!(l1.contains("'python3'"));
+        assert!(buildroot_df.contains("dnf5 --setopt=install_weak_deps=False"));
+        assert!(buildroot_df.contains("'python3'"));
 
         let ctx = BuildContext {
             build_id: "b1".into(),
@@ -94,10 +94,10 @@ mod tests {
             "snap-alp-001",
             driver.driver_version(),
         );
-        let l2 = driver.render_l2_dockerfile(&base, &profile).unwrap();
-        assert!(l2.contains("FROM scratch"));
-        assert!(l2.contains("apk --root /rootfs --initdb"));
-        assert!(l2.contains("mirrors.tuna.tsinghua.edu.cn/alpine/v3.24/main"));
+        let base_df = driver.render_base_dockerfile(&base, &profile).unwrap();
+        assert!(base_df.contains("FROM scratch"));
+        assert!(base_df.contains("apk --root /rootfs --initdb"));
+        assert!(base_df.contains("mirrors.tuna.tsinghua.edu.cn/alpine/v3.24/main"));
         let deps = driver.parse_dep_output("python3  iproute2\npython3\n");
         assert_eq!(deps, vec!["iproute2", "python3"]);
     }

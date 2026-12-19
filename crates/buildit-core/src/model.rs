@@ -123,8 +123,8 @@ pub enum TaskState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum EnvLayerKind {
-    L1Env,
-    L2Base,
+    Buildroot,
+    Base,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,7 +260,7 @@ pub struct BuildManifest {
     pub env_image_ref: String,
     pub env_image_digest: Option<String>,
     pub env_cache_hit: bool,
-    pub l2_cache_hit: bool,
+    pub base_cache_hit: bool,
     pub repo_snapshot_id: String,
     pub source_uri: String,
     pub source_ref: String,

@@ -26,7 +26,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Print deterministic L2/L1 cache keys, OCI refs, and rendered Dockerfiles (no Docker required).
+    /// Print deterministic base/buildroot cache keys, OCI refs, and rendered Dockerfiles (no Docker required).
     Plan {
         #[arg(long)]
         profile: PathBuf,
@@ -122,12 +122,16 @@ async fn main() -> Result<()> {
         } => {
             let loaded = load_profile_file(&profile)?;
             let plan = build_pipeline_plan(&loaded, &arch, &snapshot, &registry, &deps, BTreeMap::new())?;
-            println!("base_env_key : {}", plan.base_env_key);
-            println!("env_key      : {}", plan.env_key);
-            println!("l2_image_ref : {}", plan.l2_image_ref);
-            println!("l1_image_ref : {}", plan.l1_image_ref);
-            println!("\n--- L2 Dockerfile ({}) ---\n{}", loaded.buildroot.mode.as_str(), plan.l2_dockerfile);
-            println!("--- L1 Dockerfile ---\n{}", plan.l1_dockerfile);
+            println!("base_env_key        : {}", plan.base_env_key);
+            println!("env_key             : {}", plan.env_key);
+            println!("base_image_ref      : {}", plan.base_image_ref);
+            println!("buildroot_image_ref : {}", plan.buildroot_image_ref);
+            println!(
+                "\n--- Base Dockerfile ({}) ---\n{}",
+                loaded.buildroot.mode.as_str(),
+                plan.base_dockerfile
+            );
+            println!("--- Buildroot Dockerfile ---\n{}", plan.buildroot_dockerfile);
         }
         Commands::RunLocal {
             profile,
@@ -358,8 +362,8 @@ async fn execute_leased_task(
         }
     });
 
-    // Ensure L2 base image exists FIRST so Stage 0 sandboxed dep extraction always has
-    // distro tooling (e.g. `rpmspec` in Fedora L2, `sh`/`APKBUILD` in Alpine L2),
+    // Ensure base image exists FIRST so Stage 0 sandboxed dep extraction always has
+    // distro tooling (e.g. `rpmspec` in Fedora base, `sh`/`APKBUILD` in Alpine base),
     // even when minimal `bootstrap_image` lacks `rpm-build`.
     let base_plan = build_pipeline_plan(
         &profile,
@@ -369,40 +373,50 @@ async fn execute_leased_task(
         &[],
         BTreeMap::new(),
     )?;
-    let l2_ready = if oci.head_manifest(&base_plan.l2_image_ref).await.ok().flatten().is_some() {
-        if !runtime.image_exists_local(&base_plan.l2_image_ref).await.unwrap_or(false) {
-            runtime.pull_image(&base_plan.l2_image_ref).await?;
+    let base_ready = if oci.head_manifest(&base_plan.base_image_ref).await.ok().flatten().is_some() {
+        if !runtime
+            .image_exists_local(&base_plan.base_image_ref)
+            .await
+            .unwrap_or(false)
+        {
+            runtime.pull_image(&base_plan.base_image_ref).await?;
         }
         true
     } else {
-        runtime.image_exists_local(&base_plan.l2_image_ref).await.unwrap_or(false)
+        runtime
+            .image_exists_local(&base_plan.base_image_ref)
+            .await
+            .unwrap_or(false)
     };
-    if !l2_ready {
+    if !base_ready {
         send_log(
             "env",
             "system",
-            format!("[cache] pre-building L2 base for Stage 0 sandbox: {}", base_plan.l2_image_ref),
+            format!(
+                "[cache] pre-building base image for Stage 0 sandbox: {}",
+                base_plan.base_image_ref
+            ),
         )
         .await;
-        let l2_ctx = job_dir.join("l2-pre-ctx");
-        tokio::fs::create_dir_all(&l2_ctx).await?;
+        let base_ctx = job_dir.join("base-pre-ctx");
+        tokio::fs::create_dir_all(&base_ctx).await?;
         runtime
             .build_image(
                 ImageBuildSpec {
-                    tag: base_plan.l2_image_ref.clone(),
-                    context_dir: l2_ctx,
-                    dockerfile_content: base_plan.l2_dockerfile.clone(),
+                    tag: base_plan.base_image_ref.clone(),
+                    context_dir: base_ctx,
+                    dockerfile_content: base_plan.base_dockerfile.clone(),
                     platform: None,
                 },
                 Some(log_tx.clone()),
             )
             .await?;
-        runtime.push_image(&base_plan.l2_image_ref).await?;
+        runtime.push_image(&base_plan.base_image_ref).await?;
     }
 
     // Stage 0 sandboxed dep extraction (NEVER swallow errors!)
     let mut deps =
-        extract_deps_sandboxed(&base_plan.l2_image_ref, &prep.recipe_dir, &profile).await?;
+        extract_deps_sandboxed(&base_plan.base_image_ref, &prep.recipe_dir, &profile).await?;
     for d in &task.extra_deps {
         if !deps.contains(d) {
             deps.push(d.clone());
@@ -420,7 +434,7 @@ async fn execute_leased_task(
     )
     .await;
 
-    // Stage 1 + Stage 2: real L2/L1 cache + offline (--network=none) build
+    // Stage 1 + Stage 2: real base/buildroot cache + offline (--network=none) build
     let out_dir = job_dir.join("out");
     let req = PipelineExecutionRequest {
         build_id: task.build_id.clone(),
@@ -442,7 +456,7 @@ async fn execute_leased_task(
     };
 
     let mut manifest = run_build_pipeline(&req, runtime, oci, Some(log_tx)).await?;
-    manifest.l2_cache_hit = l2_ready;
+    manifest.base_cache_hit = base_ready;
     let _ = log_pump.await;
 
     // Upload built artifacts (.apk / .rpm / .src.rpm) to hub
