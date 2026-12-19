@@ -485,12 +485,13 @@ impl Db {
             r#"
             INSERT INTO webhooks (
                 id, name, provider, repo_url, branch_pattern, target_id, target_name,
-                secret_hash, secret_plain, scratch_on_pr, enabled, created_at
+                secret_hash, secret_plain, status_token, scratch_on_pr, enabled, created_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
             ON CONFLICT (id) DO UPDATE SET
                 name = EXCLUDED.name,
                 branch_pattern = EXCLUDED.branch_pattern,
+                status_token = EXCLUDED.status_token,
                 scratch_on_pr = EXCLUDED.scratch_on_pr,
                 enabled = EXCLUDED.enabled
             "#,
@@ -504,6 +505,7 @@ impl Db {
         .bind(&w.target_name)
         .bind(secret_hash)
         .bind(&w.secret)
+        .bind(&w.status_token)
         .bind(w.scratch_on_pr)
         .bind(w.enabled)
         .bind(w.created_at)
@@ -794,7 +796,7 @@ impl Db {
             r#"
             SELECT w.id, w.name, w.provider, w.repo_url, w.branch_pattern,
                    COALESCE(NULLIF(w.target_name, ''), tg.name) AS target_name,
-                   w.secret_plain, w.scratch_on_pr, w.enabled, w.created_at
+                   w.secret_plain, w.status_token, w.scratch_on_pr, w.enabled, w.created_at
             FROM webhooks w
             JOIN targets tg ON tg.id = w.target_id
             ORDER BY w.created_at ASC
@@ -812,6 +814,7 @@ impl Db {
                 branch_pattern: r.get("branch_pattern"),
                 target_name: r.get("target_name"),
                 secret: r.get("secret_plain"),
+                status_token: r.get("status_token"),
                 scratch_on_pr: r.get("scratch_on_pr"),
                 enabled: r.get("enabled"),
                 created_at: r.get("created_at"),

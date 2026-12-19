@@ -159,6 +159,8 @@ pub struct WebhookRecord {
     pub target_name: String,
     #[serde(skip_serializing)]
     pub secret: String,
+    #[serde(skip_serializing, default)]
+    pub status_token: Option<String>,
     pub scratch_on_pr: bool,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,

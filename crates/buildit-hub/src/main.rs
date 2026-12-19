@@ -1,6 +1,7 @@
 mod api;
 mod auth;
 mod db;
+mod diagnostics;
 mod orchestration;
 mod repro;
 mod state;

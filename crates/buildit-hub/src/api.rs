@@ -26,6 +26,7 @@ use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::auth::hash_token;
+use crate::diagnostics::{BuildDiagnostics, analyze_build_diagnostics, plan_env_image_gc};
 use crate::orchestration::{
     ChainBuildRecord, ChainNodeRecord, ChainNodeSpec, MassRebuildRecord, MassRebuildWave,
     advance_chain_on_build_finish, validate_chain_dag,
@@ -38,7 +39,9 @@ use crate::state::{
 use crate::supply_chain::{
     generate_cyclonedx_sbom, generate_slsa_provenance, generate_spdx_sbom,
 };
-use crate::webhook::{verify_hmac_sha256, verify_shared_token};
+use crate::webhook::{
+    build_commit_status_request, send_commit_status, verify_hmac_sha256, verify_shared_token,
+};
 
 pub fn build_router(state: AppState) -> Router {
     Router::new()
@@ -98,9 +101,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/builds/{id}/reproducibility",
             get(list_build_repro_reports),
         )
+        .route("/api/v1/builds/{id}/diagnostics", get(get_build_diagnostics))
         // Env cache
         .route("/api/v1/env-images", get(list_env_images))
         .route("/api/v1/env-images/{env_key}/pin", post(toggle_pin_env_image))
+        .route("/api/v1/env-images/warm", post(warm_env_images))
         .route("/api/v1/env-images/gc", post(gc_env_images))
         // Keys & audit
         .route("/api/v1/keys", get(list_keys))
@@ -1528,6 +1533,10 @@ async fn toggle_pin_env_image(
 struct GcReq {
     #[serde(default)]
     dry_run: bool,
+    #[serde(default)]
+    max_age_hours: Option<u64>,
+    #[serde(default)]
+    max_total_bytes: Option<u64>,
 }
 
 async fn gc_env_images(
@@ -1535,27 +1544,122 @@ async fn gc_env_images(
     Json(req): Json<GcReq>,
 ) -> Json<serde_json::Value> {
     let mut envs = state.env_images.write().await;
-    let candidates: Vec<String> = envs
-        .iter()
-        .filter(|e| !e.pinned && e.layer_kind == EnvLayerKind::Buildroot && e.hit_count <= 1)
-        .map(|e| e.env_key.clone())
-        .collect();
+    let plan = plan_env_image_gc(&envs, Utc::now(), req.max_age_hours, req.max_total_bytes);
     if !req.dry_run {
-        envs.retain(|e| !candidates.contains(&e.env_key));
+        envs.retain(|e| !plan.evict_keys.contains(&e.env_key));
     }
     drop(envs);
     if !req.dry_run
         && let Some(db) = &state.db
     {
-        for k in &candidates {
+        for k in &plan.evict_keys {
             let _ = db.delete_env_image(k).await;
         }
     }
     Json(json!({
         "dry_run": req.dry_run,
-        "reclaimable_count": candidates.len(),
-        "keys": candidates,
+        "reclaimable_count": plan.evict_keys.len(),
+        "reclaimable_bytes": plan.reclaimable_bytes,
+        "retained_count": plan.retained_count,
+        "keys": plan.evict_keys,
     }))
+}
+
+#[derive(Deserialize, Default)]
+struct WarmEnvReq {
+    distro_profile_id: Option<String>,
+    arch: Option<String>,
+}
+
+async fn warm_env_images(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<WarmEnvReq>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let profiles = state.profiles.read().await.clone();
+    let mut warmed = Vec::new();
+    for pdto in profiles {
+        if let Some(ref filter_distro) = req.distro_profile_id
+            && &pdto.id != filter_distro
+        {
+            continue;
+        }
+        let driver = driver_for_family(pdto.profile.family);
+        let snap = format!("snap-{}-0001", pdto.id);
+        for arch in &pdto.arches {
+            if let Some(ref filter_arch) = req.arch
+                && arch != filter_arch
+            {
+                continue;
+            }
+            let base_spec =
+                BaseEnvCacheSpec::from_profile(&pdto.profile, arch, &snap, driver.driver_version());
+            let base_key = base_spec.compute_key();
+            let base_ref = format_oci_ref(
+                &state.cfg.registry,
+                &pdto.id,
+                arch,
+                &format!("base-{}", &base_key[..16]),
+            );
+            let now = Utc::now();
+            let record = {
+                let mut envs = state.env_images.write().await;
+                if let Some(existing) = envs.iter_mut().find(|e| e.env_key == base_key) {
+                    existing.last_used_at = now;
+                    existing.clone()
+                } else {
+                    let rec = EnvImageRecord {
+                        env_key: base_key.clone(),
+                        layer_kind: EnvLayerKind::Base,
+                        parent_env_key: None,
+                        distro_profile_id: pdto.id.clone(),
+                        arch: arch.clone(),
+                        buildroot_mode: pdto.profile.buildroot.mode,
+                        repo_snapshot_id: Some(snap.clone()),
+                        oci_ref: base_ref.clone(),
+                        oci_digest: None,
+                        deps: pdto.profile.buildroot.base_packages.clone(),
+                        size_bytes: 0,
+                        hit_count: 0,
+                        pinned: false,
+                        last_used_at: now,
+                        created_at: now,
+                    };
+                    envs.push(rec.clone());
+                    rec
+                }
+            };
+            if let Some(db) = &state.db {
+                let _ = db.upsert_env_image(&record).await;
+            }
+            warmed.push(json!({
+                "distro_profile_id": pdto.id,
+                "arch": arch,
+                "base_env_key": base_key,
+                "oci_ref": base_ref,
+            }));
+        }
+    }
+    state
+        .record_audit(&p.subject, "warm_env_images", "env_cache", &warmed.len().to_string())
+        .await;
+    Ok(Json(json!({ "warmed": warmed })))
+}
+
+async fn get_build_diagnostics(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<BuildDiagnostics>, StatusCode> {
+    let builds = state.builds.read().await.clone();
+    let build = builds
+        .iter()
+        .find(|b| b.id == id)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let logs = state.logs.read().await.get(&id).cloned().unwrap_or_default();
+    Ok(Json(analyze_build_diagnostics(&build, &builds, &logs)))
 }
 
 async fn list_keys(State(state): State<AppState>) -> Json<Vec<buildit_signer::PublicKeyMeta>> {
@@ -2225,6 +2329,8 @@ struct CreateWebhookReq {
     branch_pattern: String,
     target_name: String,
     secret: String,
+    #[serde(default)]
+    status_token: Option<String>,
     #[serde(default = "default_true_bool")]
     scratch_on_pr: bool,
 }
@@ -2244,6 +2350,7 @@ async fn create_webhook(
         branch_pattern: req.branch_pattern,
         target_name: req.target_name,
         secret: req.secret,
+        status_token: req.status_token,
         scratch_on_pr: req.scratch_on_pr,
         enabled: true,
         created_at: Utc::now(),
@@ -3014,6 +3121,48 @@ async fn cancel_mass_rebuild(
 /// Called whenever a build transitions to Succeeded or Failed to advance
 /// any parent Chain Build DAGs or Mass Rebuild waves.
 async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
+    // 0. Webhook commit/PR status write-back (best-effort async)
+    if let Some(build) = state.builds.read().await.iter().find(|b| b.id == build_id).cloned()
+        && let Some(commit_sha) = &build.source_commit
+    {
+        let matching_hooks: Vec<WebhookRecord> = state
+            .webhooks
+            .read()
+            .await
+            .iter()
+            .filter(|w| w.enabled && w.status_token.is_some() && w.repo_url == build.source_uri)
+            .cloned()
+            .collect();
+        for hook in matching_hooks {
+            if let Some(tok) = hook.status_token.as_deref() {
+                let context = format!("buildit/{}", build.distro_profile_id);
+                let desc = if succeeded {
+                    format!("Build {} succeeded", build.nvr)
+                } else {
+                    format!(
+                        "Build {} failed: {}",
+                        build.nvr,
+                        build.error_summary.as_deref().unwrap_or("see logs")
+                    )
+                };
+                if let Some(req) = build_commit_status_request(
+                    &hook.provider,
+                    &hook.repo_url,
+                    commit_sha,
+                    tok,
+                    succeeded,
+                    &context,
+                    &desc,
+                    &format!("http://127.0.0.1:8080/builds/{build_id}"),
+                ) {
+                    tokio::spawn(async move {
+                        let _ = send_commit_status(req).await;
+                    });
+                }
+            }
+        }
+    }
+
     // 1. Advance Chain Builds
     let to_enqueue: Vec<(Uuid, usize, String, ChainNodeRecord, String)> = {
         let mut chains = state.chain_builds.write().await;
