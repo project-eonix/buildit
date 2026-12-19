@@ -1,0 +1,34 @@
+hub:
+  replicas: 1
+  image:
+    repository: ghcr.io/buildit/buildit-hub
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 8080
+  authRequired: true
+  databaseUrl: ""
+  adminToken: ""
+  registry: "registry.buildit.svc.cluster.local:5000"
+  s3:
+    endpoint: ""
+    bucket: "buildit-artifacts"
+    region: "us-east-1"
+  oidc:
+    issuer: ""
+    clientId: ""
+
+worker:
+  replicas: 2
+  image:
+    repository: ghcr.io/buildit/buildit-worker
+    tag: "0.1.0"
+    pullPolicy: IfNotPresent
+  arch: "x86_64"
+  runtimeKind: "kubernetes"
+  runtimeClassName: ""
+  serviceAccount: "buildit-worker"
+
+networkPolicy:
+  enabled: true

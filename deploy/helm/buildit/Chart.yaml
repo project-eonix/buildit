@@ -1,0 +1,6 @@
+apiVersion: v2
+name: buildit
+description: Multi-distribution containerized package build system (Koji/Mock inspired)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

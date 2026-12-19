@@ -1,0 +1,23 @@
+[Unit]
+Description=buildit Control Plane Hub
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=buildit
+Group=buildit
+WorkingDirectory=/opt/buildit
+EnvironmentFile=-/etc/buildit/hub.env
+ExecStart=/usr/local/bin/buildit-hub
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/buildit
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

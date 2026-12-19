@@ -1,0 +1,22 @@
+# syntax=docker/dockerfile:1.7
+
+FROM rust:1.85-bookworm AS rust-builder
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+RUN cargo build --release --bin buildit-worker
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    git \
+    make \
+    docker.io \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /var/lib/buildit-worker
+COPY --from=rust-builder /src/target/release/buildit-worker /usr/local/bin/buildit-worker
+ENV BUILDIT_HUB_URL=http://buildit-hub:8080 \
+    BUILDIT_REGISTRY=registry:5000 \
+    BUILDIT_RUNTIME_KIND=docker
+ENTRYPOINT ["/usr/local/bin/buildit-worker", "agent"]
