@@ -6,11 +6,11 @@ across multiple Linux distributions in a clean, modern, and reproducible way.
 
 - Initial target distributions: **Fedora 44** and **Alpine 3.24**, with
   declarative YAML profiles for adding more or custom distributions.
-- Default buildroot mode (`repo-scratch`): bootstraps a clean `FROM scratch` L2
+- Default buildroot mode (`repo-scratch`): bootstraps a clean `FROM scratch`
   base image from pinned repositories (defaulting to Tsinghua TUNA mirrors in
   dev/test) via a bootstrap tool container, layers package-specific build
-  dependencies into a cached L1 image, and executes the package build offline
-  with `--network=none`.
+  dependencies into a cached buildroot image, and executes the package build
+  offline with `--network=none`.
 - Optional compatibility mode (`base-image`): layers build dependencies on top
   of a base container image pinned with an `@sha256:` digest.
 

@@ -14,8 +14,8 @@ The project name is always lowercase **`buildit`**.
   `env_key` / `base_env_key`, `AuthProvider` / `DistroDriver` /
   `ContainerRuntime` traits, profile validation, Dockerfile rendering, tests)
 - [x] **Stage 3**: `buildit-runtime`, `buildit-storage`, and `buildit-worker`
-  (`repo-scratch` bootstrap, L2/L1 OCI Registry cache, artifact store, Stage 0
-  sandboxed dependency parsing, Stage 2 `--network=none` offline builds)
+  (`repo-scratch` bootstrap, base/buildroot OCI Registry cache, artifact store,
+  Stage 0 sandboxed dependency parsing, Stage 2 `--network=none` offline builds)
 - [x] **Stage 4**: `buildit-hub` and `buildit-signer` (REST/SSE API, pluggable
   `AuthProvider` enforcement, PostgreSQL adapter, task lease queue,
   Git/upload/webhook intake, isolated signing with `createrepo_c` and
@@ -24,8 +24,9 @@ The project name is always lowercase **`buildit`**.
   artifact downloads) and `buildit-cli`
 - [x] **Stage 6**: Real E2E verification with Tsinghua TUNA mirrors and
   a sample package across Alpine 3.24 and
-  Fedora 44 (L2/L1 cache hits, offline builds, isolated RSA256/GPG signing,
-  promotion re-indexing, strict HTTP package installs in clean containers)
+  Fedora 44 (base/buildroot cache hits, offline builds, isolated RSA256/GPG
+  signing, promotion re-indexing, strict HTTP package installs in clean
+  containers)
 
 ### Phase 2 - Developer Velocity and Supply Chain (P1)
 - [ ] **Chain Build / DAG**: orchestrate ordered multi-package builds once
@@ -40,8 +41,8 @@ The project name is always lowercase **`buildit`**.
   PR checks, surface failure log tails, and diff deps against last good build
 - [ ] **Debuginfo and Source Archival**: retain `debuginfo` / `debugsource`
   packages alongside SRPMs and source tarballs
-- [ ] **Cache Warming and Automatic GC**: scheduled L2 base image pre-warming
-  and reference-counted LRU eviction for unpinned L1/L2 images
+- [ ] **Cache Warming and Automatic GC**: scheduled base image pre-warming and
+  reference-counted LRU eviction for unpinned base/buildroot images
 
 ### Phase 3 - Scale and Multi-Tenancy (P2)
 - [ ] **Kubernetes Pod Runtime**: implement `ContainerRuntime` for K8s Pods

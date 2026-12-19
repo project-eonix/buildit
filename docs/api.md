@@ -34,7 +34,7 @@ through `AuthProvider` (`Authorization: Bearer <token>`) when
 - `GET /artifacts/{build_id}/{filename}` - Download a built package artifact
 
 ## Env Image Cache
-- `GET /api/v1/env-images` - List cached L1 and L2 buildroot images
+- `GET /api/v1/env-images` - List cached base and buildroot images
 - `POST /api/v1/env-images/{env_key}/pin` - Pin or unpin an image
 - `POST /api/v1/env-images/gc` - Preview (`dry_run`) or run LRU GC
 

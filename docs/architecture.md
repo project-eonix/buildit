@@ -14,9 +14,9 @@
 - **`buildit-worker` (Execution Plane)**:
   - Runs on native architecture nodes (`x86_64`, `aarch64`), registers its arch
     and concurrency, and sends periodic heartbeats.
-  - Leases tasks matching its `arch`, clones pinned Git refs, ensures the L2
+  - Leases tasks matching its `arch`, clones pinned Git refs, ensures the
     `FROM scratch` base image, extracts build dependencies inside a sandboxed
-    L2 container (`--network=none`), caches/builds L1 env images in the OCI
+    base container (`--network=none`), caches/builds buildroot images in the OCI
     Registry, runs Stage 2 builds offline (`--network=none`), and uploads
     artifacts with SHA-256 verification.
   - **Never holds release signing private keys.**
