@@ -13,7 +13,7 @@ The project name is always lowercase **`buildit`**.
 - [x] **Stage 2**: `buildit-core` and `buildit-distro` (deterministic
   `env_key` / `base_env_key`, `AuthProvider` / `DistroDriver` /
   `ContainerRuntime` traits, profile validation, Dockerfile rendering, tests)
-- [ ] **Stage 3**: `buildit-runtime`, `buildit-storage`, and `buildit-worker`
+- [x] **Stage 3**: `buildit-runtime`, `buildit-storage`, and `buildit-worker`
   (`repo-scratch` bootstrap, L2/L1 OCI Registry cache, artifact store, Stage 0
   sandboxed dependency parsing, Stage 2 `--network=none` offline builds)
 - [ ] **Stage 4**: `buildit-hub` and `buildit-signer` (REST/SSE API, pluggable

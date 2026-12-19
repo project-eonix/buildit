@@ -299,10 +299,12 @@ name = "buildit-worker"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "buildit-core",
  "buildit-distro",
  "buildit-runtime",
  "buildit-storage",
+ "chrono",
  "clap",
  "reqwest",
  "serde",

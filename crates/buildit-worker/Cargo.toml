@@ -6,10 +6,12 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+async-trait.workspace = true
 buildit-core = { path = "../buildit-core" }
 buildit-distro = { path = "../buildit-distro" }
 buildit-runtime = { path = "../buildit-runtime" }
 buildit-storage = { path = "../buildit-storage" }
+chrono.workspace = true
 clap.workspace = true
 reqwest.workspace = true
 serde.workspace = true
