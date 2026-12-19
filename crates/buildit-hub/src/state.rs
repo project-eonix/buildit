@@ -3,10 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use buildit_core::{
-    BaseEnvCacheSpec, BuildManifest, BuildState, DistroProfile, ENV_KEY_SCHEMA_VERSION,
-    EnvCacheSpec, EnvImageRecord, EnvLayerKind, LogEntry, Role, SourceType, format_oci_ref,
+    BuildManifest, BuildState, DistroProfile, EnvImageRecord, LogEntry, Role, SourceType,
 };
-use buildit_distro::{driver_for_family, load_profiles_dir};
+use buildit_distro::load_profiles_dir;
 use buildit_signer::{PublicKeyMeta, discover_dev_public_keys};
 use buildit_storage::LocalArtifactStore;
 use chrono::{DateTime, Utc};
@@ -15,6 +14,7 @@ use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
 
 use crate::auth::{ApiTokenAuthProvider, AuthChain, bootstrap_admin_token};
+use crate::db::Db;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiTokenRecord {
@@ -61,6 +61,29 @@ pub struct WorkerRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildArtifactDto {
+    pub filename: String,
+    pub arch: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+    pub signed: bool,
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildTaskRecord {
+    pub id: Uuid,
+    pub build_id: Uuid,
+    pub arch: String,
+    pub state: String, // "queued" | "leased" | "succeeded" | "failed" | "canceled"
+    pub worker_id: Option<Uuid>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub error_message: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub extra_deps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildRecord {
     pub id: Uuid,
     pub target_name: String,
@@ -80,6 +103,8 @@ pub struct BuildRecord {
     pub l2_cache_hit: Option<bool>,
     pub error_summary: Option<String>,
     pub manifest: Option<BuildManifest>,
+    pub artifacts: Vec<BuildArtifactDto>,
+    pub repo_index_sha256: Option<String>,
     pub l2_dockerfile: Option<String>,
     pub l1_dockerfile: Option<String>,
     pub created_by: String,
@@ -121,8 +146,21 @@ pub struct ProfileDto {
 }
 
 #[derive(Clone)]
-pub struct AppState {
+pub struct HubConfig {
     pub registry: String,
+    pub data_dir: PathBuf,
+    pub dev_secrets_dir: PathBuf,
+    pub rpm_signer_image: String,
+    pub apk_signer_image: String,
+    pub auth_required: bool,
+    /// When true, submitted builds stay queued for real `buildit-worker` agents.
+    pub real_workers: bool,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: HubConfig,
+    pub db: Option<Db>,
     pub auth: Arc<AuthChain>,
     pub store: Arc<LocalArtifactStore>,
     pub tokens: Arc<RwLock<Vec<ApiTokenRecord>>>,
@@ -130,6 +168,7 @@ pub struct AppState {
     pub tags: Arc<RwLock<Vec<TagRecord>>>,
     pub targets: Arc<RwLock<Vec<TargetRecord>>>,
     pub builds: Arc<RwLock<Vec<BuildRecord>>>,
+    pub tasks: Arc<RwLock<Vec<BuildTaskRecord>>>,
     pub env_images: Arc<RwLock<Vec<EnvImageRecord>>>,
     pub workers: Arc<RwLock<Vec<WorkerRecord>>>,
     pub keys: Arc<RwLock<Vec<PublicKeyMeta>>>,
@@ -140,7 +179,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn bootstrap(profiles_dir: PathBuf, dev_secrets_dir: PathBuf, data_dir: PathBuf, registry: String, admin_token: String) -> Self {
+    pub fn bootstrap(
+        profiles_dir: PathBuf,
+        cfg: HubConfig,
+        admin_token: String,
+        db: Option<Db>,
+    ) -> Self {
         let loaded_profiles = load_profiles_dir(&profiles_dir).unwrap_or_default();
         let mut profile_dtos = Vec::new();
         for p in loaded_profiles {
@@ -216,7 +260,7 @@ impl AppState {
                 distro_profile_id: "fedora-44".into(),
                 build_tag: "f44-build".into(),
                 dest_tag: "f44-candidate".into(),
-                enabled_arches: vec!["x86_64".into(), "aarch64".into()],
+                enabled_arches: vec!["aarch64".into(), "x86_64".into()],
             },
             TargetRecord {
                 id: Uuid::new_v4(),
@@ -224,184 +268,30 @@ impl AppState {
                 distro_profile_id: "alpine-3.24".into(),
                 build_tag: "alpine-3.24-build".into(),
                 dest_tag: "alpine-3.24-candidate".into(),
-                enabled_arches: vec!["x86_64".into(), "aarch64".into()],
+                enabled_arches: vec!["aarch64".into(), "x86_64".into()],
             },
         ];
 
-        let keys = discover_dev_public_keys(&dev_secrets_dir);
-        let now = Utc::now();
-        let workers = vec![
-            WorkerRecord {
-                id: Uuid::new_v4(),
-                name: "worker-amd64-01".into(),
-                arch: "x86_64".into(),
-                runtime_kind: "docker".into(),
-                concurrency: 2,
-                active_tasks: 0,
-                status: "online".into(),
-                last_heartbeat_at: now,
-            },
-            WorkerRecord {
-                id: Uuid::new_v4(),
-                name: "worker-arm64-01".into(),
-                arch: "aarch64".into(),
-                runtime_kind: "docker".into(),
-                concurrency: 2,
-                active_tasks: 0,
-                status: "online".into(),
-                last_heartbeat_at: now,
-            },
-        ];
-
-        let mut env_images = Vec::new();
-        let mut builds = Vec::new();
-        let mut logs_map = HashMap::new();
-
-        // Seed one Alpine 3.24 build of org/samplepkg so UI renders real data immediately.
-        if let Some(alp) = profile_dtos.iter().find(|p| p.id == "alpine-3.24") {
-            let driver = driver_for_family(alp.profile.family);
-            let snap = "snap-alp-3.24-0001";
-            let base = BaseEnvCacheSpec::from_profile(&alp.profile, "aarch64", snap, driver.driver_version());
-            let base_key = base.compute_key();
-            let deps = vec!["iproute2".into(), "make".into(), "python3".into()];
-            let env_spec = EnvCacheSpec::from_base_and_deps(&base, &deps, Default::default());
-            let env_key = env_spec.compute_key();
-            let l2_ref = format_oci_ref(&registry, "alpine-3.24", "aarch64", &format!("base-{}", &base_key[..16]));
-            let l1_ref = format_oci_ref(&registry, "alpine-3.24", "aarch64", &env_key[..16]);
-            let l2_df = driver.render_l2_dockerfile(&base, &alp.profile).ok();
-            let l1_df = driver.render_l1_dockerfile(&l2_ref, &env_spec, &alp.profile).ok();
-
-            env_images.push(EnvImageRecord {
-                env_key: base_key.clone(),
-                layer_kind: EnvLayerKind::L2Base,
-                parent_env_key: None,
-                distro_profile_id: "alpine-3.24".into(),
-                arch: "aarch64".into(),
-                buildroot_mode: alp.profile.buildroot.mode,
-                repo_snapshot_id: Some(snap.into()),
-                oci_ref: l2_ref.clone(),
-                oci_digest: None,
-                deps: alp.profile.buildroot.base_packages.clone(),
-                size_bytes: 94 * 1024 * 1024,
-                hit_count: 5,
-                pinned: true,
-                last_used_at: now,
-                created_at: now,
-            });
-            env_images.push(EnvImageRecord {
-                env_key: env_key.clone(),
-                layer_kind: EnvLayerKind::L1Env,
-                parent_env_key: Some(base_key.clone()),
-                distro_profile_id: "alpine-3.24".into(),
-                arch: "aarch64".into(),
-                buildroot_mode: alp.profile.buildroot.mode,
-                repo_snapshot_id: Some(snap.into()),
-                oci_ref: l1_ref.clone(),
-                oci_digest: None,
-                deps: deps.clone(),
-                size_bytes: 162 * 1024 * 1024,
-                hit_count: 3,
-                pinned: false,
-                last_used_at: now,
-                created_at: now,
-            });
-
-            let build_id = Uuid::new_v4();
-            let manifest = BuildManifest {
-                schema_version: ENV_KEY_SCHEMA_VERSION,
-                distro_profile_id: "alpine-3.24".into(),
-                arch: "aarch64".into(),
-                buildroot_mode: alp.profile.buildroot.mode,
-                base_env_key: base_key,
-                env_key: env_key.clone(),
-                env_image_ref: l1_ref,
-                env_image_digest: None,
-                env_cache_hit: true,
-                l2_cache_hit: true,
-                repo_snapshot_id: snap.into(),
-                source_uri: "https://git.example.com/org/samplepkg".into(),
-                source_ref: "v0.1.0".into(),
-                source_commit: Some("6c312cf931bbe0bdb73387662581c87ff798c7a3".into()),
-                source_sha256: None,
-                resolved_build_deps: deps,
-                network_isolated: true,
-                built_at: now,
-            };
-            builds.push(BuildRecord {
-                id: build_id,
-                target_name: "alpine-3.24-release".into(),
-                distro_profile_id: "alpine-3.24".into(),
-                package_name: "samplepkg".into(),
-                nvr: "samplepkg-0.1.0-r0".into(),
-                is_scratch: false,
-                source_type: SourceType::Git,
-                source_uri: "https://git.example.com/org/samplepkg".into(),
-                source_ref: "v0.1.0".into(),
-                source_commit: Some("6c312cf931bbe0bdb73387662581c87ff798c7a3".into()),
-                arches: vec!["aarch64".into()],
-                tags: vec!["alpine-3.24-candidate".into()],
-                state: BuildState::Succeeded,
-                env_key: Some(env_key),
-                env_cache_hit: Some(true),
-                l2_cache_hit: Some(true),
-                error_summary: None,
-                manifest: Some(manifest),
-                l2_dockerfile: l2_df,
-                l1_dockerfile: l1_df,
-                created_by: "admin".into(),
-                created_at: now,
-                finished_at: Some(now),
-            });
-            logs_map.insert(
-                build_id,
-                vec![
-                    LogEntry {
-                        id: 1,
-                        stage: "prep".into(),
-                        stream: "system".into(),
-                        line: "[stage0] sandboxed APKBUILD dependency extraction (network=none)".into(),
-                        timestamp: now,
-                    },
-                    LogEntry {
-                        id: 2,
-                        stage: "env".into(),
-                        stream: "system".into(),
-                        line: "[cache] L1 HIT — reusing repo-scratch buildroot image (TUNA mirror snapshot)".into(),
-                        timestamp: now,
-                    },
-                    LogEntry {
-                        id: 3,
-                        stage: "build".into(),
-                        stream: "stdout".into(),
-                        line: "[stage2] network=none | build target: samplepkg-0.1.0-r0 (seed record; submit a new build to run live pipeline)".into(),
-                        timestamp: now,
-                    },
-                    LogEntry {
-                        id: 4,
-                        stage: "sign".into(),
-                        stream: "system".into(),
-                        line: "[signer] isolated abuild-sign + apk index completed (demo seed)".into(),
-                        timestamp: now,
-                    },
-                ],
-            );
-        }
+        let keys = discover_dev_public_keys(&cfg.dev_secrets_dir);
+        let store = Arc::new(LocalArtifactStore::new(cfg.data_dir.clone()));
 
         Self {
-            registry,
+            cfg,
+            db,
             auth,
-            store: Arc::new(LocalArtifactStore::new(data_dir)),
+            store,
             tokens,
             profiles: Arc::new(RwLock::new(profile_dtos)),
             tags: Arc::new(RwLock::new(tags)),
             targets: Arc::new(RwLock::new(targets)),
-            builds: Arc::new(RwLock::new(builds)),
-            env_images: Arc::new(RwLock::new(env_images)),
-            workers: Arc::new(RwLock::new(workers)),
+            builds: Arc::new(RwLock::new(vec![])),
+            tasks: Arc::new(RwLock::new(vec![])),
+            env_images: Arc::new(RwLock::new(vec![])),
+            workers: Arc::new(RwLock::new(vec![])),
             keys: Arc::new(RwLock::new(keys)),
             webhooks: Arc::new(RwLock::new(vec![])),
             audit_logs: Arc::new(RwLock::new(vec![])),
-            logs: Arc::new(RwLock::new(logs_map)),
+            logs: Arc::new(RwLock::new(HashMap::new())),
             log_channels: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -425,7 +315,13 @@ impl AppState {
         }
     }
 
-    pub async fn record_audit(&self, actor: &str, action: &str, resource_type: &str, resource_id: &str) {
+    pub async fn record_audit(
+        &self,
+        actor: &str,
+        action: &str,
+        resource_type: &str,
+        resource_id: &str,
+    ) {
         let mut audit = self.audit_logs.write().await;
         let id = (audit.len() as u64) + 1;
         audit.push(AuditLogEntry {
@@ -436,5 +332,10 @@ impl AppState {
             resource_id: resource_id.to_string(),
             created_at: Utc::now(),
         });
+        drop(audit);
+
+        if let Some(db) = &self.db {
+            let _ = db.record_audit(actor, action, resource_type, resource_id).await;
+        }
     }
 }

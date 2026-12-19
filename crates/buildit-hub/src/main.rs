@@ -1,5 +1,6 @@
 mod api;
 mod auth;
+mod db;
 mod state;
 mod webhook;
 
@@ -10,11 +11,12 @@ use anyhow::Result;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::api::build_router;
-use crate::state::AppState;
+use crate::db::Db;
+use crate::state::{AppState, HubConfig};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -22,7 +24,7 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let bind = std::env::var("BUILDIT_HUB_BIND").unwrap_or_else(|_| "127.0.0.1:8080".into());
+    let bind = std::env::var("BUILDIT_HUB_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let profiles_dir =
         PathBuf::from(std::env::var("BUILDIT_PROFILES_DIR").unwrap_or_else(|_| "profiles".into()));
     let dev_secrets_dir = PathBuf::from(
@@ -31,11 +33,43 @@ async fn main() -> Result<()> {
     let data_dir =
         PathBuf::from(std::env::var("BUILDIT_DATA_DIR").unwrap_or_else(|_| ".buildit-data".into()));
     let registry =
-        std::env::var("BUILDIT_REGISTRY").unwrap_or_else(|_| "localhost:5000".into());
+        std::env::var("BUILDIT_REGISTRY").unwrap_or_else(|_| "127.0.0.1:5000".into());
     let admin_token =
         std::env::var("BUILDIT_ADMIN_TOKEN").unwrap_or_else(|_| "bi_dev_admin_token".into());
+    let rpm_signer_image =
+        std::env::var("BUILDIT_RPM_SIGNER_IMAGE").unwrap_or_else(|_| "buildit-signer:dev".into());
+    let apk_signer_image = std::env::var("BUILDIT_APK_SIGNER_IMAGE").unwrap_or_else(|_| {
+        format!("{registry}/buildit-env/alpine-3.24/aarch64:base-test")
+    });
+    let auth_required = std::env::var("BUILDIT_AUTH_REQUIRED")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let real_workers = std::env::var("BUILDIT_REAL_WORKERS")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
 
-    let state = AppState::bootstrap(profiles_dir, dev_secrets_dir, data_dir, registry, admin_token);
+    let db = if let Ok(url) = std::env::var("BUILDIT_DATABASE_URL") {
+        match Db::connect(&url).await {
+            Ok(db) => Some(db),
+            Err(e) => {
+                warn!(error = %e, "postgres unavailable, continuing without DB mirror");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let cfg = HubConfig {
+        registry,
+        data_dir,
+        dev_secrets_dir,
+        rpm_signer_image,
+        apk_signer_image,
+        auth_required,
+        real_workers,
+    };
+    let state = AppState::bootstrap(profiles_dir, cfg, admin_token, db);
 
     let web_dist = PathBuf::from("web/dist");
     let mut app = build_router(state)
@@ -53,7 +87,7 @@ async fn main() -> Result<()> {
     }
 
     let addr: SocketAddr = bind.parse()?;
-    info!(addr = %addr, "buildit-hub listening");
+    info!(addr = %addr, real_workers, auth_required, "buildit-hub listening");
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())

@@ -809,15 +809,15 @@ function ReposKeysView({
         {profiles.map((p) => {
           const snippet =
             p.family === "rpm"
-              ? `[buildit-${p.id}]\nname=buildit ${p.display_name}\nbaseurl=${window.location.origin}/repo/${p.id}/f44-stable/$basearch/\nenabled=1\ngpgcheck=1\ngpgkey=${window.location.origin}/keys/dev-gpg-rpm.pub`
+              ? `[buildit-${p.id}]\nname=buildit ${p.display_name}\nbaseurl=${window.location.origin}/repo/${p.id}/f44-stable/\nenabled=1\ngpgcheck=1\ngpgkey=${window.location.origin}/keys/dev-gpg-rpm.pub`
               : `${window.location.origin}/repo/${p.id}/alpine-3.24-stable\n# TUNA upstream mirror:\nhttps://mirrors.tuna.tsinghua.edu.cn/alpine/v${p.version}/main`;
           return (
-            <div key={p.id} className="border border-gray-200 rounded-lg p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <span className="text-sm font-semibold">{p.display_name}</span>
+            <div key={p.id} className="border border-gray-200 rounded-lg p-5 space-y-3 min-w-0">
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-sm font-semibold truncate">{p.display_name}</span>
                 <button
                   onClick={() => copy(snippet)}
-                  className="inline-flex items-center gap-1 text-xs text-gray-600 hover:text-gray-900"
+                  className="inline-flex shrink-0 items-center gap-1 text-xs text-gray-600 hover:text-gray-900"
                 >
                   <Copy className="w-3.5 h-3.5" />
                   Copy
@@ -995,7 +995,7 @@ function BuildDetailDrawer({
   onRefresh: () => void;
   onNotify: (m: string) => void;
 }) {
-  const [tab, setTab] = useState<"logs" | "manifest" | "dockerfiles">("logs");
+  const [tab, setTab] = useState<"logs" | "artifacts" | "manifest" | "dockerfiles">("logs");
   const [logs, setLogs] = useState<LogEntry[]>([]);
 
   useEffect(() => {
@@ -1023,6 +1023,7 @@ function BuildDetailDrawer({
             </div>
             <div className="text-xs text-gray-500 mt-0.5 font-mono">
               {build.distro_profile_id} · {build.arches.join(", ")} · {build.target_name}
+              {build.source_commit ? ` · ${build.source_commit.slice(0, 7)}` : ""}
             </div>
           </div>
           <div className="flex items-center gap-2">
@@ -1043,7 +1044,7 @@ function BuildDetailDrawer({
         </div>
 
         <div className="px-6 border-b border-gray-200 flex gap-5">
-          {(["logs", "manifest", "dockerfiles"] as const).map((t) => (
+          {(["logs", "artifacts", "manifest", "dockerfiles"] as const).map((t) => (
             <button
               key={t}
               onClick={() => setTab(t)}
@@ -1053,7 +1054,13 @@ function BuildDetailDrawer({
                   : "border-transparent text-gray-500 hover:text-gray-900"
               }`}
             >
-              {t === "logs" ? "Live Logs (SSE)" : t === "manifest" ? "Manifest" : "L2/L1 Dockerfiles"}
+              {t === "logs"
+                ? "Live Logs (SSE)"
+                : t === "artifacts"
+                ? `Artifacts (${build.artifacts.length})`
+                : t === "manifest"
+                ? "Manifest"
+                : "L2/L1 Dockerfiles"}
             </button>
           ))}
         </div>
@@ -1068,6 +1075,38 @@ function BuildDetailDrawer({
                   <div key={l.id} className="whitespace-pre-wrap text-gray-800">
                     <span className="text-gray-400 mr-2">[{l.stage}]</span>
                     {l.line}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {tab === "artifacts" && (
+            <div className="border border-gray-200 rounded-md divide-y divide-gray-200">
+              {build.artifacts.length === 0 ? (
+                <div className="p-4 text-xs text-gray-500">No artifacts uploaded yet.</div>
+              ) : (
+                build.artifacts.map((a) => (
+                  <div key={a.filename} className="p-3.5 flex items-center justify-between gap-4 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-mono font-medium text-gray-900 truncate">
+                        {a.filename}
+                        {a.signed && (
+                          <span className="ml-2 font-sans text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            signed
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono text-[11px] text-gray-500 mt-0.5 truncate">
+                        {a.arch} · {formatBytes(a.size_bytes)} · sha256:{a.sha256.slice(0, 16)}
+                      </div>
+                    </div>
+                    <a
+                      href={a.download_url}
+                      className="shrink-0 text-blue-600 hover:text-blue-700 font-medium"
+                    >
+                      Download
+                    </a>
                   </div>
                 ))
               )}

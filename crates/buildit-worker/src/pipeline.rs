@@ -139,6 +139,9 @@ pub async fn run_build_pipeline(
         .await;
         l1_cache_hit = true;
         l2_cache_hit = true;
+        if req.push_to_registry {
+            let _ = runtime.push_image(&plan.l1_image_ref).await;
+        }
     }
 
     // 2. On L1 miss, ensure L2 base exists (repo-scratch bootstrap -> FROM scratch)
@@ -215,6 +218,11 @@ pub async fn run_build_pipeline(
 
     // 3. Stage 2: offline isolated package build (--network=none enforced)
     tokio::fs::create_dir_all(&req.output_dir).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&req.output_dir, std::fs::Permissions::from_mode(0o777));
+    }
     let ctx = BuildContext {
         build_id: req.build_id.clone(),
         arch: req.arch.clone(),

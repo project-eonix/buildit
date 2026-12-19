@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::path::{Path as StdPath, PathBuf};
 use std::time::Duration;
 
 use axum::extract::{Multipart, Path, Query, State};
@@ -8,24 +9,27 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use buildit_core::{
-    BaseEnvCacheSpec, BuildManifest, BuildState, ENV_KEY_SCHEMA_VERSION, EnvCacheSpec,
-    EnvImageRecord, EnvLayerKind, Principal, Role, SourceType, format_oci_ref,
+    BaseEnvCacheSpec, BuildManifest, BuildState, DistroFamily, ENV_KEY_SCHEMA_VERSION,
+    EnvCacheSpec, EnvImageRecord, EnvLayerKind, Principal, Role, SourceType, format_oci_ref,
 };
 use buildit_distro::{driver_for_family, parse_and_validate_profile};
+use buildit_signer::{sign_and_index_apk_repo_docker, sign_and_index_rpm_repo_docker};
 use buildit_storage::ArtifactStore;
 use chrono::Utc;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
+use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::auth::hash_token;
 use crate::state::{
-    ApiTokenRecord, AppState, BuildRecord, ProfileDto, TagRecord, TargetRecord, WebhookRecord,
-    WorkerRecord,
+    ApiTokenRecord, AppState, BuildArtifactDto, BuildRecord, BuildTaskRecord, ProfileDto,
+    TagRecord, TargetRecord, WebhookRecord, WorkerRecord,
 };
 use crate::webhook::{verify_hmac_sha256, verify_shared_token};
 
@@ -63,18 +67,21 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/keys", get(list_keys))
         .route("/keys/{key_file}", get(export_public_key))
         .route("/api/v1/audit", get(list_audit_logs))
-        // Workers
+        // Workers & real task lease queue
         .route("/api/v1/workers", get(list_workers))
         .route("/api/v1/workers/register", post(register_worker))
         .route("/api/v1/workers/{id}/heartbeat", post(worker_heartbeat))
+        .route("/api/v1/workers/{id}/lease", post(lease_task))
+        .route("/api/v1/tasks/{id}/logs", post(push_task_log))
+        .route("/api/v1/tasks/{id}/artifacts", post(upload_task_artifact))
+        .route("/api/v1/tasks/{id}/complete", post(complete_task))
+        .route("/api/v1/tasks/{id}/fail", post(fail_task))
         // Webhooks
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
-        .route(
-            "/api/v1/webhooks/{provider}/{id}",
-            post(receive_webhook),
-        )
-        // Repo file & metadata serving
-        .route("/repo/{distro}/{tag}/{arch}/{*path}", get(serve_repo_file))
+        .route("/api/v1/webhooks/{provider}/{id}", post(receive_webhook))
+        // Artifacts & served package repositories
+        .route("/artifacts/{build_id}/{filename}", get(download_artifact))
+        .route("/repo/{distro}/{tag}/{*path}", get(serve_repo_file))
         .with_state(state)
 }
 
@@ -84,7 +91,11 @@ async fn require_principal(
 ) -> Result<Principal, (StatusCode, Json<serde_json::Value>)> {
     match state.auth.authenticate(headers).await {
         Ok(Some(p)) => Ok(p),
-        Ok(None) => Ok(Principal::anonymous()),
+        Ok(None) if !state.cfg.auth_required => Ok(Principal::anonymous()),
+        Ok(None) => Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "authentication required (Bearer token)" })),
+        )),
         Err(e) => Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": e.to_string() })),
@@ -92,8 +103,17 @@ async fn require_principal(
     }
 }
 
-async fn healthz() -> impl IntoResponse {
-    Json(json!({ "status": "ok", "service": "buildit-hub" }))
+async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
+    let db_ok = match &state.db {
+        Some(db) => db.ping().await,
+        None => false,
+    };
+    Json(json!({
+        "status": "ok",
+        "service": "buildit-hub",
+        "postgres_connected": db_ok,
+        "real_workers": state.cfg.real_workers,
+    }))
 }
 
 async fn auth_me(
@@ -141,7 +161,9 @@ async fn create_token(
     };
     let id = rec.id;
     state.tokens.write().await.push(rec);
-    state.record_audit(&p.subject, "create_token", "api_token", &id.to_string()).await;
+    state
+        .record_audit(&p.subject, "create_token", "api_token", &id.to_string())
+        .await;
     Ok(Json(json!({ "id": id, "token": raw })))
 }
 
@@ -208,8 +230,10 @@ struct ImportProfileReq {
 
 async fn import_profile(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ImportProfileReq>,
 ) -> Result<Json<ProfileDto>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
     let parsed = parse_and_validate_profile(&req.yaml).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -221,13 +245,18 @@ async fn import_profile(
         raw_yaml: req.yaml,
         profile: parsed,
     };
+    if let Some(db) = &state.db {
+        let _ = db
+            .upsert_profile(&dto.id, &dto.profile, &dto.raw_yaml)
+            .await;
+    }
     let mut guard = state.profiles.write().await;
-    guard.retain(|p| p.id != dto.id);
+    guard.retain(|item| item.id != dto.id);
     guard.push(dto.clone());
     guard.sort_by(|a, b| a.id.cmp(&b.id));
     drop(guard);
     state
-        .record_audit("admin", "import_profile", "distro_profile", &dto.id)
+        .record_audit(&p.subject, "import_profile", "distro_profile", &dto.id)
         .await;
     Ok(Json(dto))
 }
@@ -269,9 +298,11 @@ struct PromoteReq {
 
 async fn promote_build(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(dest_tag): Path<String>,
     Json(req): Json<PromoteReq>,
 ) -> Result<Json<BuildRecord>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
     let tag_exists = state.tags.read().await.iter().any(|t| t.name == dest_tag);
     if !tag_exists {
         return Err((
@@ -279,34 +310,132 @@ async fn promote_build(
             Json(json!({ "error": format!("tag '{dest_tag}' not found") })),
         ));
     }
-    let mut builds = state.builds.write().await;
-    let Some(build) = builds.iter_mut().find(|b| b.id == req.build_id) else {
-        return Err((
-            StatusCode::NOT_FOUND,
-            Json(json!({ "error": "build not found" })),
-        ));
+    let snapshot = {
+        let builds = state.builds.read().await;
+        let Some(b) = builds.iter().find(|b| b.id == req.build_id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "build not found" })),
+            ));
+        };
+        if b.is_scratch {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "scratch builds cannot be promoted to release tags" })),
+            ));
+        }
+        if b.state != BuildState::Succeeded {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "only succeeded builds can be promoted" })),
+            ));
+        }
+        b.clone()
     };
-    if build.is_scratch {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "scratch builds cannot be promoted to release tags" })),
-        ));
+
+    // If real signed artifacts exist, copy them into the promoted tag repo and re-index.
+    let mut new_index_sha = None;
+    if !snapshot.artifacts.is_empty()
+        && let Some(profile_dto) = state
+            .profiles
+            .read()
+            .await
+            .iter()
+            .find(|pr| pr.id == snapshot.distro_profile_id)
+            .cloned()
+    {
+        let paths: Vec<PathBuf> = snapshot
+            .artifacts
+            .iter()
+            .map(|a| {
+                state
+                    .cfg
+                    .data_dir
+                    .join("build-artifacts")
+                    .join(snapshot.id.to_string())
+                    .join(&a.filename)
+            })
+            .filter(|path| path.exists())
+            .collect();
+        if !paths.is_empty() {
+            let repo_root = state
+                .cfg
+                .data_dir
+                .join("repo")
+                .join(&snapshot.distro_profile_id)
+                .join(&dest_tag);
+            let arch = snapshot
+                .arches
+                .first()
+                .map(String::as_str)
+                .unwrap_or("aarch64");
+            match sign_and_index_for_profile(&state, &profile_dto, &paths, &repo_root, arch).await {
+                Ok(res) => new_index_sha = Some(res.index_sha256),
+                Err(e) => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": format!("promote repo sign/index failed: {e}") })),
+                    ));
+                }
+            }
+        }
     }
-    if build.state != BuildState::Succeeded {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "only succeeded builds can be promoted" })),
-        ));
-    }
+
+    let mut builds = state.builds.write().await;
+    let build = builds
+        .iter_mut()
+        .find(|b| b.id == req.build_id)
+        .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "build not found" }))))?;
     if !build.tags.contains(&dest_tag) {
         build.tags.push(dest_tag.clone());
+    }
+    if let Some(sha) = new_index_sha {
+        build.repo_index_sha256 = Some(sha);
     }
     let updated = build.clone();
     drop(builds);
     state
-        .record_audit("admin", "promote_build", "tag", &format!("{dest_tag}:{}", updated.nvr))
+        .record_audit(
+            &p.subject,
+            "promote_build",
+            "tag",
+            &format!("{dest_tag}:{}", updated.nvr),
+        )
         .await;
     Ok(Json(updated))
+}
+
+async fn sign_and_index_for_profile(
+    state: &AppState,
+    profile_dto: &ProfileDto,
+    files: &[PathBuf],
+    repo_root: &StdPath,
+    arch: &str,
+) -> Result<buildit_signer::SignedRepoResult, buildit_signer::SignerError> {
+    match profile_dto.profile.family {
+        DistroFamily::Apk => {
+            sign_and_index_apk_repo_docker(
+                &state.cfg.apk_signer_image,
+                &state.cfg.dev_secrets_dir.join("abuild"),
+                files,
+                repo_root,
+                arch,
+            )
+            .await
+        }
+        DistroFamily::Rpm => {
+            sign_and_index_rpm_repo_docker(
+                &state.cfg.rpm_signer_image,
+                &state.cfg.dev_secrets_dir.join("gpg"),
+                files,
+                repo_root,
+            )
+            .await
+        }
+        DistroFamily::Custom => Err(buildit_signer::SignerError::SignFailed(
+            "custom distro signing not configured".into(),
+        )),
+    }
 }
 
 async fn list_targets(State(state): State<AppState>) -> Json<Vec<TargetRecord>> {
@@ -392,7 +521,7 @@ struct EnqueueBuildParams {
     actor: String,
 }
 
-async fn enqueue_and_plan_build(
+async fn enqueue_build(
     state: AppState,
     params: EnqueueBuildParams,
 ) -> Result<BuildRecord, (StatusCode, Json<serde_json::Value>)> {
@@ -408,6 +537,7 @@ async fn enqueue_and_plan_build(
         is_scratch,
         actor,
     } = params;
+
     let target = state
         .targets
         .read()
@@ -455,17 +585,20 @@ async fn enqueue_and_plan_build(
         })?;
 
     let chosen_arches = if arches.is_empty() {
-        target.enabled_arches.clone()
+        vec![
+            target
+                .enabled_arches
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "aarch64".into()),
+        ]
     } else {
         arches
     };
-    let primary_arch = chosen_arches
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "x86_64".into());
+    let primary_arch = chosen_arches[0].clone();
 
     let build_id = Uuid::new_v4();
-    let (tx, _) = broadcast::channel(128);
+    let (tx, _) = broadcast::channel(256);
     state.log_channels.write().await.insert(build_id, tx);
 
     let rec = BuildRecord {
@@ -480,17 +613,15 @@ async fn enqueue_and_plan_build(
         source_ref: source_ref.clone(),
         source_commit: None,
         arches: chosen_arches.clone(),
-        tags: if is_scratch {
-            vec![]
-        } else {
-            vec![target.dest_tag.clone()]
-        },
+        tags: vec![],
         state: BuildState::Queued,
         env_key: None,
         env_cache_hit: None,
         l2_cache_hit: None,
         error_summary: None,
         manifest: None,
+        artifacts: vec![],
+        repo_index_sha256: None,
         l2_dockerfile: None,
         l1_dockerfile: None,
         created_by: actor.clone(),
@@ -503,7 +634,33 @@ async fn enqueue_and_plan_build(
         .record_audit(&actor, "submit_build", "build", &format!("{build_id}:{nvr}"))
         .await;
 
-    // Spawn async planning pipeline (real deterministic env_key + repo-scratch Dockerfiles + cache tracking).
+    // Enqueue real task for buildit-worker agent.
+    let task = BuildTaskRecord {
+        id: Uuid::new_v4(),
+        build_id,
+        arch: primary_arch.clone(),
+        state: "queued".into(),
+        worker_id: None,
+        lease_expires_at: None,
+        error_message: None,
+        created_at: Utc::now(),
+        extra_deps: build_deps.clone(),
+    };
+    state.tasks.write().await.push(task);
+
+    if state.cfg.real_workers {
+        state
+            .append_log(
+                build_id,
+                "queued",
+                "system",
+                format!("[hub] queued real build task for arch={primary_arch}; awaiting buildit-worker lease"),
+            )
+            .await;
+        return Ok(rec);
+    }
+
+    // Fallback planner mode (only when BUILDIT_REAL_WORKERS=0).
     let state_bg = state.clone();
     tokio::spawn(async move {
         let driver = driver_for_family(profile_dto.profile.family);
@@ -518,138 +675,30 @@ async fn enqueue_and_plan_build(
         let env_spec = EnvCacheSpec::from_base_and_deps(&base_spec, &build_deps, Default::default());
         let env_key = env_spec.compute_key();
         let l2_ref = format_oci_ref(
-            &state_bg.registry,
+            &state_bg.cfg.registry,
             &profile_dto.id,
             &primary_arch,
             &format!("base-{}", &base_key[..16]),
         );
-        let l1_ref = format_oci_ref(&state_bg.registry, &profile_dto.id, &primary_arch, &env_key[..16]);
+        let l1_ref =
+            format_oci_ref(&state_bg.cfg.registry, &profile_dto.id, &primary_arch, &env_key[..16]);
         let l2_df = driver.render_l2_dockerfile(&base_spec, &profile_dto.profile).ok();
-        let l1_df = driver.render_l1_dockerfile(&l2_ref, &env_spec, &profile_dto.profile).ok();
+        let l1_df = driver
+            .render_l1_dockerfile(&l2_ref, &env_spec, &profile_dto.profile)
+            .ok();
 
-        set_build_state(&state_bg, build_id, BuildState::Preparing).await;
-        state_bg
-            .append_log(
-                build_id,
-                "prep",
-                "system",
-                format!("[stage0] sandboxed recipe prep for {source_uri} (ref={source_ref}, network=none)"),
-            )
-            .await;
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        set_build_state(&state_bg, build_id, BuildState::EnvBuilding).await;
-
-        let (l2_hit, l1_hit) = {
-            let mut envs = state_bg.env_images.write().await;
-            let l2_exists = envs.iter().any(|e| e.env_key == base_key);
-            if !l2_exists {
-                envs.push(EnvImageRecord {
-                    env_key: base_key.clone(),
-                    layer_kind: EnvLayerKind::L2Base,
-                    parent_env_key: None,
-                    distro_profile_id: profile_dto.id.clone(),
-                    arch: primary_arch.clone(),
-                    buildroot_mode: profile_dto.profile.buildroot.mode,
-                    repo_snapshot_id: Some(snap.clone()),
-                    oci_ref: l2_ref.clone(),
-                    oci_digest: None,
-                    deps: profile_dto.profile.buildroot.base_packages.clone(),
-                    size_bytes: 96 * 1024 * 1024,
-                    hit_count: 1,
-                    pinned: false,
-                    last_used_at: Utc::now(),
-                    created_at: Utc::now(),
-                });
-            }
-            if let Some(existing) = envs.iter_mut().find(|e| e.env_key == env_key) {
-                existing.hit_count += 1;
-                existing.last_used_at = Utc::now();
-                (true, true)
-            } else {
-                envs.push(EnvImageRecord {
-                    env_key: env_key.clone(),
-                    layer_kind: EnvLayerKind::L1Env,
-                    parent_env_key: Some(base_key.clone()),
-                    distro_profile_id: profile_dto.id.clone(),
-                    arch: primary_arch.clone(),
-                    buildroot_mode: profile_dto.profile.buildroot.mode,
-                    repo_snapshot_id: Some(snap.clone()),
-                    oci_ref: l1_ref.clone(),
-                    oci_digest: None,
-                    deps: env_spec.sorted_build_deps.clone(),
-                    size_bytes: 148 * 1024 * 1024,
-                    hit_count: 1,
-                    pinned: false,
-                    last_used_at: Utc::now(),
-                    created_at: Utc::now(),
-                });
-                (l2_exists, false)
-            }
-        };
-
-        state_bg
-            .append_log(
-                build_id,
-                "env",
-                "system",
-                format!(
-                    "[cache] mode={} L2={} L1={} env_ref={}",
-                    profile_dto.profile.buildroot.mode.as_str(),
-                    if l2_hit { "HIT" } else { "BUILD" },
-                    if l1_hit { "HIT" } else { "BUILD" },
-                    l1_ref
-                ),
-            )
-            .await;
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        set_build_state(&state_bg, build_id, BuildState::Building).await;
-        state_bg
-            .append_log(
-                build_id,
-                "build",
-                "stdout",
-                format!("[stage2] isolated container started with --network=none for {nvr}"),
-            )
-            .await;
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        if !is_scratch {
-            set_build_state(&state_bg, build_id, BuildState::Signing).await;
-            state_bg
-                .append_log(
-                    build_id,
-                    "sign",
-                    "system",
-                    format!(
-                        "[signer] queued isolated signing ({})",
-                        profile_dto.profile.repo.sign_algo.as_str()
-                    ),
-                )
-                .await;
-            set_build_state(&state_bg, build_id, BuildState::Indexing).await;
-            state_bg
-                .append_log(
-                    build_id,
-                    "repo",
-                    "system",
-                    format!("[repo] metadata index updated ({})", profile_dto.profile.repo.index_cmd),
-                )
-                .await;
-        }
-
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let manifest = BuildManifest {
             schema_version: ENV_KEY_SCHEMA_VERSION,
             distro_profile_id: profile_dto.id.clone(),
-            arch: primary_arch,
+            arch: primary_arch.clone(),
             buildroot_mode: profile_dto.profile.buildroot.mode,
             base_env_key: base_key,
             env_key: env_key.clone(),
             env_image_ref: l1_ref,
             env_image_digest: None,
-            env_cache_hit: l1_hit,
-            l2_cache_hit: l2_hit,
+            env_cache_hit: false,
+            l2_cache_hit: false,
             repo_snapshot_id: snap,
             source_uri,
             source_ref,
@@ -659,35 +708,18 @@ async fn enqueue_and_plan_build(
             network_isolated: true,
             built_at: Utc::now(),
         };
-
         let mut builds = state_bg.builds.write().await;
         if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
             b.state = BuildState::Succeeded;
             b.env_key = Some(env_key);
-            b.env_cache_hit = Some(l1_hit);
-            b.l2_cache_hit = Some(l2_hit);
             b.manifest = Some(manifest);
             b.l2_dockerfile = l2_df;
             b.l1_dockerfile = l1_df;
             b.finished_at = Some(Utc::now());
         }
-        drop(builds);
-
-        state_bg
-            .append_log(build_id, "done", "system", "[done] build succeeded".into())
-            .await;
     });
 
     Ok(rec)
-}
-
-async fn set_build_state(state: &AppState, build_id: Uuid, new_state: BuildState) {
-    let mut builds = state.builds.write().await;
-    if let Some(b) = builds.iter_mut().find(|b| b.id == build_id)
-        && !b.state.is_terminal()
-    {
-        b.state = new_state;
-    }
 }
 
 async fn submit_build(
@@ -696,7 +728,7 @@ async fn submit_build(
     Json(req): Json<SubmitBuildReq>,
 ) -> Result<(StatusCode, Json<BuildRecord>), (StatusCode, Json<serde_json::Value>)> {
     let p = require_principal(&state, &headers).await?;
-    let rec = enqueue_and_plan_build(
+    let rec = enqueue_build(
         state,
         EnqueueBuildParams {
             target_name: req.target_name,
@@ -774,7 +806,7 @@ async fn upload_build(
             Json(json!({ "error": "target_name, package_name, and nvr are required" })),
         ));
     }
-    let rec = enqueue_and_plan_build(
+    let rec = enqueue_build(
         state,
         EnqueueBuildParams {
             target_name,
@@ -818,7 +850,13 @@ async fn cancel_build(
         b.state = BuildState::Canceled;
         b.finished_at = Some(Utc::now());
     }
-    Ok(Json(b.clone()))
+    let out = b.clone();
+    drop(builds);
+    let mut tasks = state.tasks.write().await;
+    for t in tasks.iter_mut().filter(|t| t.build_id == id && t.state == "queued") {
+        t.state = "canceled".into();
+    }
+    Ok(Json(out))
 }
 
 async fn rebuild_build(
@@ -840,7 +878,7 @@ async fn rebuild_build(
         .as_ref()
         .map(|m| m.resolved_build_deps.clone())
         .unwrap_or_default();
-    let rec = enqueue_and_plan_build(
+    let rec = enqueue_build(
         state,
         EnqueueBuildParams {
             target_name: orig.target_name,
@@ -876,7 +914,7 @@ async fn stream_build_logs(
         let mut chans = state.log_channels.write().await;
         chans
             .entry(id)
-            .or_insert_with(|| broadcast::channel(128).0)
+            .or_insert_with(|| broadcast::channel(256).0)
             .subscribe()
     };
 
@@ -996,25 +1034,34 @@ async fn register_worker(
     Json(req): Json<RegisterWorkerReq>,
 ) -> Json<WorkerRecord> {
     let mut workers = state.workers.write().await;
-    if let Some(existing) = workers.iter_mut().find(|w| w.name == req.name) {
-        existing.arch = req.arch;
-        existing.runtime_kind = req.runtime_kind;
+    let rec = if let Some(existing) = workers.iter_mut().find(|w| w.name == req.name) {
+        existing.arch = req.arch.clone();
+        existing.runtime_kind = req.runtime_kind.clone();
         existing.concurrency = req.concurrency;
         existing.status = "online".into();
         existing.last_heartbeat_at = Utc::now();
-        return Json(existing.clone());
-    }
-    let rec = WorkerRecord {
-        id: Uuid::new_v4(),
-        name: req.name,
-        arch: req.arch,
-        runtime_kind: req.runtime_kind,
-        concurrency: req.concurrency,
-        active_tasks: 0,
-        status: "online".into(),
-        last_heartbeat_at: Utc::now(),
+        existing.clone()
+    } else {
+        let r = WorkerRecord {
+            id: Uuid::new_v4(),
+            name: req.name.clone(),
+            arch: req.arch.clone(),
+            runtime_kind: req.runtime_kind.clone(),
+            concurrency: req.concurrency,
+            active_tasks: 0,
+            status: "online".into(),
+            last_heartbeat_at: Utc::now(),
+        };
+        workers.push(r.clone());
+        r
     };
-    workers.push(rec.clone());
+    drop(workers);
+
+    if let Some(db) = &state.db {
+        let _ = db
+            .upsert_worker(rec.id, &rec.name, &rec.arch, &rec.runtime_kind, rec.concurrency as i32)
+            .await;
+    }
     Json(rec)
 }
 
@@ -1026,7 +1073,476 @@ async fn worker_heartbeat(
     let w = workers.iter_mut().find(|w| w.id == id).ok_or(StatusCode::NOT_FOUND)?;
     w.status = "online".into();
     w.last_heartbeat_at = Utc::now();
+    drop(workers);
+    if let Some(db) = &state.db {
+        let _ = db.heartbeat_worker(id).await;
+    }
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct LeaseReq {
+    arch: String,
+}
+
+async fn lease_task(
+    State(state): State<AppState>,
+    Path(worker_id): Path<Uuid>,
+    Json(req): Json<LeaseReq>,
+) -> Response {
+    let now = Utc::now();
+    let leased = {
+        let mut tasks = state.tasks.write().await;
+        // Requeue expired leases before assigning next task.
+        for t in tasks.iter_mut() {
+            if t.state == "leased" && t.lease_expires_at.is_some_and(|exp| exp < now) {
+                t.state = "queued".into();
+                t.worker_id = None;
+                t.lease_expires_at = None;
+            }
+        }
+        let Some(task) = tasks
+            .iter_mut()
+            .find(|t| t.state == "queued" && t.arch == req.arch)
+        else {
+            return StatusCode::NO_CONTENT.into_response();
+        };
+        task.state = "leased".into();
+        task.worker_id = Some(worker_id);
+        task.lease_expires_at = Some(now + chrono::Duration::minutes(30));
+        task.clone()
+    };
+
+    let build = {
+        let mut builds = state.builds.write().await;
+        let Some(b) = builds.iter_mut().find(|b| b.id == leased.build_id) else {
+            return StatusCode::NO_CONTENT.into_response();
+        };
+        b.state = BuildState::Preparing;
+        b.clone()
+    };
+
+    let profile_yaml = state
+        .profiles
+        .read()
+        .await
+        .iter()
+        .find(|p| p.id == build.distro_profile_id)
+        .map(|p| p.raw_yaml.clone())
+        .unwrap_or_default();
+
+    let mut workers = state.workers.write().await;
+    if let Some(w) = workers.iter_mut().find(|w| w.id == worker_id) {
+        w.active_tasks = 1;
+    }
+
+    Json(json!({
+        "task_id": leased.id,
+        "build_id": build.id,
+        "package_name": build.package_name,
+        "nvr": build.nvr,
+        "arch": leased.arch,
+        "repo_snapshot_id": format!("snap-{}-0001", build.distro_profile_id),
+        "source_uri": build.source_uri,
+        "source_ref": build.source_ref,
+        "profile_yaml": profile_yaml,
+        "extra_deps": leased.extra_deps,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct PushLogReq {
+    stage: String,
+    stream: String,
+    line: String,
+}
+
+async fn push_task_log(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+    Json(req): Json<PushLogReq>,
+) -> StatusCode {
+    let build_id = state
+        .tasks
+        .read()
+        .await
+        .iter()
+        .find(|t| t.id == task_id)
+        .map(|t| t.build_id);
+    let Some(bid) = build_id else {
+        return StatusCode::NOT_FOUND;
+    };
+    state.append_log(bid, &req.stage, &req.stream, req.line).await;
+    let new_state = match req.stage.as_str() {
+        "env" => Some(BuildState::EnvBuilding),
+        "build" => Some(BuildState::Building),
+        _ => None,
+    };
+    if let Some(ns) = new_state {
+        let mut builds = state.builds.write().await;
+        if let Some(b) = builds.iter_mut().find(|b| b.id == bid)
+            && !b.state.is_terminal()
+        {
+            b.state = ns;
+        }
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn upload_task_artifact(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+    mut multipart: Multipart,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    let build_id = state
+        .tasks
+        .read()
+        .await
+        .iter()
+        .find(|t| t.id == task_id)
+        .map(|t| t.build_id)
+        .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?;
+
+    let mut arch = "aarch64".to_string();
+    let mut filename = String::new();
+    let mut claimed_sha = None;
+    let mut file_bytes: Option<Vec<u8>> = None;
+
+    while let Ok(Some(field)) = multipart.next_field().await {
+        match field.name().unwrap_or("") {
+            "arch" => arch = field.text().await.unwrap_or_default(),
+            "filename" => filename = field.text().await.unwrap_or_default(),
+            "sha256" => claimed_sha = Some(field.text().await.unwrap_or_default()),
+            "file" => {
+                if filename.is_empty() {
+                    filename = field.file_name().map(ToString::to_string).unwrap_or_default();
+                }
+                file_bytes = Some(field.bytes().await.map_err(|e| {
+                    (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() })))
+                })?.to_vec());
+            }
+            _ => {}
+        }
+    }
+
+    let safe_name: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        .collect();
+    let bytes = file_bytes.ok_or((
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "missing file bytes" })),
+    ))?;
+    let actual_sha = hex::encode(Sha256::digest(&bytes));
+    if let Some(expected) = claimed_sha
+        && expected != actual_sha
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "artifact sha256 mismatch" })),
+        ));
+    }
+
+    let key = format!("build-artifacts/{build_id}/{safe_name}");
+    state.store.put_bytes(&key, &bytes).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    let mut builds = state.builds.write().await;
+    if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+        b.artifacts.retain(|a| a.filename != safe_name);
+        b.artifacts.push(BuildArtifactDto {
+            filename: safe_name.clone(),
+            arch,
+            size_bytes: bytes.len() as u64,
+            sha256: actual_sha,
+            signed: false,
+            download_url: format!("/artifacts/{build_id}/{safe_name}"),
+        });
+    }
+    Ok(StatusCode::CREATED)
+}
+
+#[derive(Deserialize)]
+struct CompleteTaskReq {
+    manifest: BuildManifest,
+}
+
+async fn complete_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+    Json(req): Json<CompleteTaskReq>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let (build_id, worker_id) = {
+        let mut tasks = state.tasks.write().await;
+        let t = tasks
+            .iter_mut()
+            .find(|t| t.id == task_id)
+            .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?;
+        t.state = "succeeded".into();
+        (t.build_id, t.worker_id)
+    };
+
+    if let Some(wid) = worker_id {
+        let mut workers = state.workers.write().await;
+        if let Some(w) = workers.iter_mut().find(|w| w.id == wid) {
+            w.active_tasks = 0;
+        }
+    }
+
+    let manifest = req.manifest;
+    let build_snap = {
+        let mut builds = state.builds.write().await;
+        let b = builds
+            .iter_mut()
+            .find(|b| b.id == build_id)
+            .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "build not found" }))))?;
+        b.env_key = Some(manifest.env_key.clone());
+        b.env_cache_hit = Some(manifest.env_cache_hit);
+        b.l2_cache_hit = Some(manifest.l2_cache_hit);
+        b.source_commit = manifest.source_commit.clone();
+        b.manifest = Some(manifest.clone());
+        b.state = if b.is_scratch {
+            BuildState::Succeeded
+        } else {
+            BuildState::Signing
+        };
+        b.clone()
+    };
+
+    // Update env_images cache table + render Dockerfiles for inspection in UI.
+    let profile_dto = state
+        .profiles
+        .read()
+        .await
+        .iter()
+        .find(|p| p.id == build_snap.distro_profile_id)
+        .cloned();
+    if let Some(pdto) = &profile_dto {
+        let driver = driver_for_family(pdto.profile.family);
+        let base_spec = BaseEnvCacheSpec::from_profile(
+            &pdto.profile,
+            &manifest.arch,
+            &manifest.repo_snapshot_id,
+            driver.driver_version(),
+        );
+        let env_spec = EnvCacheSpec::from_base_and_deps(
+            &base_spec,
+            &manifest.resolved_build_deps,
+            Default::default(),
+        );
+        let l2_ref = format_oci_ref(
+            &state.cfg.registry,
+            &pdto.id,
+            &manifest.arch,
+            &format!("base-{}", &manifest.base_env_key[..16]),
+        );
+        let l2_df = driver.render_l2_dockerfile(&base_spec, &pdto.profile).ok();
+        let l1_df = driver
+            .render_l1_dockerfile(&l2_ref, &env_spec, &pdto.profile)
+            .ok();
+
+        let mut envs = state.env_images.write().await;
+        if let Some(l2) = envs.iter_mut().find(|e| e.env_key == manifest.base_env_key) {
+            if manifest.l2_cache_hit {
+                l2.hit_count += 1;
+            }
+            l2.last_used_at = Utc::now();
+        } else {
+            envs.push(EnvImageRecord {
+                env_key: manifest.base_env_key.clone(),
+                layer_kind: EnvLayerKind::L2Base,
+                parent_env_key: None,
+                distro_profile_id: pdto.id.clone(),
+                arch: manifest.arch.clone(),
+                buildroot_mode: manifest.buildroot_mode,
+                repo_snapshot_id: Some(manifest.repo_snapshot_id.clone()),
+                oci_ref: l2_ref,
+                oci_digest: None,
+                deps: pdto.profile.buildroot.base_packages.clone(),
+                size_bytes: 0,
+                hit_count: 1,
+                pinned: false,
+                last_used_at: Utc::now(),
+                created_at: Utc::now(),
+            });
+        }
+        if let Some(l1) = envs.iter_mut().find(|e| e.env_key == manifest.env_key) {
+            if manifest.env_cache_hit {
+                l1.hit_count += 1;
+            }
+            l1.last_used_at = Utc::now();
+        } else {
+            envs.push(EnvImageRecord {
+                env_key: manifest.env_key.clone(),
+                layer_kind: EnvLayerKind::L1Env,
+                parent_env_key: Some(manifest.base_env_key.clone()),
+                distro_profile_id: pdto.id.clone(),
+                arch: manifest.arch.clone(),
+                buildroot_mode: manifest.buildroot_mode,
+                repo_snapshot_id: Some(manifest.repo_snapshot_id.clone()),
+                oci_ref: manifest.env_image_ref.clone(),
+                oci_digest: manifest.env_image_digest.clone(),
+                deps: manifest.resolved_build_deps.clone(),
+                size_bytes: 0,
+                hit_count: 1,
+                pinned: false,
+                last_used_at: Utc::now(),
+                created_at: Utc::now(),
+            });
+        }
+        drop(envs);
+
+        let mut builds = state.builds.write().await;
+        if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+            b.l2_dockerfile = l2_df;
+            b.l1_dockerfile = l1_df;
+        }
+    }
+
+    // Isolated signing & repository indexing for formal builds!
+    if !build_snap.is_scratch
+        && let Some(pdto) = profile_dto
+    {
+        let dest_tag = state
+            .targets
+            .read()
+            .await
+            .iter()
+            .find(|t| t.name == build_snap.target_name)
+            .map(|t| t.dest_tag.clone())
+            .unwrap_or_else(|| "candidate".into());
+
+        let artifact_paths: Vec<PathBuf> = build_snap
+            .artifacts
+            .iter()
+            .map(|a| {
+                state
+                    .cfg
+                    .data_dir
+                    .join("build-artifacts")
+                    .join(build_id.to_string())
+                    .join(&a.filename)
+            })
+            .collect();
+
+        let repo_root = state
+            .cfg
+            .data_dir
+            .join("repo")
+            .join(&build_snap.distro_profile_id)
+            .join(&dest_tag);
+
+        state
+            .append_log(
+                build_id,
+                "sign",
+                "system",
+                format!(
+                    "[signer] running isolated signing & repo indexing for {} -> {dest_tag}",
+                    build_snap.nvr
+                ),
+            )
+            .await;
+
+        match sign_and_index_for_profile(&state, &pdto, &artifact_paths, &repo_root, &manifest.arch)
+            .await
+        {
+            Ok(signed) => {
+                info!(build_id = %build_id, index_sha = %signed.index_sha256, "isolated sign & repo index complete");
+                state
+                    .append_log(
+                        build_id,
+                        "repo",
+                        "system",
+                        format!(
+                            "[repo] signed {} artifacts & indexed (sha256={})",
+                            signed.signed_files.len(),
+                            &signed.index_sha256[..16]
+                        ),
+                    )
+                    .await;
+                let mut builds = state.builds.write().await;
+                if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+                    b.state = BuildState::Succeeded;
+                    b.repo_index_sha256 = Some(signed.index_sha256);
+                    b.tags = vec![dest_tag];
+                    for a in &mut b.artifacts {
+                        a.signed = true;
+                    }
+                    b.finished_at = Some(Utc::now());
+                }
+            }
+            Err(e) => {
+                error!(build_id = %build_id, error = %e, "isolated sign/index failed");
+                state
+                    .append_log(build_id, "sign", "stderr", format!("[signer] ERROR: {e}"))
+                    .await;
+                let mut builds = state.builds.write().await;
+                if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+                    b.state = BuildState::Failed;
+                    b.error_summary = Some(e.to_string());
+                    b.finished_at = Some(Utc::now());
+                }
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": e.to_string() })),
+                ));
+            }
+        }
+    } else {
+        let mut builds = state.builds.write().await;
+        if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+            b.state = BuildState::Succeeded;
+            b.finished_at = Some(Utc::now());
+        }
+    }
+
+    state
+        .append_log(build_id, "done", "system", "[done] build succeeded".into())
+        .await;
+    Ok(Json(json!({ "status": "ok", "build_id": build_id })))
+}
+
+#[derive(Deserialize)]
+struct FailTaskReq {
+    error: String,
+}
+
+async fn fail_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+    Json(req): Json<FailTaskReq>,
+) -> StatusCode {
+    let (build_id, worker_id) = {
+        let mut tasks = state.tasks.write().await;
+        let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) else {
+            return StatusCode::NOT_FOUND;
+        };
+        t.state = "failed".into();
+        t.error_message = Some(req.error.clone());
+        (t.build_id, t.worker_id)
+    };
+    if let Some(wid) = worker_id {
+        let mut workers = state.workers.write().await;
+        if let Some(w) = workers.iter_mut().find(|w| w.id == wid) {
+            w.active_tasks = 0;
+        }
+    }
+    state
+        .append_log(build_id, "error", "stderr", format!("[error] {}", req.error))
+        .await;
+    let mut builds = state.builds.write().await;
+    if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+        b.state = BuildState::Failed;
+        b.error_summary = Some(req.error);
+        b.finished_at = Some(Utc::now());
+    }
+    StatusCode::NO_CONTENT
 }
 
 async fn list_webhooks(State(state): State<AppState>) -> Json<Vec<WebhookRecord>> {
@@ -1109,7 +1625,9 @@ async fn receive_webhook(
     let git_ref = payload
         .get("ref")
         .and_then(|v| v.as_str())
-        .unwrap_or("refs/heads/main")
+        .unwrap_or("main")
+        .trim_start_matches("refs/heads/")
+        .trim_start_matches("refs/tags/")
         .to_string();
     let pkg_name = hook
         .repo_url
@@ -1119,7 +1637,7 @@ async fn receive_webhook(
         .trim_end_matches(".git")
         .to_string();
 
-    let rec = enqueue_and_plan_build(
+    let rec = enqueue_build(
         state,
         EnqueueBuildParams {
             target_name: hook.target_name,
@@ -1139,13 +1657,39 @@ async fn receive_webhook(
     Ok(Json(json!({ "triggered_build_id": rec.id, "state": rec.state })))
 }
 
+async fn download_artifact(
+    State(state): State<AppState>,
+    Path((build_id, filename)): Path<(Uuid, String)>,
+) -> Result<Response, StatusCode> {
+    let key = format!("build-artifacts/{build_id}/{filename}");
+    let bytes = state.store.get_bytes(&key).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    Ok((
+        StatusCode::OK,
+        [(http::header::CONTENT_TYPE, "application/octet-stream")],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn serve_repo_file(
     State(state): State<AppState>,
-    Path((distro, tag, arch, path)): Path<(String, String, String, String)>,
+    Path((distro, tag, path)): Path<(String, String, String)>,
 ) -> Result<Response, StatusCode> {
-    let key = format!("repo/{distro}/{tag}/{arch}/{path}");
+    let key = format!("repo/{distro}/{tag}/{path}");
     let bytes = state.store.get_bytes(&key).await.map_err(|_| StatusCode::NOT_FOUND)?;
-    Ok((StatusCode::OK, bytes).into_response())
+    let content_type = if path.ends_with(".xml") {
+        "application/xml"
+    } else if path.ends_with(".gz") {
+        "application/gzip"
+    } else {
+        "application/octet-stream"
+    };
+    Ok((
+        StatusCode::OK,
+        [(http::header::CONTENT_TYPE, content_type)],
+        bytes,
+    )
+        .into_response())
 }
 
 #[derive(Serialize)]
@@ -1157,16 +1701,42 @@ struct ErrorResp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::HubConfig;
+
+    fn test_state(auth_required: bool) -> AppState {
+        AppState::bootstrap(
+            PathBuf::from("../../profiles"),
+            HubConfig {
+                registry: "127.0.0.1:5000".into(),
+                data_dir: std::env::temp_dir().join(format!("buildit-hub-test-{}", Uuid::new_v4())),
+                dev_secrets_dir: PathBuf::from("../../.dev-secrets"),
+                rpm_signer_image: "buildit-signer:dev".into(),
+                apk_signer_image: "127.0.0.1:5000/buildit-env/alpine-3.24/aarch64:base-test".into(),
+                auth_required,
+                real_workers: true,
+            },
+            "bi_test_admin".into(),
+            None,
+        )
+    }
 
     #[test]
     fn router_builds_without_route_syntax_panics() {
-        let state = AppState::bootstrap(
-            std::path::PathBuf::from("../../profiles"),
-            std::path::PathBuf::from("../../.dev-secrets"),
-            std::env::temp_dir().join("buildit-router-test"),
-            "localhost:5000".into(),
-            "bi_test_token".into(),
+        let _router = build_router(test_state(false));
+    }
+
+    #[tokio::test]
+    async fn auth_provider_enforces_bearer_token_when_required() {
+        let state = test_state(true);
+        let empty = HeaderMap::new();
+        assert!(require_principal(&state, &empty).await.is_err());
+
+        let mut good = HeaderMap::new();
+        good.insert(
+            http::header::AUTHORIZATION,
+            "Bearer bi_test_admin".parse().unwrap(),
         );
-        let _router = build_router(state);
+        let p = require_principal(&state, &good).await.unwrap();
+        assert!(p.has_role(Role::Admin));
     }
 }

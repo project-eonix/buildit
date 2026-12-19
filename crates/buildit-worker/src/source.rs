@@ -1,0 +1,254 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use buildit_core::{DistroFamily, DistroProfile};
+use sha2::{Digest, Sha256};
+use tokio::process::Command;
+
+#[derive(Debug, Clone)]
+pub struct PreparedSource {
+    pub repo_dir: PathBuf,
+    pub recipe_dir: PathBuf,
+    pub commit_sha: Option<String>,
+    pub source_sha256: String,
+    pub extracted_deps: Vec<String>,
+}
+
+/// Clone a Git repository (locking the exact commit SHA) and normalize its recipe directory.
+/// Supports both:
+/// - Standard top-level `APKBUILD` / `*.spec`
+/// - `dist/Makefile` packaging layouts (such as `https://git.example.com/org/samplepkg`!)
+pub async fn clone_and_prepare_git_source(
+    source_uri: &str,
+    source_ref: &str,
+    profile: &DistroProfile,
+    work_dir: &Path,
+) -> Result<PreparedSource> {
+    let repo_dir = work_dir.join("git-repo");
+    let _ = tokio::fs::remove_dir_all(&repo_dir).await;
+    tokio::fs::create_dir_all(work_dir).await?;
+
+    let mut clone = Command::new("git");
+    clone.args(["clone", "--depth", "1"]);
+    if !source_ref.is_empty() && source_ref != "HEAD" {
+        clone.args(["--branch", source_ref]);
+    }
+    clone.arg(source_uri).arg(&repo_dir);
+    let out = clone.output().await.context("failed to run git clone")?;
+    if !out.status.success() {
+        // Retry with full fetch+checkout for bare commit SHAs
+        let _ = tokio::fs::remove_dir_all(&repo_dir).await;
+        let o1 = Command::new("git")
+            .args(["clone", source_uri])
+            .arg(&repo_dir)
+            .output()
+            .await?;
+        if !o1.status.success() {
+            bail!(
+                "git clone failed: {}",
+                String::from_utf8_lossy(&o1.stderr).trim()
+            );
+        }
+        if !source_ref.is_empty() {
+            let o2 = Command::new("git")
+                .args(["-C", &repo_dir.to_string_lossy(), "checkout", source_ref])
+                .output()
+                .await?;
+            if !o2.status.success() {
+                bail!(
+                    "git checkout '{source_ref}' failed: {}",
+                    String::from_utf8_lossy(&o2.stderr).trim()
+                );
+            }
+        }
+    }
+
+    let rev = Command::new("git")
+        .args(["-C", &repo_dir.to_string_lossy(), "rev-parse", "HEAD"])
+        .output()
+        .await?;
+    let commit_sha = rev
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&rev.stdout).trim().to_string());
+
+    let recipe_dir = prepare_recipe_layout(&repo_dir, source_uri, profile).await?;
+    let source_sha256 = hash_dir_contents(&recipe_dir)?;
+
+    Ok(PreparedSource {
+        repo_dir,
+        recipe_dir,
+        commit_sha,
+        source_sha256,
+        extracted_deps: Vec::new(),
+    })
+}
+
+async fn prepare_recipe_layout(
+    repo_dir: &Path,
+    source_uri: &str,
+    profile: &DistroProfile,
+) -> Result<PathBuf> {
+    match profile.family {
+        DistroFamily::Apk => {
+            if repo_dir.join("APKBUILD").exists() {
+                return Ok(repo_dir.to_path_buf());
+            }
+            if repo_dir.join("dist/Makefile").exists() {
+                let out = Command::new("make")
+                    .args(["-C", &repo_dir.join("dist").to_string_lossy(), "alpine-prep"])
+                    .output()
+                    .await?;
+                if !out.status.success() {
+                    bail!(
+                        "make alpine-prep failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                let alp_dir = repo_dir.join("dist/build/alpine");
+                // Ensure abuild 3.17 sanity check passes when upstream APKBUILD leaves url="".
+                let apkbuild_path = alp_dir.join("APKBUILD");
+                if let Ok(content) = tokio::fs::read_to_string(&apkbuild_path).await
+                    && content.contains("url=\"\"")
+                {
+                    let patched =
+                        content.replace("url=\"\"", &format!("url=\"{source_uri}\""));
+                    tokio::fs::write(&apkbuild_path, patched).await?;
+                }
+                return Ok(alp_dir);
+            }
+            Ok(repo_dir.to_path_buf())
+        }
+        DistroFamily::Rpm => {
+            if has_spec_file(repo_dir) {
+                return Ok(repo_dir.to_path_buf());
+            }
+            if repo_dir.join("dist/Makefile").exists() {
+                let out = Command::new("make")
+                    .args(["-C", &repo_dir.join("dist").to_string_lossy(), "fedora-prep"])
+                    .output()
+                    .await?;
+                if !out.status.success() {
+                    bail!(
+                        "make fedora-prep failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    );
+                }
+                return Ok(repo_dir.join("dist/build/rpmbuild"));
+            }
+            Ok(repo_dir.to_path_buf())
+        }
+        DistroFamily::Custom => Ok(repo_dir.to_path_buf()),
+    }
+}
+
+fn has_spec_file(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .is_some_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("spec"))
+        })
+}
+
+/// Extract build dependencies strictly inside a sandboxed `--network=none` container.
+/// Never executes `.spec` `%()` macros or `APKBUILD` shell code on the Hub host!
+pub async fn extract_deps_sandboxed(
+    sandbox_image: &str,
+    recipe_dir: &Path,
+    profile: &DistroProfile,
+) -> Result<Vec<String>> {
+    let driver = buildit_distro::driver_for_family(profile.family);
+    let script = match profile.family {
+        DistroFamily::Rpm => {
+            "set -eu; if [ -d /specs/SPECS ]; then rpmspec -q --buildrequires --srpm /specs/SPECS/*.spec; else rpmspec -q --buildrequires --srpm /specs/*.spec; fi"
+        }
+        DistroFamily::Apk => {
+            "set -eu; if [ -f /specs/APKBUILD ]; then sh -c '. /specs/APKBUILD && printf \"%s\\n\" ${makedepends:-} ${checkdepends:-}'; fi"
+        }
+        DistroFamily::Custom => "true",
+    };
+
+    let out = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--user",
+            "65534:65534",
+            "-v",
+            &format!("{}:/specs:ro", recipe_dir.display()),
+            sandbox_image,
+            "sh",
+            "-c",
+            script,
+        ])
+        .output()
+        .await
+        .context("failed to run sandboxed Stage 0 dep extraction")?;
+
+    if !out.status.success() {
+        bail!(
+            "stage 0 sandboxed dep extraction failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Ok(driver.parse_dep_output(&stdout))
+}
+
+/// Recursively collect built package files matching `.apk` / `.rpm` extensions.
+pub fn collect_package_artifacts(out_dir: &Path, profile: &DistroProfile) -> Vec<PathBuf> {
+    let exts: &[&str] = match profile.family {
+        DistroFamily::Apk => &["apk"],
+        DistroFamily::Rpm => &["rpm"],
+        DistroFamily::Custom => &[],
+    };
+    let mut found = Vec::new();
+    walk_collect(out_dir, exts, &mut found);
+    found.sort();
+    found
+}
+
+fn walk_collect(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_collect(&path, exts, out);
+        } else if exts.is_empty()
+            || path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| exts.contains(&e))
+        {
+            out.push(path);
+        }
+    }
+}
+
+fn hash_dir_contents(dir: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    walk_collect(dir, &[], &mut files);
+    files.sort();
+    let mut hasher = Sha256::new();
+    for path in files {
+        let rel = path.strip_prefix(dir).unwrap_or(&path);
+        hasher.update(rel.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        if let Ok(bytes) = std::fs::read(&path) {
+            hasher.update(&bytes);
+        }
+        hasher.update(b"\0");
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path)?;
+    Ok(hex::encode(Sha256::digest(&bytes)))
+}

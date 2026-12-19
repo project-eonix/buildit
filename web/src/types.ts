@@ -41,6 +41,15 @@ export interface BuildManifest {
   built_at: string;
 }
 
+export interface BuildArtifactDto {
+  filename: string;
+  arch: string;
+  size_bytes: number;
+  sha256: string;
+  signed: boolean;
+  download_url: string;
+}
+
 export interface BuildRecord {
   id: string;
   target_name: string;
@@ -60,6 +69,8 @@ export interface BuildRecord {
   l2_cache_hit: boolean | null;
   error_summary: string | null;
   manifest: BuildManifest | null;
+  artifacts: BuildArtifactDto[];
+  repo_index_sha256: string | null;
   l2_dockerfile: string | null;
   l1_dockerfile: string | null;
   created_by: string;
