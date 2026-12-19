@@ -72,7 +72,7 @@ pub async fn clone_and_prepare_git_source(
         .success()
         .then(|| String::from_utf8_lossy(&rev.stdout).trim().to_string());
 
-    let recipe_dir = prepare_recipe_layout(&repo_dir, source_uri, profile).await?;
+    let recipe_dir = prepare_recipe_layout(&repo_dir, profile).await?;
     let source_sha256 = hash_dir_contents(&recipe_dir)?;
 
     Ok(PreparedSource {
@@ -84,11 +84,7 @@ pub async fn clone_and_prepare_git_source(
     })
 }
 
-async fn prepare_recipe_layout(
-    repo_dir: &Path,
-    source_uri: &str,
-    profile: &DistroProfile,
-) -> Result<PathBuf> {
+async fn prepare_recipe_layout(repo_dir: &Path, profile: &DistroProfile) -> Result<PathBuf> {
     match profile.family {
         DistroFamily::Apk => {
             if repo_dir.join("APKBUILD").exists() {
@@ -105,17 +101,7 @@ async fn prepare_recipe_layout(
                         String::from_utf8_lossy(&out.stderr).trim()
                     );
                 }
-                let alp_dir = repo_dir.join("dist/build/alpine");
-                // Ensure abuild 3.17 sanity check passes when upstream APKBUILD leaves url="".
-                let apkbuild_path = alp_dir.join("APKBUILD");
-                if let Ok(content) = tokio::fs::read_to_string(&apkbuild_path).await
-                    && content.contains("url=\"\"")
-                {
-                    let patched =
-                        content.replace("url=\"\"", &format!("url=\"{source_uri}\""));
-                    tokio::fs::write(&apkbuild_path, patched).await?;
-                }
-                return Ok(alp_dir);
+                return Ok(repo_dir.join("dist/build/alpine"));
             }
             Ok(repo_dir.to_path_buf())
         }
