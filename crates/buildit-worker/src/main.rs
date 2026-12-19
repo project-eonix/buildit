@@ -7,7 +7,7 @@ use buildit_core::{
     RuntimeLogLine,
 };
 use buildit_distro::load_profile_file;
-use buildit_runtime::DockerBuildKitRuntime;
+use buildit_runtime::{DockerBuildKitRuntime, KubernetesPodRuntime};
 use buildit_storage::OciRegistryClient;
 use buildit_worker::{
     PipelineExecutionRequest, build_pipeline_plan, classify_artifact_kind,
@@ -74,6 +74,8 @@ enum Commands {
         registry: String,
         #[arg(long, env = "BUILDIT_WORKER_TOKEN")]
         token: Option<String>,
+        #[arg(long, env = "BUILDIT_RUNTIME_KIND", default_value = "docker")]
+        runtime_kind: String,
         #[arg(long, default_value = ".buildit-worker-work")]
         work_dir: PathBuf,
     },
@@ -192,9 +194,10 @@ async fn main() -> Result<()> {
             arch,
             registry,
             token,
+            runtime_kind,
             work_dir,
         } => {
-            run_agent(hub_url, name, arch, registry, token, work_dir).await?;
+            run_agent(hub_url, name, arch, registry, token, runtime_kind, work_dir).await?;
         }
     }
     Ok(())
@@ -206,16 +209,29 @@ async fn run_agent(
     arch: String,
     registry: String,
     token: Option<String>,
+    runtime_kind: String,
     work_dir: PathBuf,
 ) -> Result<()> {
     let client = reqwest::Client::new();
     let base = hub_url.trim_end_matches('/').to_string();
     let reg_url = format!("{base}/api/v1/workers/register");
 
+    let runtime: Box<dyn ContainerRuntime> = if runtime_kind.eq_ignore_ascii_case("kubernetes") {
+        let ns = std::env::var("BUILDIT_K8S_NAMESPACE").unwrap_or_else(|_| "buildit".into());
+        let sa = std::env::var("BUILDIT_K8S_SERVICE_ACCOUNT")
+            .unwrap_or_else(|_| "buildit-worker".into());
+        let rc = std::env::var("BUILDIT_K8S_RUNTIME_CLASS")
+            .ok()
+            .filter(|s| !s.is_empty());
+        Box::new(KubernetesPodRuntime::new(ns, sa, rc))
+    } else {
+        Box::new(DockerBuildKitRuntime::default())
+    };
+
     let mut req = client.post(&reg_url).json(&RegisterPayload {
         name: &name,
         arch: &arch,
-        runtime_kind: "docker",
+        runtime_kind: runtime.kind(),
         concurrency: 1,
     });
     if let Some(tok) = &token {
@@ -231,9 +247,8 @@ async fn run_agent(
         .and_then(|v| v.as_str())
         .context("missing worker id in register response")?
         .to_string();
-    info!(worker_id = %worker_id, arch = %arch, registry = %registry, "registered buildit-worker agent");
+    info!(worker_id = %worker_id, arch = %arch, runtime = %runtime.kind(), registry = %registry, "registered buildit-worker agent");
 
-    let runtime = DockerBuildKitRuntime::default();
     let oci = OciRegistryClient::new(true);
 
     loop {
@@ -287,7 +302,7 @@ async fn run_agent(
             token.as_deref(),
             &registry,
             &work_dir,
-            &runtime,
+            runtime.as_ref(),
             &oci,
             &task,
         )
@@ -313,7 +328,7 @@ async fn execute_leased_task(
     token: Option<&str>,
     registry: &str,
     work_root: &Path,
-    runtime: &DockerBuildKitRuntime,
+    runtime: &dyn ContainerRuntime,
     oci: &OciRegistryClient,
     task: &LeasedTask,
 ) -> Result<()> {
