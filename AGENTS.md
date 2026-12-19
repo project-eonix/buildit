@@ -33,6 +33,9 @@ All agents and contributors working on `buildit` must follow these rules.
    example, missing `url` in `APKBUILD` must fail loudly in `abuild validate`).
 
 ## 3. Documentation Rules
+- **Language and wrapping**: write all documentation and commit messages in
+  **English**, hard-wrapped at **80 characters** per line (tables, code blocks,
+  and long URLs excepted where breaking hurts clarity).
 - `README.md`: project overview, quick start, and doc navigation.
 - `ROADMAP.md`: phase-level roadmap and P0/P1/P2 capabilities; check off `[x]`
   as items complete.
@@ -40,6 +43,11 @@ All agents and contributors working on `buildit` must follow these rules.
 - `docs/`: keep detailed design docs in sync with behavior changes.
 
 ## 4. Git Commit Rules
+- **Atomic commits**: never bundle two independent tasks into one commit. Split
+  unrelated changes (for example, bug fixes vs. features, docs vs. code) into
+  separate commits.
+- **Language and wrapping**: write commit subjects and bodies in **English**,
+  wrapped at **80 characters** per line.
 - Commit after each independently verifiable unit using this structure:
 
 ```text
