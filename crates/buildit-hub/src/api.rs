@@ -1012,6 +1012,8 @@ async fn enqueue_build(
             env_key: env_key.clone(),
             env_image_ref: buildroot_ref,
             env_image_digest: None,
+            base_image_size_bytes: None,
+            env_image_size_bytes: None,
             env_cache_hit: false,
             base_cache_hit: false,
             repo_snapshot_id: snap,
@@ -1666,6 +1668,11 @@ async fn complete_task(
             if manifest.base_cache_hit {
                 base_img.hit_count += 1;
             }
+            if let Some(sz) = manifest.base_image_size_bytes
+                && sz > 0
+            {
+                base_img.size_bytes = sz;
+            }
             base_img.last_used_at = Utc::now();
         } else {
             envs.push(EnvImageRecord {
@@ -1679,7 +1686,7 @@ async fn complete_task(
                 oci_ref: base_ref,
                 oci_digest: None,
                 deps: pdto.profile.buildroot.base_packages.clone(),
-                size_bytes: 0,
+                size_bytes: manifest.base_image_size_bytes.unwrap_or(0),
                 hit_count: 1,
                 pinned: false,
                 last_used_at: Utc::now(),
@@ -1689,6 +1696,11 @@ async fn complete_task(
         if let Some(buildroot_img) = envs.iter_mut().find(|e| e.env_key == manifest.env_key) {
             if manifest.env_cache_hit {
                 buildroot_img.hit_count += 1;
+            }
+            if let Some(sz) = manifest.env_image_size_bytes
+                && sz > 0
+            {
+                buildroot_img.size_bytes = sz;
             }
             buildroot_img.last_used_at = Utc::now();
         } else {
@@ -1703,7 +1715,7 @@ async fn complete_task(
                 oci_ref: manifest.env_image_ref.clone(),
                 oci_digest: manifest.env_image_digest.clone(),
                 deps: manifest.resolved_build_deps.clone(),
-                size_bytes: 0,
+                size_bytes: manifest.env_image_size_bytes.unwrap_or(0),
                 hit_count: 1,
                 pinned: false,
                 last_used_at: Utc::now(),

@@ -298,6 +298,17 @@ pub async fn run_build_pipeline(
         )
         .await?;
 
+    let base_image_size_bytes = runtime
+        .image_size_bytes(&plan.base_image_ref)
+        .await
+        .ok()
+        .filter(|&s| s > 0);
+    let env_image_size_bytes = runtime
+        .image_size_bytes(&plan.buildroot_image_ref)
+        .await
+        .ok()
+        .filter(|&s| s > 0);
+
     let manifest = BuildManifest {
         schema_version: ENV_KEY_SCHEMA_VERSION,
         distro_profile_id: req.profile.profile_key(),
@@ -307,6 +318,8 @@ pub async fn run_build_pipeline(
         env_key: plan.env_key,
         env_image_ref: plan.buildroot_image_ref,
         env_image_digest: env_digest,
+        base_image_size_bytes,
+        env_image_size_bytes,
         env_cache_hit: buildroot_cache_hit,
         base_cache_hit,
         repo_snapshot_id: req.repo_snapshot_id.clone(),
@@ -401,6 +414,13 @@ mod tests {
         async fn remove_image(&self, _image_ref: &str) -> Result<(), RuntimeError> {
             Ok(())
         }
+        async fn image_size_bytes(&self, image_ref: &str) -> Result<u64, RuntimeError> {
+            Ok(if image_ref.contains("base-") {
+                12_345_678
+            } else {
+                45_678_901
+            })
+        }
     }
 
     #[tokio::test]
@@ -438,12 +458,16 @@ mod tests {
         assert!(!m1.env_cache_hit);
         assert!(!m1.base_cache_hit);
         assert!(m1.network_isolated);
+        assert_eq!(m1.base_image_size_bytes, Some(12_345_678));
+        assert_eq!(m1.env_image_size_bytes, Some(45_678_901));
         assert_eq!(rt.built_tags.lock().unwrap().len(), 2);
 
         // Run 2: same deps & snapshot -> hits buildroot cache directly (no new builds!)
         let m2 = run_build_pipeline(&req, &rt, &oci, None).await.unwrap();
         assert!(m2.env_cache_hit);
         assert!(m2.base_cache_hit);
+        assert_eq!(m1.base_image_size_bytes, Some(12_345_678));
+        assert_eq!(m1.env_image_size_bytes, Some(45_678_901));
         assert_eq!(rt.built_tags.lock().unwrap().len(), 2);
         assert_eq!(*rt.ran_network_flags.lock().unwrap(), vec![false, false]);
 

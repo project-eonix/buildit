@@ -298,4 +298,16 @@ impl ContainerRuntime for DockerBuildKitRuntime {
         self.run_simple(&["rmi", "-f", image_ref]).await?;
         Ok(())
     }
+
+    async fn image_size_bytes(&self, image_ref: &str) -> Result<u64, RuntimeError> {
+        let out = self
+            .run_simple(&["image", "inspect", "--format", "{{.Size}}", image_ref])
+            .await?;
+        out.trim().parse::<u64>().map_err(|e| {
+            RuntimeError::ExecFailed {
+                code: None,
+                message: format!("failed to parse image size '{out}': {e}"),
+            }
+        })
+    }
 }

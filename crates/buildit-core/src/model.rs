@@ -259,6 +259,10 @@ pub struct BuildManifest {
     pub env_key: String,
     pub env_image_ref: String,
     pub env_image_digest: Option<String>,
+    #[serde(default)]
+    pub base_image_size_bytes: Option<u64>,
+    #[serde(default)]
+    pub env_image_size_bytes: Option<u64>,
     pub env_cache_hit: bool,
     pub base_cache_hit: bool,
     pub repo_snapshot_id: String,

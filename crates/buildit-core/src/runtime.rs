@@ -77,4 +77,9 @@ pub trait ContainerRuntime: Send + Sync {
     async fn tag_image(&self, source: &str, target: &str) -> Result<(), RuntimeError>;
 
     async fn remove_image(&self, image_ref: &str) -> Result<(), RuntimeError>;
+
+    /// Return the local uncompressed OCI image size in bytes when available.
+    async fn image_size_bytes(&self, _image_ref: &str) -> Result<u64, RuntimeError> {
+        Ok(0)
+    }
 }
