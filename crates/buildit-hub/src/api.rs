@@ -478,6 +478,9 @@ async fn add_tag_package(
     guard.retain(|tp| !(tp.tag_name == tag && tp.package_name == req.package_name));
     guard.push(rec.clone());
     drop(guard);
+    if let Some(db) = &state.db {
+        let _ = db.upsert_tag_package(&rec).await;
+    }
     state
         .record_audit(
             &p.subject,
@@ -512,6 +515,9 @@ async fn create_tag(
         description: req.description,
     };
     state.tags.write().await.push(tag.clone());
+    if let Some(db) = &state.db {
+        let _ = db.upsert_tag(&tag).await;
+    }
     Json(tag)
 }
 
@@ -610,6 +616,9 @@ async fn promote_build(
     }
     let updated = build.clone();
     drop(builds);
+    if let Some(db) = &state.db {
+        let _ = db.upsert_build(&updated).await;
+    }
     state
         .record_audit(
             &p.subject,
@@ -738,6 +747,9 @@ async fn create_target(
         enabled_arches: req.enabled_arches,
     };
     state.targets.write().await.push(target.clone());
+    if let Some(db) = &state.db {
+        let _ = db.upsert_target(&target).await;
+    }
     Json(target)
 }
 
@@ -906,7 +918,21 @@ async fn enqueue_build(
                 created_at: Utc::now(),
             };
             let id = new_pkg.id;
+            let to_save = new_pkg.clone();
             pkgs.push(new_pkg);
+            drop(pkgs);
+            if let Some(db) = &state.db {
+                let _ = db
+                    .upsert_package(
+                        to_save.id,
+                        &to_save.name,
+                        &to_save.description,
+                        &to_save.upstream_repo_url,
+                        &to_save.default_ref,
+                        &to_save.owner,
+                    )
+                    .await;
+            }
             Some(id)
         }
     };
@@ -945,6 +971,9 @@ async fn enqueue_build(
     };
 
     state.builds.write().await.push(rec.clone());
+    if let Some(db) = &state.db {
+        let _ = db.upsert_build(&rec).await;
+    }
     state
         .record_audit(&actor, "submit_build", "build", &format!("{build_id}:{nvr}"))
         .await;
@@ -961,7 +990,10 @@ async fn enqueue_build(
         created_at: Utc::now(),
         extra_deps: build_deps.clone(),
     };
-    state.tasks.write().await.push(task);
+    state.tasks.write().await.push(task.clone());
+    if let Some(db) = &state.db {
+        let _ = db.upsert_task(&task).await;
+    }
 
     if state.cfg.real_workers {
         state
@@ -1169,9 +1201,22 @@ async fn cancel_build(
     }
     let out = b.clone();
     drop(builds);
-    let mut tasks = state.tasks.write().await;
-    for t in tasks.iter_mut().filter(|t| t.build_id == id && t.state == "queued") {
-        t.state = "canceled".into();
+    if let Some(db) = &state.db {
+        let _ = db.upsert_build(&out).await;
+    }
+    let canceled_tasks: Vec<BuildTaskRecord> = {
+        let mut tasks = state.tasks.write().await;
+        let mut changed = Vec::new();
+        for t in tasks.iter_mut().filter(|t| t.build_id == id && t.state == "queued") {
+            t.state = "canceled".into();
+            changed.push(t.clone());
+        }
+        changed
+    };
+    if let Some(db) = &state.db {
+        for t in &canceled_tasks {
+            let _ = db.upsert_task(t).await;
+        }
     }
     Ok(Json(out))
 }
@@ -1270,7 +1315,12 @@ async fn toggle_pin_env_image(
         .find(|e| e.env_key == env_key)
         .ok_or(StatusCode::NOT_FOUND)?;
     img.pinned = req.pinned;
-    Ok(Json(img.clone()))
+    let out = img.clone();
+    drop(envs);
+    if let Some(db) = &state.db {
+        let _ = db.upsert_env_image(&out).await;
+    }
+    Ok(Json(out))
 }
 
 #[derive(Deserialize, Default)]
@@ -1291,6 +1341,14 @@ async fn gc_env_images(
         .collect();
     if !req.dry_run {
         envs.retain(|e| !candidates.contains(&e.env_key));
+    }
+    drop(envs);
+    if !req.dry_run
+        && let Some(db) = &state.db
+    {
+        for k in &candidates {
+            let _ = db.delete_env_image(k).await;
+        }
     }
     Json(json!({
         "dry_run": req.dry_run,
@@ -1438,6 +1496,10 @@ async fn lease_task(
         b.state = BuildState::Preparing;
         b.clone()
     };
+    if let Some(db) = &state.db {
+        let _ = db.upsert_task(&leased).await;
+        let _ = db.upsert_build(&build).await;
+    }
 
     let profile_yaml = state
         .profiles
@@ -1594,15 +1656,18 @@ async fn complete_task(
     Path(task_id): Path<Uuid>,
     Json(req): Json<CompleteTaskReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let (build_id, worker_id) = {
+    let (build_id, worker_id, task_snap) = {
         let mut tasks = state.tasks.write().await;
         let t = tasks
             .iter_mut()
             .find(|t| t.id == task_id)
             .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?;
         t.state = "succeeded".into();
-        (t.build_id, t.worker_id)
+        (t.build_id, t.worker_id, t.clone())
     };
+    if let Some(db) = &state.db {
+        let _ = db.upsert_task(&task_snap).await;
+    }
 
     if let Some(wid) = worker_id {
         let mut workers = state.workers.write().await;
@@ -1722,7 +1787,17 @@ async fn complete_task(
                 created_at: Utc::now(),
             });
         }
+        let saved_base = envs.iter().find(|e| e.env_key == manifest.base_env_key).cloned();
+        let saved_br = envs.iter().find(|e| e.env_key == manifest.env_key).cloned();
         drop(envs);
+        if let Some(db) = &state.db {
+            if let Some(bi) = &saved_base {
+                let _ = db.upsert_env_image(bi).await;
+            }
+            if let Some(br) = &saved_br {
+                let _ = db.upsert_env_image(br).await;
+            }
+        }
 
         let mut builds = state.builds.write().await;
         if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
@@ -1821,6 +1896,11 @@ async fn complete_task(
         }
     }
 
+    if let Some(db) = &state.db
+        && let Some(final_build) = state.builds.read().await.iter().find(|b| b.id == build_id).cloned()
+    {
+        let _ = db.upsert_build(&final_build).await;
+    }
     state
         .append_log(build_id, "done", "system", "[done] build succeeded".into())
         .await;
@@ -1837,14 +1917,14 @@ async fn fail_task(
     Path(task_id): Path<Uuid>,
     Json(req): Json<FailTaskReq>,
 ) -> StatusCode {
-    let (build_id, worker_id) = {
+    let (build_id, worker_id, task_snap) = {
         let mut tasks = state.tasks.write().await;
         let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) else {
             return StatusCode::NOT_FOUND;
         };
         t.state = "failed".into();
         t.error_message = Some(req.error.clone());
-        (t.build_id, t.worker_id)
+        (t.build_id, t.worker_id, t.clone())
     };
     if let Some(wid) = worker_id {
         let mut workers = state.workers.write().await;
@@ -1855,11 +1935,22 @@ async fn fail_task(
     state
         .append_log(build_id, "error", "stderr", format!("[error] {}", req.error))
         .await;
-    let mut builds = state.builds.write().await;
-    if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
-        b.state = BuildState::Failed;
-        b.error_summary = Some(req.error);
-        b.finished_at = Some(Utc::now());
+    let failed_build = {
+        let mut builds = state.builds.write().await;
+        if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+            b.state = BuildState::Failed;
+            b.error_summary = Some(req.error);
+            b.finished_at = Some(Utc::now());
+            Some(b.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(db) = &state.db {
+        let _ = db.upsert_task(&task_snap).await;
+        if let Some(fb) = &failed_build {
+            let _ = db.upsert_build(fb).await;
+        }
     }
     StatusCode::NO_CONTENT
 }
@@ -1900,6 +1991,9 @@ async fn create_webhook(
         created_at: Utc::now(),
     };
     state.webhooks.write().await.push(rec.clone());
+    if let Some(db) = &state.db {
+        let _ = db.upsert_webhook(&rec).await;
+    }
     Json(rec)
 }
 

@@ -263,6 +263,90 @@ impl AppState {
         }
     }
 
+    /// Seed default profiles/tags/targets/packages into PostgreSQL and hydrate
+    /// persisted state so restarting `buildit-hub` preserves all entities.
+    pub async fn hydrate_from_db(&self) {
+        let Some(db) = &self.db else {
+            return;
+        };
+
+        // 1. Seed bundled defaults if DB does not have them yet.
+        for p in self.profiles.read().await.iter() {
+            let _ = db.upsert_profile(&p.id, &p.profile, &p.raw_yaml).await;
+        }
+        // Upsert tags in two passes so parent_tags foreign keys resolve cleanly.
+        let default_tags = self.tags.read().await.clone();
+        for t in &default_tags {
+            let _ = db.upsert_tag(t).await;
+        }
+        for t in &default_tags {
+            let _ = db.upsert_tag(t).await;
+        }
+        for tg in self.targets.read().await.iter() {
+            let _ = db.upsert_target(tg).await;
+        }
+        for pkg in self.packages.read().await.iter() {
+            let _ = db
+                .upsert_package(
+                    pkg.id,
+                    &pkg.name,
+                    &pkg.description,
+                    &pkg.upstream_repo_url,
+                    &pkg.default_ref,
+                    &pkg.owner,
+                )
+                .await;
+        }
+        for tp in self.tag_packages.read().await.iter() {
+            let _ = db.upsert_tag_package(tp).await;
+        }
+
+        // 2. Hydrate in-memory state from PostgreSQL.
+        if let Ok(rows) = db.load_profiles().await
+            && !rows.is_empty()
+        {
+            *self.profiles.write().await = rows;
+        }
+        if let Ok(rows) = db.load_tags().await
+            && !rows.is_empty()
+        {
+            *self.tags.write().await = rows;
+        }
+        if let Ok(rows) = db.load_targets().await
+            && !rows.is_empty()
+        {
+            *self.targets.write().await = rows;
+        }
+        if let Ok(rows) = db.load_packages().await
+            && !rows.is_empty()
+        {
+            *self.packages.write().await = rows;
+        }
+        if let Ok(rows) = db.load_tag_packages().await
+            && !rows.is_empty()
+        {
+            *self.tag_packages.write().await = rows;
+        }
+        if let Ok(rows) = db.load_env_images().await {
+            *self.env_images.write().await = rows;
+        }
+        if let Ok(rows) = db.load_builds().await {
+            *self.builds.write().await = rows;
+        }
+        if let Ok(rows) = db.load_tasks().await {
+            *self.tasks.write().await = rows;
+        }
+        if let Ok(rows) = db.load_workers().await {
+            *self.workers.write().await = rows;
+        }
+        if let Ok(rows) = db.load_webhooks().await {
+            *self.webhooks.write().await = rows;
+        }
+        if let Ok(rows) = db.load_audit_logs().await {
+            *self.audit_logs.write().await = rows;
+        }
+    }
+
     pub fn bootstrap(
         profiles_dir: PathBuf,
         cfg: HubConfig,

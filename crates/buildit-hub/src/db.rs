@@ -1,10 +1,27 @@
-//! Optional PostgreSQL persistence layer aligned with `migrations/0001_init.sql`.
+//! PostgreSQL persistence layer aligned with `migrations/0001_init.sql`,
+//! `0002_packages.sql`, and `0003_p1_p2.sql`.
 //! Activated when `BUILDIT_DATABASE_URL` is configured.
 
-use sqlx::PgPool;
+use buildit_core::{
+    BuildManifest, BuildState, BuildrootMode, DistroProfile, EnvImageRecord, EnvLayerKind,
+    SourceType,
+};
+use buildit_distro::parse_and_validate_profile;
+use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
-use tracing::info;
+use sqlx::{PgPool, Row};
+use tracing::{info, warn};
 use uuid::Uuid;
+
+use crate::state::{
+    AuditLogEntry, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord, ProfileDto,
+    TagPackageRecord, TagRecord, TargetRecord, WebhookRecord, WorkerRecord,
+};
+
+const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
+const MIGRATION_0002: &str = include_str!("../../../migrations/0002_packages.sql");
+const MIGRATION_0003: &str = include_str!("../../../migrations/0003_p1_p2.sql");
 
 #[derive(Clone)]
 pub struct Db {
@@ -17,8 +34,29 @@ impl Db {
             .max_connections(8)
             .connect(database_url)
             .await?;
-        info!("connected to PostgreSQL database");
-        Ok(Self { pool })
+        let db = Self { pool };
+        db.run_migrations().await?;
+        info!("connected to PostgreSQL database and verified migrations");
+        Ok(db)
+    }
+
+    pub async fn run_migrations(&self) -> Result<(), sqlx::Error> {
+        for (name, sql) in [
+            ("0001_init.sql", MIGRATION_0001),
+            ("0002_packages.sql", MIGRATION_0002),
+            ("0003_p1_p2.sql", MIGRATION_0003),
+        ] {
+            if let Err(e) = sqlx::raw_sql(sql).execute(&self.pool).await {
+                warn!(migration = name, error = %e, "migration execution returned error");
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
     }
 
     pub async fn ping(&self) -> bool {
@@ -85,7 +123,7 @@ impl Db {
     pub async fn upsert_profile(
         &self,
         id: &str,
-        profile: &buildit_core::DistroProfile,
+        profile: &DistroProfile,
         profile_yaml: &str,
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
@@ -108,6 +146,90 @@ impl Db {
         .bind(profile.buildroot.mode.as_str())
         .bind(&profile.arches)
         .bind(profile_yaml)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_tag(&self, tag: &TagRecord) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            INSERT INTO tags (id, name, distro_profile_id, locked, description, is_side_tag, base_tag, archived)
+            VALUES ($1, $2, $3, $4, $5, false, NULL, false)
+            ON CONFLICT (name) DO UPDATE SET
+                distro_profile_id = EXCLUDED.distro_profile_id,
+                locked = EXCLUDED.locked,
+                description = EXCLUDED.description
+            "#,
+        )
+        .bind(tag.id)
+        .bind(&tag.name)
+        .bind(&tag.distro_profile_id)
+        .bind(tag.locked)
+        .bind(&tag.description)
+        .execute(&self.pool)
+        .await?;
+
+        // Sync tag_inheritances
+        if let Some(child_id) = self.tag_id_by_name(&tag.name).await? {
+            sqlx::query("DELETE FROM tag_inheritances WHERE child_tag_id = $1")
+                .bind(child_id)
+                .execute(&self.pool)
+                .await?;
+            for (idx, parent_name) in tag.parent_tags.iter().enumerate() {
+                if let Some(parent_id) = self.tag_id_by_name(parent_name).await?
+                    && parent_id != child_id
+                {
+                    let _ = sqlx::query(
+                        r#"
+                        INSERT INTO tag_inheritances (child_tag_id, parent_tag_id, priority)
+                        VALUES ($1, $2, $3)
+                        ON CONFLICT (child_tag_id, parent_tag_id) DO UPDATE SET priority = EXCLUDED.priority
+                        "#,
+                    )
+                    .bind(child_id)
+                    .bind(parent_id)
+                    .bind((idx as i32 + 1) * 10)
+                    .execute(&self.pool)
+                    .await;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn tag_id_by_name(&self, name: &str) -> Result<Option<Uuid>, sqlx::Error> {
+        let row = sqlx::query("SELECT id FROM tags WHERE name = $1")
+            .bind(name)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| r.get::<Uuid, _>("id")))
+    }
+
+    pub async fn upsert_target(&self, target: &TargetRecord) -> Result<(), sqlx::Error> {
+        let Some(build_tag_id) = self.tag_id_by_name(&target.build_tag).await? else {
+            return Ok(());
+        };
+        let Some(dest_tag_id) = self.tag_id_by_name(&target.dest_tag).await? else {
+            return Ok(());
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO targets (id, name, distro_profile_id, build_tag_id, dest_tag_id, enabled_arches)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (name) DO UPDATE SET
+                distro_profile_id = EXCLUDED.distro_profile_id,
+                build_tag_id = EXCLUDED.build_tag_id,
+                dest_tag_id = EXCLUDED.dest_tag_id,
+                enabled_arches = EXCLUDED.enabled_arches
+            "#,
+        )
+        .bind(target.id)
+        .bind(&target.name)
+        .bind(&target.distro_profile_id)
+        .bind(build_tag_id)
+        .bind(dest_tag_id)
+        .bind(&target.enabled_arches)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -142,5 +264,623 @@ impl Db {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn upsert_tag_package(&self, rec: &TagPackageRecord) -> Result<(), sqlx::Error> {
+        let Some(tag_id) = self.tag_id_by_name(&rec.tag_name).await? else {
+            return Ok(());
+        };
+        let pkg_row = sqlx::query("SELECT id FROM packages WHERE name = $1")
+            .bind(&rec.package_name)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(pkg_id) = pkg_row.map(|r| r.get::<Uuid, _>("id")) else {
+            return Ok(());
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO tag_packages (tag_id, package_id, owner, blocked, added_at)
+            VALUES ($1, $2, $3, $4, $5)
+            ON CONFLICT (tag_id, package_id) DO UPDATE SET
+                owner = EXCLUDED.owner,
+                blocked = EXCLUDED.blocked
+            "#,
+        )
+        .bind(tag_id)
+        .bind(pkg_id)
+        .bind(&rec.owner)
+        .bind(rec.blocked)
+        .bind(rec.added_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_env_image(&self, img: &EnvImageRecord) -> Result<(), sqlx::Error> {
+        let deps_json = serde_json::to_value(&img.deps).unwrap_or_else(|_| serde_json::json!([]));
+        let layer_kind = match img.layer_kind {
+            EnvLayerKind::Base => "base",
+            EnvLayerKind::Buildroot => "buildroot",
+        };
+        sqlx::query(
+            r#"
+            INSERT INTO env_images (
+                env_key, layer_kind, parent_env_key, distro_profile_id, arch,
+                buildroot_mode, oci_ref, oci_digest, deps_json, size_bytes,
+                hit_count, pinned, last_used_at, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            ON CONFLICT (env_key) DO UPDATE SET
+                oci_digest = COALESCE(EXCLUDED.oci_digest, env_images.oci_digest),
+                size_bytes = CASE WHEN EXCLUDED.size_bytes > 0 THEN EXCLUDED.size_bytes ELSE env_images.size_bytes END,
+                hit_count = EXCLUDED.hit_count,
+                pinned = EXCLUDED.pinned,
+                last_used_at = EXCLUDED.last_used_at
+            "#,
+        )
+        .bind(&img.env_key)
+        .bind(layer_kind)
+        .bind(&img.parent_env_key)
+        .bind(&img.distro_profile_id)
+        .bind(&img.arch)
+        .bind(img.buildroot_mode.as_str())
+        .bind(&img.oci_ref)
+        .bind(&img.oci_digest)
+        .bind(deps_json)
+        .bind(img.size_bytes as i64)
+        .bind(img.hit_count as i64)
+        .bind(img.pinned)
+        .bind(img.last_used_at)
+        .bind(img.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_env_image(&self, env_key: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM env_images WHERE env_key = $1")
+            .bind(env_key)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_build(&self, b: &BuildRecord) -> Result<(), sqlx::Error> {
+        let target_row = sqlx::query("SELECT id FROM targets WHERE name = $1")
+            .bind(&b.target_name)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(target_id) = target_row.map(|r| r.get::<Uuid, _>("id")) else {
+            return Ok(());
+        };
+        let source_type = match b.source_type {
+            SourceType::Git => "git",
+            SourceType::Upload => "upload",
+            SourceType::Webhook => "webhook",
+            SourceType::Rebuild => "rebuild",
+        };
+        let manifest_json = b
+            .manifest
+            .as_ref()
+            .and_then(|m| serde_json::to_value(m).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        let artifacts_json =
+            serde_json::to_value(&b.artifacts).unwrap_or_else(|_| serde_json::json!([]));
+
+        sqlx::query(
+            r#"
+            INSERT INTO builds (
+                id, target_id, distro_profile_id, package_id, package_name, nvr, is_scratch,
+                source_type, source_uri, source_ref, source_commit, arches, tags,
+                env_key, env_cache_hit, base_cache_hit, state, error_summary,
+                manifest_json, artifacts_json, repo_index_sha256,
+                base_dockerfile, buildroot_dockerfile, created_by, created_at, finished_at
+            )
+            VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10, $11, $12, $13,
+                $14, $15, $16, $17, $18,
+                $19, $20, $21,
+                $22, $23, $24, $25, $26
+            )
+            ON CONFLICT (id) DO UPDATE SET
+                source_commit = EXCLUDED.source_commit,
+                tags = EXCLUDED.tags,
+                env_key = EXCLUDED.env_key,
+                env_cache_hit = EXCLUDED.env_cache_hit,
+                base_cache_hit = EXCLUDED.base_cache_hit,
+                state = EXCLUDED.state,
+                error_summary = EXCLUDED.error_summary,
+                manifest_json = EXCLUDED.manifest_json,
+                artifacts_json = EXCLUDED.artifacts_json,
+                repo_index_sha256 = EXCLUDED.repo_index_sha256,
+                base_dockerfile = EXCLUDED.base_dockerfile,
+                buildroot_dockerfile = EXCLUDED.buildroot_dockerfile,
+                finished_at = EXCLUDED.finished_at
+            "#,
+        )
+        .bind(b.id)
+        .bind(target_id)
+        .bind(&b.distro_profile_id)
+        .bind(b.package_id)
+        .bind(&b.package_name)
+        .bind(&b.nvr)
+        .bind(b.is_scratch)
+        .bind(source_type)
+        .bind(&b.source_uri)
+        .bind(&b.source_ref)
+        .bind(&b.source_commit)
+        .bind(&b.arches)
+        .bind(&b.tags)
+        .bind(&b.env_key)
+        .bind(b.env_cache_hit)
+        .bind(b.base_cache_hit)
+        .bind(b.state.as_str())
+        .bind(&b.error_summary)
+        .bind(manifest_json)
+        .bind(artifacts_json)
+        .bind(&b.repo_index_sha256)
+        .bind(&b.base_dockerfile)
+        .bind(&b.buildroot_dockerfile)
+        .bind(&b.created_by)
+        .bind(b.created_at)
+        .bind(b.finished_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_task(&self, t: &BuildTaskRecord) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            r#"
+            INSERT INTO tasks (
+                id, build_id, kind, arch, state, assigned_worker_id,
+                lease_expires_at, error_message, extra_deps, created_at, updated_at
+            )
+            VALUES ($1, $2, 'build', $3, $4, $5, $6, $7, $8, $9, now())
+            ON CONFLICT (id) DO UPDATE SET
+                state = EXCLUDED.state,
+                assigned_worker_id = EXCLUDED.assigned_worker_id,
+                lease_expires_at = EXCLUDED.lease_expires_at,
+                error_message = EXCLUDED.error_message,
+                updated_at = now()
+            "#,
+        )
+        .bind(t.id)
+        .bind(t.build_id)
+        .bind(&t.arch)
+        .bind(&t.state)
+        .bind(t.worker_id)
+        .bind(t.lease_expires_at)
+        .bind(&t.error_message)
+        .bind(&t.extra_deps)
+        .bind(t.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_webhook(&self, w: &WebhookRecord) -> Result<(), sqlx::Error> {
+        let target_row = sqlx::query("SELECT id FROM targets WHERE name = $1")
+            .bind(&w.target_name)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(target_id) = target_row.map(|r| r.get::<Uuid, _>("id")) else {
+            return Ok(());
+        };
+        let secret_hash = hex::encode(Sha256::digest(w.secret.as_bytes()));
+        sqlx::query(
+            r#"
+            INSERT INTO webhooks (
+                id, name, provider, repo_url, branch_pattern, target_id, target_name,
+                secret_hash, secret_plain, scratch_on_pr, enabled, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT (id) DO UPDATE SET
+                name = EXCLUDED.name,
+                branch_pattern = EXCLUDED.branch_pattern,
+                scratch_on_pr = EXCLUDED.scratch_on_pr,
+                enabled = EXCLUDED.enabled
+            "#,
+        )
+        .bind(w.id)
+        .bind(&w.name)
+        .bind(&w.provider)
+        .bind(&w.repo_url)
+        .bind(&w.branch_pattern)
+        .bind(target_id)
+        .bind(&w.target_name)
+        .bind(secret_hash)
+        .bind(&w.secret)
+        .bind(w.scratch_on_pr)
+        .bind(w.enabled)
+        .bind(w.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // ---- Hydration queries on startup ----
+
+    pub async fn load_profiles(&self) -> Result<Vec<ProfileDto>, sqlx::Error> {
+        let rows = sqlx::query("SELECT profile_yaml FROM distro_profiles ORDER BY id ASC")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let yaml: String = row.get("profile_yaml");
+            if let Ok(parsed) = parse_and_validate_profile(&yaml) {
+                out.push(ProfileDto::from_profile(yaml, parsed));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn load_tags(&self) -> Result<Vec<TagRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT t.id, t.name, t.distro_profile_id, t.locked, t.description,
+                   COALESCE(
+                       ARRAY(
+                           SELECT pt.name
+                           FROM tag_inheritances ti
+                           JOIN tags pt ON pt.id = ti.parent_tag_id
+                           WHERE ti.child_tag_id = t.id
+                           ORDER BY ti.priority ASC
+                       ),
+                       ARRAY[]::TEXT[]
+                   ) AS parent_tags
+            FROM tags t
+            ORDER BY t.created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TagRecord {
+                id: r.get("id"),
+                name: r.get("name"),
+                distro_profile_id: r.get("distro_profile_id"),
+                parent_tags: r.get("parent_tags"),
+                locked: r.get("locked"),
+                description: r.get("description"),
+            })
+            .collect())
+    }
+
+    pub async fn load_targets(&self) -> Result<Vec<TargetRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT tg.id, tg.name, tg.distro_profile_id, bt.name AS build_tag, dt.name AS dest_tag, tg.enabled_arches
+            FROM targets tg
+            JOIN tags bt ON bt.id = tg.build_tag_id
+            JOIN tags dt ON dt.id = tg.dest_tag_id
+            ORDER BY tg.created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TargetRecord {
+                id: r.get("id"),
+                name: r.get("name"),
+                distro_profile_id: r.get("distro_profile_id"),
+                build_tag: r.get("build_tag"),
+                dest_tag: r.get("dest_tag"),
+                enabled_arches: r.get("enabled_arches"),
+            })
+            .collect())
+    }
+
+    pub async fn load_packages(&self) -> Result<Vec<PackageRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, name, description, upstream_repo_url, default_ref, owner, created_at FROM packages ORDER BY name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| PackageRecord {
+                id: r.get("id"),
+                name: r.get("name"),
+                description: r.get("description"),
+                upstream_repo_url: r.get("upstream_repo_url"),
+                default_ref: r.get("default_ref"),
+                owner: r.get("owner"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn load_tag_packages(&self) -> Result<Vec<TagPackageRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT t.name AS tag_name, p.name AS package_name, tp.owner, tp.blocked, tp.added_at
+            FROM tag_packages tp
+            JOIN tags t ON t.id = tp.tag_id
+            JOIN packages p ON p.id = tp.package_id
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TagPackageRecord {
+                tag_name: r.get("tag_name"),
+                package_name: r.get("package_name"),
+                owner: r.get("owner"),
+                blocked: r.get("blocked"),
+                added_at: r.get("added_at"),
+            })
+            .collect())
+    }
+
+    pub async fn load_env_images(&self) -> Result<Vec<EnvImageRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT env_key, layer_kind, parent_env_key, distro_profile_id, arch,
+                   buildroot_mode, oci_ref, oci_digest, deps_json, size_bytes,
+                   hit_count, pinned, last_used_at, created_at
+            FROM env_images
+            ORDER BY last_used_at DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let lk: String = r.get("layer_kind");
+                let bm: String = r.get("buildroot_mode");
+                let deps_val: serde_json::Value = r.get("deps_json");
+                let deps: Vec<String> = serde_json::from_value(deps_val).unwrap_or_default();
+                EnvImageRecord {
+                    env_key: r.get("env_key"),
+                    layer_kind: if lk == "base" {
+                        EnvLayerKind::Base
+                    } else {
+                        EnvLayerKind::Buildroot
+                    },
+                    parent_env_key: r.get("parent_env_key"),
+                    distro_profile_id: r.get("distro_profile_id"),
+                    arch: r.get("arch"),
+                    buildroot_mode: if bm == "base-image" {
+                        BuildrootMode::BaseImage
+                    } else {
+                        BuildrootMode::RepoScratch
+                    },
+                    repo_snapshot_id: None,
+                    oci_ref: r.get("oci_ref"),
+                    oci_digest: r.get("oci_digest"),
+                    deps,
+                    size_bytes: r.get::<i64, _>("size_bytes").max(0) as u64,
+                    hit_count: r.get::<i64, _>("hit_count").max(0) as u64,
+                    pinned: r.get("pinned"),
+                    last_used_at: r.get("last_used_at"),
+                    created_at: r.get("created_at"),
+                }
+            })
+            .collect())
+    }
+
+    pub async fn load_builds(&self) -> Result<Vec<BuildRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT b.id, b.package_id, tg.name AS target_name, b.distro_profile_id,
+                   b.package_name, b.nvr, b.is_scratch, b.source_type, b.source_uri,
+                   b.source_ref, b.source_commit, b.arches, b.tags, b.state,
+                   b.env_key, b.env_cache_hit, b.base_cache_hit, b.error_summary,
+                   b.manifest_json, b.artifacts_json, b.repo_index_sha256,
+                   b.base_dockerfile, b.buildroot_dockerfile, b.created_by,
+                   b.created_at, b.finished_at
+            FROM builds b
+            JOIN targets tg ON tg.id = b.target_id
+            ORDER BY b.created_at DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let st: String = r.get("source_type");
+                let state_str: String = r.get("state");
+                let manifest_val: serde_json::Value = r.get("manifest_json");
+                let artifacts_val: serde_json::Value = r.get("artifacts_json");
+                let manifest: Option<BuildManifest> = serde_json::from_value(manifest_val).ok();
+                let artifacts: Vec<BuildArtifactDto> =
+                    serde_json::from_value(artifacts_val).unwrap_or_default();
+                BuildRecord {
+                    id: r.get("id"),
+                    package_id: r.get("package_id"),
+                    target_name: r.get("target_name"),
+                    distro_profile_id: r.get("distro_profile_id"),
+                    package_name: r.get("package_name"),
+                    nvr: r.get("nvr"),
+                    is_scratch: r.get("is_scratch"),
+                    source_type: parse_source_type(&st),
+                    source_uri: r.get("source_uri"),
+                    source_ref: r.get("source_ref"),
+                    source_commit: r.get("source_commit"),
+                    arches: r.get("arches"),
+                    tags: r.get("tags"),
+                    state: parse_build_state(&state_str),
+                    env_key: r.get("env_key"),
+                    env_cache_hit: r.get("env_cache_hit"),
+                    base_cache_hit: r.get("base_cache_hit"),
+                    error_summary: r.get("error_summary"),
+                    manifest,
+                    artifacts,
+                    repo_index_sha256: r.get("repo_index_sha256"),
+                    base_dockerfile: r.get("base_dockerfile"),
+                    buildroot_dockerfile: r.get("buildroot_dockerfile"),
+                    created_by: r.get("created_by"),
+                    created_at: r.get("created_at"),
+                    finished_at: r.get("finished_at"),
+                }
+            })
+            .collect())
+    }
+
+    pub async fn load_tasks(&self) -> Result<Vec<BuildTaskRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, build_id, arch, state, assigned_worker_id, lease_expires_at,
+                   error_message, extra_deps, created_at
+            FROM tasks
+            ORDER BY created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| BuildTaskRecord {
+                id: r.get("id"),
+                build_id: r.get("build_id"),
+                arch: r.get("arch"),
+                state: r.get("state"),
+                worker_id: r.get("assigned_worker_id"),
+                lease_expires_at: r.get("lease_expires_at"),
+                error_message: r.get("error_message"),
+                created_at: r.get("created_at"),
+                extra_deps: r.get("extra_deps"),
+            })
+            .collect())
+    }
+
+    pub async fn load_workers(&self) -> Result<Vec<WorkerRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, name, arch, runtime_kind, concurrency, active_tasks, status, last_heartbeat_at FROM workers",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| WorkerRecord {
+                id: r.get("id"),
+                name: r.get("name"),
+                arch: r.get("arch"),
+                runtime_kind: r.get("runtime_kind"),
+                concurrency: r.get::<i32, _>("concurrency").max(1) as u32,
+                active_tasks: r.get::<i32, _>("active_tasks").max(0) as u32,
+                status: r.get("status"),
+                last_heartbeat_at: r.get("last_heartbeat_at"),
+            })
+            .collect())
+    }
+
+    pub async fn load_webhooks(&self) -> Result<Vec<WebhookRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT w.id, w.name, w.provider, w.repo_url, w.branch_pattern,
+                   COALESCE(NULLIF(w.target_name, ''), tg.name) AS target_name,
+                   w.secret_plain, w.scratch_on_pr, w.enabled, w.created_at
+            FROM webhooks w
+            JOIN targets tg ON tg.id = w.target_id
+            ORDER BY w.created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| WebhookRecord {
+                id: r.get("id"),
+                name: r.get("name"),
+                provider: r.get("provider"),
+                repo_url: r.get("repo_url"),
+                branch_pattern: r.get("branch_pattern"),
+                target_name: r.get("target_name"),
+                secret: r.get("secret_plain"),
+                scratch_on_pr: r.get("scratch_on_pr"),
+                enabled: r.get("enabled"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn load_audit_logs(&self) -> Result<Vec<AuditLogEntry>, sqlx::Error> {
+        let rows = sqlx::query(
+            "SELECT id, actor, action, resource_type, resource_id, created_at FROM audit_logs ORDER BY id ASC LIMIT 500",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AuditLogEntry {
+                id: r.get::<i64, _>("id").max(0) as u64,
+                actor: r.get("actor"),
+                action: r.get("action"),
+                resource_type: r.get("resource_type"),
+                resource_id: r.get("resource_id"),
+                created_at: r.get::<DateTime<Utc>, _>("created_at"),
+            })
+            .collect())
+    }
+}
+
+fn parse_source_type(s: &str) -> SourceType {
+    match s {
+        "upload" => SourceType::Upload,
+        "webhook" => SourceType::Webhook,
+        "rebuild" => SourceType::Rebuild,
+        _ => SourceType::Git,
+    }
+}
+
+fn parse_build_state(s: &str) -> BuildState {
+    match s {
+        "preparing" => BuildState::Preparing,
+        "env_building" => BuildState::EnvBuilding,
+        "building" => BuildState::Building,
+        "signing" => BuildState::Signing,
+        "indexing" => BuildState::Indexing,
+        "succeeded" => BuildState::Succeeded,
+        "failed" => BuildState::Failed,
+        "canceled" => BuildState::Canceled,
+        _ => BuildState::Queued,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::state::{AppState, HubConfig};
+
+    #[tokio::test]
+    async fn postgres_full_entity_hydration_round_trip() {
+        let url = std::env::var("BUILDIT_DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://buildit:buildit_dev_password@127.0.0.1:5432/buildit".into()
+        });
+        let Ok(db) = Db::connect(&url).await else {
+            // Skip gracefully if no local PostgreSQL is running.
+            return;
+        };
+        assert!(db.ping().await);
+
+        let cfg = HubConfig {
+            registry: "127.0.0.1:5000".into(),
+            data_dir: std::env::temp_dir().join(format!("buildit-db-test-{}", Uuid::new_v4())),
+            dev_secrets_dir: PathBuf::from("../../.dev-secrets"),
+            rpm_signer_image: "buildit-signer:dev".into(),
+            apk_signer_image: "127.0.0.1:5000/buildit-env/alpine-3.24/aarch64:base-test".into(),
+            auth_required: false,
+            real_workers: true,
+            s3: None,
+        };
+        let state = AppState::bootstrap(PathBuf::from("../../profiles"), cfg, "bi_test".into(), Some(db.clone()));
+        state.hydrate_from_db().await;
+
+        let tags = db.load_tags().await.unwrap();
+        assert!(tags.iter().any(|t| t.name == "f44-stable"));
+        let targets = db.load_targets().await.unwrap();
+        assert!(targets.iter().any(|t| t.name == "f44-release"));
+        let pkgs = db.load_packages().await.unwrap();
+        assert!(pkgs.iter().any(|p| p.name == "samplepkg"));
     }
 }

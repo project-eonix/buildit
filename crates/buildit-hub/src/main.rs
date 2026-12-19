@@ -95,6 +95,7 @@ async fn main() -> Result<()> {
     };
     let state = AppState::bootstrap(profiles_dir, cfg, admin_token, db);
     state.ensure_storage_ready().await;
+    state.hydrate_from_db().await;
 
     let web_dist = PathBuf::from("web/dist");
     let mut app = build_router(state)
