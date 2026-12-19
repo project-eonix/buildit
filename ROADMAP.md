@@ -10,7 +10,7 @@ The project name is always lowercase **`buildit`**.
   `AGENTS.md`, `docs/`), Cargo workspace, SQLx migration,
   `docker/compose.dev.yaml`, dev key script, and Fedora 44 / Alpine 3.24 /
   custom YAML profiles
-- [ ] **Stage 2**: `buildit-core` and `buildit-distro` (deterministic
+- [x] **Stage 2**: `buildit-core` and `buildit-distro` (deterministic
   `env_key` / `base_env_key`, `AuthProvider` / `DistroDriver` /
   `ContainerRuntime` traits, profile validation, Dockerfile rendering, tests)
 - [ ] **Stage 3**: `buildit-runtime`, `buildit-storage`, and `buildit-worker`
