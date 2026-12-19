@@ -61,7 +61,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/env-images/gc", post(gc_env_images))
         // Keys & audit
         .route("/api/v1/keys", get(list_keys))
-        .route("/keys/{key_id}.pub", get(export_public_key))
+        .route("/keys/{key_file}", get(export_public_key))
         .route("/api/v1/audit", get(list_audit_logs))
         // Workers
         .route("/api/v1/workers", get(list_workers))
@@ -950,8 +950,9 @@ async fn list_keys(State(state): State<AppState>) -> Json<Vec<buildit_signer::Pu
 
 async fn export_public_key(
     State(state): State<AppState>,
-    Path(key_id): Path<String>,
+    Path(key_file): Path<String>,
 ) -> Result<Response, StatusCode> {
+    let key_id = key_file.strip_suffix(".pub").unwrap_or(&key_file);
     let key = state
         .keys
         .read()
@@ -1151,4 +1152,21 @@ async fn serve_repo_file(
 #[allow(dead_code)]
 struct ErrorResp {
     error: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn router_builds_without_route_syntax_panics() {
+        let state = AppState::bootstrap(
+            std::path::PathBuf::from("../../profiles"),
+            std::path::PathBuf::from("../../.dev-secrets"),
+            std::env::temp_dir().join("buildit-router-test"),
+            "localhost:5000".into(),
+            "bi_test_token".into(),
+        );
+        let _router = build_router(state);
+    }
 }

@@ -4,7 +4,7 @@ The project name is always lowercase **`buildit`**.
 
 ## Phases
 
-### Phase 1 - P0 Core Loop
+### Phase 1 - P0 Core Loop (Completed & Verified)
 - [x] Requirements alignment and architecture design
 - [x] **Stage 1**: Documentation baseline (`README.md`, `ROADMAP.md`, `TODO.md`,
   `AGENTS.md`, `docs/`), Cargo workspace, SQLx migration,
@@ -22,7 +22,7 @@ The project name is always lowercase **`buildit`**.
   `apk index`, tag promotion with real re-indexing)
 - [x] **Stage 5**: `buildit-web` (clean white-theme React UI with SSE logs and
   artifact downloads) and `buildit-cli`
-- [ ] **Stage 6**: Real E2E verification with Tsinghua TUNA mirrors and
+- [x] **Stage 6**: Real E2E verification with Tsinghua TUNA mirrors and
   a sample package across Alpine 3.24 and
   Fedora 44 (L2/L1 cache hits, offline builds, isolated RSA256/GPG signing,
   promotion re-indexing, strict HTTP package installs in clean containers)
