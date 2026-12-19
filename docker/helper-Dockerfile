@@ -1,0 +1,8 @@
+# Helper image for sandboxed Stage 0 dependency parsing (never holds secrets)
+FROM docker.io/library/alpine:3.24
+
+RUN sed -i 's#dl-cdn.alpinelinux.org#mirrors.tuna.tsinghua.edu.cn#g' /etc/apk/repositories \
+    && apk add --no-cache bash coreutils git tar gzip xz zstd findutils jq
+
+WORKDIR /workspace
+USER 65534:65534

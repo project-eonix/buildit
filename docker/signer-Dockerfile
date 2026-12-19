@@ -1,0 +1,11 @@
+# Isolated signer & repo indexer image (private keys mounted ONLY into buildit-signer)
+FROM quay.io/fedora/fedora:44
+
+RUN sed -e 's|^metalink=|#metalink=|g' \
+        -e 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https://mirrors.tuna.tsinghua.edu.cn/fedora|g' \
+        -i /etc/yum.repos.d/fedora.repo /etc/yum.repos.d/fedora-updates.repo \
+    && dnf5 install -y --setopt=install_weak_deps=False \
+        gnupg2 rpm-sign createrepo_c openssl coreutils findutils tar gzip \
+    && dnf5 clean all
+
+WORKDIR /signing

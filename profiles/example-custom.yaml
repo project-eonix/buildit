@@ -1,0 +1,35 @@
+# 自定义发行版示例模板：复制并修改字段即可通过 API / UI 导入，无需重编译 buildit。
+id: myos
+version: "1.0"
+family: custom
+display_name: "MyOS 1.0 (Example Custom Distro)"
+arches:
+  - x86_64
+  - aarch64
+buildroot:
+  # repo-scratch: 从下方 repositories 独立引导至 FROM scratch（需提供 bootstrap_image）
+  # base-image: 基于固定 sha256 digest 的基础镜像叠加依赖
+  mode: base-image
+  bootstrap_image: null
+  base_image_digests:
+    x86_64: "docker.io/library/alpine:3.24@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    aarch64: "docker.io/library/alpine:3.24@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  base_packages:
+    - build-base
+repositories:
+  - name: base
+    url_template: "https://repo.example.com/myos/{version}/{arch}/"
+    enabled: true
+source:
+  recipe_file: "BUILD.sh"
+  dep_extract_cmd: "cat BUILD.deps"
+build:
+  user: "builder"
+  cmd: "sh BUILD.sh"
+  artifact_globs:
+    - "out/**/*"
+  env:
+    LC_ALL: "C.UTF-8"
+repo:
+  index_cmd: "sha256sum * > SHA256SUMS"
+  sign_algo: "none"

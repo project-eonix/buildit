@@ -1,0 +1,47 @@
+id: fedora
+version: "44"
+family: rpm
+display_name: "Fedora 44"
+arches:
+  - x86_64
+  - aarch64
+buildroot:
+  mode: repo-scratch
+  bootstrap_image: "quay.io/fedora/fedora:44"
+  base_image_digests: {}
+  base_packages:
+    - fedora-release
+    - coreutils
+    - bash
+    - rpm-build
+    - rpmdevtools
+    - dnf5
+    - dnf5-plugins
+    - gcc
+    - make
+    - shadow-utils
+    - findutils
+    - tar
+    - gzip
+    - xz
+repositories:
+  - name: fedora
+    url_template: "https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/{version}/Everything/{arch}/os/"
+    enabled: true
+  - name: updates
+    url_template: "https://mirrors.tuna.tsinghua.edu.cn/fedora/updates/{version}/Everything/{arch}/"
+    enabled: true
+source:
+  recipe_file: "*.spec"
+  dep_extract_cmd: "rpmspec -q --buildrequires --srpm *.spec"
+build:
+  user: "mockbuild"
+  cmd: "rpmbuild --rebuild *.src.rpm"
+  artifact_globs:
+    - "RPMS/**/*.rpm"
+    - "SRPMS/**/*.rpm"
+  env:
+    LC_ALL: "C.UTF-8"
+repo:
+  index_cmd: "createrepo_c --update ."
+  sign_algo: "gpg-rpm"

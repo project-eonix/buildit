@@ -1,0 +1,38 @@
+id: alpine
+version: "3.24"
+family: apk
+display_name: "Alpine 3.24"
+arches:
+  - x86_64
+  - aarch64
+buildroot:
+  mode: repo-scratch
+  bootstrap_image: "docker.io/library/alpine:3.24"
+  base_image_digests: {}
+  base_packages:
+    - alpine-base
+    - abuild
+    - build-base
+    - apk-tools
+    - sudo
+    - coreutils
+repositories:
+  - name: main
+    url_template: "https://mirrors.tuna.tsinghua.edu.cn/alpine/v{version}/main"
+    enabled: true
+  - name: community
+    url_template: "https://mirrors.tuna.tsinghua.edu.cn/alpine/v{version}/community"
+    enabled: true
+source:
+  recipe_file: "APKBUILD"
+  dep_extract_cmd: "sh -c '. ./APKBUILD && printf \"%s\\n\" $makedepends $checkdepends'"
+build:
+  user: "builder"
+  cmd: "abuild -r -K"
+  artifact_globs:
+    - "packages/**/*.apk"
+  env:
+    LC_ALL: "C.UTF-8"
+repo:
+  index_cmd: "apk index -o APKINDEX.tar.gz *.apk"
+  sign_algo: "abuild-rsa"

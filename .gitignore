@@ -1,0 +1,20 @@
+# target / build artifacts
+/target
+**/node_modules
+/web/dist
+
+# dev secrets & signing private keys (NEVER commit)
+/.dev-secrets
+*.rsa
+*.gpg
+*.key
+*.pem
+!.dev-secrets/.gitkeep
+
+# env & local state
+.env
+.env.local
+.DS_Store
+*.log
+/tmp
+/.buildit-data

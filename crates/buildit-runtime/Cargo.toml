@@ -1,0 +1,12 @@
+[package]
+name = "buildit-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+buildit-core = { path = "../buildit-core" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
