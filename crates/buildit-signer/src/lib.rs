@@ -245,6 +245,11 @@ mkdir -p /tmp/gpghome && chmod 700 /tmp/gpghome
 cp -a /gpgkeys/. /tmp/gpghome/
 chmod -R go-rwx /tmp/gpghome
 export GNUPGHOME=/tmp/gpghome
+if ! gpg --list-secret-keys --with-colons | grep -q '^sec:'; then
+  for sec in /gpgkeys/*.sec.asc /gpgkeys/*.asc; do
+    [ -f "$sec" ] && gpg --batch --import "$sec" >/dev/null 2>&1 || true
+  done
+fi
 KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{print $10; exit}')
 find /repo -name '*.rpm' -exec rpmsign --define "_gpg_name $KEY_ID" --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback --passphrase ""' --addsign {} +
 createrepo_c /repo

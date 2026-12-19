@@ -1,5 +1,6 @@
 # Isolated signer & repo indexer image (private keys mounted ONLY into buildit-signer)
-FROM docker.io/library/fedora:44
+ARG BASE_IMAGE=docker.io/library/fedora:44
+FROM ${BASE_IMAGE}
 
 RUN sed -e 's|^metalink=|#metalink=|g' \
         -e 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https://mirrors.tuna.tsinghua.edu.cn/fedora|g' \

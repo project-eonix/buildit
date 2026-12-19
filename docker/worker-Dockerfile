@@ -1,19 +1,18 @@
-# syntax=docker/dockerfile:1.7
+ARG RUNTIME_BASE=fedora:44
 
-FROM rust:1.85-bookworm AS rust-builder
+FROM rust:1-bookworm AS rust-builder
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 RUN cargo build --release --bin buildit-worker
 
-FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    git \
-    make \
-    docker.io \
-    && rm -rf /var/lib/apt/lists/*
+FROM ${RUNTIME_BASE}
+RUN sed -e 's|^metalink=|#metalink=|g' \
+        -e 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https://mirrors.tuna.tsinghua.edu.cn/fedora|g' \
+        -i /etc/yum.repos.d/fedora.repo /etc/yum.repos.d/fedora-updates.repo \
+    && dnf5 install -y --setopt=install_weak_deps=False \
+        ca-certificates curl git make docker-cli docker-buildx \
+    && dnf5 clean all
 WORKDIR /var/lib/buildit-worker
 COPY --from=rust-builder /src/target/release/buildit-worker /usr/local/bin/buildit-worker
 ENV BUILDIT_HUB_URL=http://buildit-hub:8080 \

@@ -64,7 +64,7 @@ pub fn analyze_build_diagnostics(
     if joined.contains("network is unreachable") || joined.contains("temporary failure in name resolution") {
         issues.push("Offline build isolation triggered: package tried to access the network during Stage 2 (--network=none)".into());
     }
-    if joined.contains("abuild") && joined.contains("url") {
+    if (joined.contains("abuild") || joined.contains("apkbuild")) && joined.contains("url") {
         issues.push("APKBUILD recipe validation failed (e.g. missing url or invalid field)".into());
     }
     if joined.contains("no match for argument") || joined.contains("unable to select packages") {

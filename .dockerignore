@@ -1,0 +1,9 @@
+target/
+web/node_modules/
+web/dist/
+.git/
+.dev-secrets/
+.buildit-data/
+.buildit-worker-work/
+.buildit-worker-tmp/
+*.log
