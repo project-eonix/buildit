@@ -17,7 +17,8 @@ COPY migrations/ migrations/
 RUN --mount=type=cache,id=buildit-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=buildit-cargo-git,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,id=buildit-target-${TARGETARCH},target=/src/target,sharing=locked \
-    cargo build --release --bin buildit-hub \
+    cargo clean --release -p buildit-core -p buildit-distro -p buildit-storage -p buildit-runtime -p buildit-signer -p buildit-hub \
+    && cargo build --release --bin buildit-hub \
     && mkdir -p /out \
     && cp /src/target/release/buildit-hub /out/buildit-hub
 
