@@ -109,6 +109,15 @@ fn collect_key_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| name.starts_with('.'))
+        {
+            // Skip Kubernetes ConfigMap/Secret hidden directories (..data, ..timestamp)
+            // and other dotfiles so mounted keys are never discovered multiple times.
+            continue;
+        }
         if path.is_dir() {
             collect_key_files(&path, depth + 1, out);
         } else if path.is_file() {
@@ -126,6 +135,7 @@ pub fn discover_public_keys(public_keys_dir: &Path) -> Vec<PublicKeyMeta> {
     files.sort();
 
     let mut seen_ids = BTreeSet::new();
+    let mut seen_fingerprints = BTreeSet::new();
     let mut keys = Vec::new();
 
     for path in files {
@@ -191,6 +201,10 @@ pub fn discover_public_keys(public_keys_dir: &Path) -> Vec<PublicKeyMeta> {
         if pem.contains("PRIVATE KEY") {
             continue;
         }
+        let fp = hex::encode(Sha256::digest(pem.as_bytes()));
+        if !seen_fingerprints.insert((algo.as_str(), fp.clone())) {
+            continue;
+        }
         let id = if seen_ids.insert(base_id.clone()) {
             base_id
         } else {
@@ -198,7 +212,6 @@ pub fn discover_public_keys(public_keys_dir: &Path) -> Vec<PublicKeyMeta> {
             seen_ids.insert(suffixed.clone());
             suffixed
         };
-        let fp = hex::encode(Sha256::digest(pem.as_bytes()));
         keys.push(PublicKeyMeta {
             id,
             name,
@@ -327,7 +340,13 @@ pub async fn sign_and_index_apk_repo(
             "PRIVKEY=\"/keys/{}\"\nPUBKEY=\"${{PRIVKEY}}.pub\"",
             name.trim_start_matches('/')
         ),
-        None => r#"PRIVKEY=$(find /keys -maxdepth 1 -type f -name '*.rsa' | sort | head -n1)
+        None => r#"PRIVKEY=""
+for f in /keys/*.rsa; do
+  if [ -f "$f" ]; then
+    PRIVKEY="$f"
+    break
+  fi
+done
 if [ -z "$PRIVKEY" ]; then
   echo "no *.rsa private key found in /keys" >&2
   exit 1
@@ -644,6 +663,10 @@ mod tests {
         std::fs::write(dir.join("abuild/org-release.rsa.pub"), "PUBLIC RSA KEY").unwrap();
         std::fs::write(dir.join("gpg/corp-rpm.sec.asc"), "PRIVATE GPG").unwrap();
         std::fs::write(dir.join("gpg/corp-rpm.pub.asc"), "PUBLIC GPG KEY").unwrap();
+
+        // Simulate Kubernetes ConfigMap hidden ..data/ directory duplicate
+        std::fs::create_dir_all(dir.join("..data")).unwrap();
+        std::fs::write(dir.join("..data/org-release.rsa.pub"), "PUBLIC RSA KEY").unwrap();
 
         let keys = discover_public_keys(&dir);
         assert_eq!(keys.len(), 2);
