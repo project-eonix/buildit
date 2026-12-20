@@ -149,6 +149,7 @@ mod tests {
                     ..Default::default()
                 },
                 runtime: buildit_core::RuntimeConfig::default(),
+                internal_repo_base_url: "http://host.docker.internal:8080".into(),
                 auth_required: false,
                 real_workers: true,
                 s3: None,

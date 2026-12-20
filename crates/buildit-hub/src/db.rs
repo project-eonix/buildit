@@ -4,7 +4,8 @@
 
 use buildit_core::{
     BuildManifest, BuildState, BuildrootMode, CompileCacheMode, DistroProfile, EnvImageRecord,
-    EnvLayerKind, SourceType,
+    EnvLayerKind, ExternalRepoDigest, InstalledPackage, InternalRepoDef, RepoSnapshotRecord,
+    SourceType,
 };
 use buildit_distro::parse_and_validate_profile;
 use chrono::{DateTime, Utc};
@@ -27,6 +28,8 @@ use crate::state::{
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../../../migrations/0002_packages.sql");
 const MIGRATION_0003: &str = include_str!("../../../migrations/0003_p1_p2.sql");
+const MIGRATION_0004: &str =
+    include_str!("../../../migrations/0004_repo_snapshots_and_inventory.sql");
 
 #[derive(Clone)]
 pub struct Db {
@@ -50,6 +53,7 @@ impl Db {
             ("0001_init.sql", MIGRATION_0001),
             ("0002_packages.sql", MIGRATION_0002),
             ("0003_p1_p2.sql", MIGRATION_0003),
+            ("0004_repo_snapshots_and_inventory.sql", MIGRATION_0004),
         ] {
             if let Err(e) = sqlx::raw_sql(sql).execute(&self.pool).await {
                 warn!(migration = name, error = %e, "migration execution returned error");
@@ -311,6 +315,8 @@ impl Db {
 
     pub async fn upsert_env_image(&self, img: &EnvImageRecord) -> Result<(), sqlx::Error> {
         let deps_json = serde_json::to_value(&img.deps).unwrap_or_else(|_| serde_json::json!([]));
+        let installed_json = serde_json::to_value(&img.installed_packages)
+            .unwrap_or_else(|_| serde_json::json!([]));
         let layer_kind = match img.layer_kind {
             EnvLayerKind::Base => "base",
             EnvLayerKind::Buildroot => "buildroot",
@@ -319,12 +325,18 @@ impl Db {
             r#"
             INSERT INTO env_images (
                 env_key, layer_kind, parent_env_key, distro_profile_id, arch,
-                buildroot_mode, oci_ref, oci_digest, deps_json, size_bytes,
-                hit_count, pinned, last_used_at, created_at
+                buildroot_mode, repo_snapshot_id, oci_ref, oci_digest, deps_json,
+                installed_packages_json, size_bytes, hit_count, pinned, last_used_at, created_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
             ON CONFLICT (env_key) DO UPDATE SET
+                repo_snapshot_id = COALESCE(EXCLUDED.repo_snapshot_id, env_images.repo_snapshot_id),
                 oci_digest = COALESCE(EXCLUDED.oci_digest, env_images.oci_digest),
+                installed_packages_json = CASE
+                    WHEN jsonb_array_length(EXCLUDED.installed_packages_json) > 0
+                    THEN EXCLUDED.installed_packages_json
+                    ELSE env_images.installed_packages_json
+                END,
                 size_bytes = CASE WHEN EXCLUDED.size_bytes > 0 THEN EXCLUDED.size_bytes ELSE env_images.size_bytes END,
                 hit_count = EXCLUDED.hit_count,
                 pinned = EXCLUDED.pinned,
@@ -337,9 +349,11 @@ impl Db {
         .bind(&img.distro_profile_id)
         .bind(&img.arch)
         .bind(img.buildroot_mode.as_str())
+        .bind(&img.repo_snapshot_id)
         .bind(&img.oci_ref)
         .bind(&img.oci_digest)
         .bind(deps_json)
+        .bind(installed_json)
         .bind(img.size_bytes as i64)
         .bind(img.hit_count as i64)
         .bind(img.pinned)
@@ -347,15 +361,111 @@ impl Db {
         .bind(img.created_at)
         .execute(&self.pool)
         .await?;
+
+        if !img.installed_packages.is_empty() {
+            sqlx::query("DELETE FROM env_image_packages WHERE env_key = $1")
+                .bind(&img.env_key)
+                .execute(&self.pool)
+                .await?;
+            for pkg in &img.installed_packages {
+                sqlx::query(
+                    r#"
+                    INSERT INTO env_image_packages (
+                        env_key, name, epoch, version, release, arch, checksum, source
+                    )
+                    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+                    ON CONFLICT (env_key, name, epoch, version, release, arch) DO UPDATE SET
+                        checksum = EXCLUDED.checksum,
+                        source = EXCLUDED.source
+                    "#,
+                )
+                .bind(&img.env_key)
+                .bind(&pkg.name)
+                .bind(pkg.epoch.as_deref().unwrap_or(""))
+                .bind(&pkg.version)
+                .bind(pkg.release.as_deref().unwrap_or(""))
+                .bind(pkg.arch.as_deref().unwrap_or(""))
+                .bind(pkg.checksum.as_deref().unwrap_or(""))
+                .bind(pkg.source.as_str())
+                .execute(&self.pool)
+                .await?;
+            }
+        }
         Ok(())
     }
 
     pub async fn delete_env_image(&self, env_key: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM env_image_packages WHERE env_key = $1")
+            .bind(env_key)
+            .execute(&self.pool)
+            .await?;
         sqlx::query("DELETE FROM env_images WHERE env_key = $1")
             .bind(env_key)
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn upsert_repo_snapshot(&self, snap: &RepoSnapshotRecord) -> Result<(), sqlx::Error> {
+        let ext_json =
+            serde_json::to_value(&snap.external_repos).unwrap_or_else(|_| serde_json::json!([]));
+        let int_json =
+            serde_json::to_value(&snap.internal_repos).unwrap_or_else(|_| serde_json::json!([]));
+        sqlx::query(
+            r#"
+            INSERT INTO repo_snapshots (
+                id, base_snapshot_id, distro_profile_id, tag_name, arch,
+                external_repos_json, internal_repos_json, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (id) DO NOTHING
+            "#,
+        )
+        .bind(&snap.id)
+        .bind(&snap.base_snapshot_id)
+        .bind(&snap.distro_profile_id)
+        .bind(&snap.tag_name)
+        .bind(&snap.arch)
+        .bind(ext_json)
+        .bind(int_json)
+        .bind(snap.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_repo_snapshots(&self) -> Result<Vec<RepoSnapshotRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, base_snapshot_id, distro_profile_id, tag_name, arch,
+                   external_repos_json, internal_repos_json, created_at
+            FROM repo_snapshots
+            ORDER BY created_at DESC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let ext_val: serde_json::Value = r.get("external_repos_json");
+                let int_val: serde_json::Value = r.get("internal_repos_json");
+                let external_repos: Vec<ExternalRepoDigest> =
+                    serde_json::from_value(ext_val).unwrap_or_default();
+                let internal_repos: Vec<InternalRepoDef> =
+                    serde_json::from_value(int_val).unwrap_or_default();
+                RepoSnapshotRecord {
+                    id: r.get("id"),
+                    base_snapshot_id: r.get("base_snapshot_id"),
+                    distro_profile_id: r.get("distro_profile_id"),
+                    tag_name: r.get("tag_name"),
+                    arch: r.get("arch"),
+                    external_repos,
+                    internal_repos,
+                    created_at: r.get("created_at"),
+                }
+            })
+            .collect())
     }
 
     pub async fn upsert_build(&self, b: &BuildRecord) -> Result<(), sqlx::Error> {
@@ -643,8 +753,8 @@ impl Db {
         let rows = sqlx::query(
             r#"
             SELECT env_key, layer_kind, parent_env_key, distro_profile_id, arch,
-                   buildroot_mode, oci_ref, oci_digest, deps_json, size_bytes,
-                   hit_count, pinned, last_used_at, created_at
+                   buildroot_mode, repo_snapshot_id, oci_ref, oci_digest, deps_json,
+                   installed_packages_json, size_bytes, hit_count, pinned, last_used_at, created_at
             FROM env_images
             ORDER BY last_used_at DESC
             "#,
@@ -658,6 +768,9 @@ impl Db {
                 let bm: String = r.get("buildroot_mode");
                 let deps_val: serde_json::Value = r.get("deps_json");
                 let deps: Vec<String> = serde_json::from_value(deps_val).unwrap_or_default();
+                let inst_val: serde_json::Value = r.get("installed_packages_json");
+                let installed_packages: Vec<InstalledPackage> =
+                    serde_json::from_value(inst_val).unwrap_or_default();
                 EnvImageRecord {
                     env_key: r.get("env_key"),
                     layer_kind: if lk == "base" {
@@ -673,11 +786,11 @@ impl Db {
                     } else {
                         BuildrootMode::RepoScratch
                     },
-                    repo_snapshot_id: None,
+                    repo_snapshot_id: r.get("repo_snapshot_id"),
                     oci_ref: r.get("oci_ref"),
                     oci_digest: r.get("oci_digest"),
                     deps,
-                    installed_packages: Vec::new(),
+                    installed_packages,
                     size_bytes: r.get::<i64, _>("size_bytes").max(0) as u64,
                     hit_count: r.get::<i64, _>("hit_count").max(0) as u64,
                     pinned: r.get("pinned"),
@@ -1115,6 +1228,7 @@ mod tests {
                 ..Default::default()
             },
             runtime: buildit_core::RuntimeConfig::default(),
+            internal_repo_base_url: "http://host.docker.internal:8080".into(),
             auth_required: false,
             real_workers: true,
             s3: None,

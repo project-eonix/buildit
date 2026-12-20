@@ -4,6 +4,7 @@ mod db;
 mod diagnostics;
 mod observability;
 mod orchestration;
+mod repo_snapshot;
 mod repro;
 mod state;
 mod supply_chain;
@@ -63,6 +64,13 @@ async fn main() -> Result<()> {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "bi_dev_admin_token".into());
+    let bind_port = file_cfg.bind.rsplit(':').next().unwrap_or("8080");
+    let internal_repo_base_url = file_cfg
+        .internal_repo_base_url
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("http://host.docker.internal:{bind_port}"));
+    let repo_probe_interval_secs = file_cfg.repo_probe_interval_secs;
 
     let db = if let Ok(url) = std::env::var("BUILDIT_DATABASE_URL")
         && !url.is_empty()
@@ -128,6 +136,7 @@ async fn main() -> Result<()> {
         data_dir: file_cfg.data_dir.clone(),
         signer: file_cfg.signer.clone(),
         runtime: file_cfg.runtime.clone(),
+        internal_repo_base_url,
         auth_required: file_cfg.auth_required,
         real_workers: file_cfg.real_workers,
         s3,
@@ -137,6 +146,7 @@ async fn main() -> Result<()> {
     let state = AppState::bootstrap(file_cfg.profiles_dir.clone(), cfg, admin_token, db);
     state.ensure_storage_ready().await;
     state.hydrate_from_db().await;
+    repo_snapshot::spawn_repo_snapshot_prober(state.clone(), repo_probe_interval_secs);
 
     let web_dist = PathBuf::from("web/dist");
     let mut app = build_router(state)

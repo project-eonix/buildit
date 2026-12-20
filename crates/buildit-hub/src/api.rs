@@ -89,6 +89,10 @@ pub fn build_router(state: AppState) -> Router {
         // First-class packages
         .route("/api/v1/packages", get(list_packages).post(create_package))
         .route("/api/v1/packages/{name}", get(get_package))
+        .route(
+            "/api/v1/packages/{name}/impacted-builds",
+            get(list_impacted_builds),
+        )
         // Builds & logs
         .route("/api/v1/builds", get(list_builds).post(submit_build))
         .route("/api/v1/builds/upload", post(upload_build))
@@ -105,8 +109,14 @@ pub fn build_router(state: AppState) -> Router {
             get(list_build_repro_reports),
         )
         .route("/api/v1/builds/{id}/diagnostics", get(get_build_diagnostics))
-        // Env cache
+        // Env cache & repository snapshots
+        .route("/api/v1/repo-snapshots", get(list_repo_snapshots))
+        .route("/api/v1/repo-snapshots/refresh", post(refresh_repo_snapshots))
         .route("/api/v1/env-images", get(list_env_images))
+        .route(
+            "/api/v1/env-images/{env_key}/packages",
+            get(list_env_image_packages),
+        )
         .route("/api/v1/env-images/{env_key}/pin", post(toggle_pin_env_image))
         .route("/api/v1/env-images/warm", post(warm_env_images))
         .route("/api/v1/env-images/gc", post(gc_env_images))
@@ -1647,13 +1657,30 @@ async fn warm_env_images(
             continue;
         }
         let driver = driver_for_family(pdto.profile.family);
-        let snap = format!("snap-{}-0001", pdto.id);
+        let default_build_tag = state
+            .targets
+            .read()
+            .await
+            .iter()
+            .find(|t| t.distro_profile_id == pdto.id)
+            .map(|t| t.build_tag.clone())
+            .unwrap_or_else(|| format!("{}-build", pdto.id));
         for arch in &pdto.arches {
             if let Some(ref filter_arch) = req.arch
                 && arch != filter_arch
             {
                 continue;
             }
+            let snap_rec = crate::repo_snapshot::resolve_or_refresh_snapshot(
+                &state,
+                &pdto.profile,
+                &default_build_tag,
+                arch,
+                false,
+                false,
+            )
+            .await;
+            let snap = snap_rec.base_snapshot_id.clone();
             let base_spec =
                 BaseEnvCacheSpec::from_profile(&pdto.profile, arch, &snap, driver.driver_version());
             let base_key = base_spec.compute_key();
@@ -1867,13 +1894,50 @@ async fn lease_task(
         let _ = db.upsert_build(&build).await;
     }
 
-    let profile_yaml = state
+    let pdto = state
         .profiles
         .read()
         .await
         .iter()
         .find(|p| p.id == build.distro_profile_id)
-        .map(|p| p.raw_yaml.clone())
+        .cloned();
+    let profile_yaml = pdto.as_ref().map(|p| p.raw_yaml.clone()).unwrap_or_default();
+
+    let build_tag = state
+        .targets
+        .read()
+        .await
+        .iter()
+        .find(|t| t.name == build.target_name)
+        .map(|t| t.build_tag.clone())
+        .unwrap_or_else(|| format!("{}-build", build.distro_profile_id));
+
+    let snapshot = if let Some(p) = &pdto {
+        Some(
+            crate::repo_snapshot::resolve_or_refresh_snapshot(
+                &state,
+                &p.profile,
+                &build_tag,
+                &leased.arch,
+                false,
+                false,
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let base_repo_snapshot_id = snapshot
+        .as_ref()
+        .map(|s| s.base_snapshot_id.clone())
+        .unwrap_or_else(|| format!("base-snap-{}-0001", build.distro_profile_id));
+    let repo_snapshot_id = snapshot
+        .as_ref()
+        .map(|s| s.id.clone())
+        .unwrap_or_else(|| format!("snap-{}-0001", build.distro_profile_id));
+    let internal_repos = snapshot
+        .as_ref()
+        .map(|s| s.internal_repos.clone())
         .unwrap_or_default();
 
     let mut workers = state.workers.write().await;
@@ -1887,7 +1951,9 @@ async fn lease_task(
         "package_name": build.package_name,
         "nvr": build.nvr,
         "arch": leased.arch,
-        "repo_snapshot_id": format!("snap-{}-0001", build.distro_profile_id),
+        "base_repo_snapshot_id": base_repo_snapshot_id,
+        "repo_snapshot_id": repo_snapshot_id,
+        "internal_repos": internal_repos,
         "source_uri": build.source_uri,
         "source_ref": build.source_ref,
         "profile_yaml": profile_yaml,
@@ -2052,7 +2118,7 @@ async fn complete_task(
         }
     }
 
-    let manifest = req.manifest;
+    let mut manifest = req.manifest;
     let build_snap = {
         let mut builds = state.builds.write().await;
         let b = builds
@@ -2082,15 +2148,22 @@ async fn complete_task(
         .cloned();
     if let Some(pdto) = &profile_dto {
         let driver = driver_for_family(pdto.profile.family);
+        let base_snap_id = if manifest.base_repo_snapshot_id.is_empty() {
+            manifest.repo_snapshot_id.clone()
+        } else {
+            manifest.base_repo_snapshot_id.clone()
+        };
         let base_spec = BaseEnvCacheSpec::from_profile(
             &pdto.profile,
             &manifest.arch,
-            &manifest.repo_snapshot_id,
+            &base_snap_id,
             driver.driver_version(),
         );
-        let env_spec = EnvCacheSpec::from_base_and_deps(
+        let env_spec = EnvCacheSpec::from_base_deps_and_repos(
             &base_spec,
+            &manifest.repo_snapshot_id,
             &manifest.resolved_build_deps,
+            manifest.internal_repos.clone(),
             Default::default(),
         );
         let base_ref = format_oci_ref(
@@ -2104,6 +2177,26 @@ async fn complete_task(
             .render_buildroot_dockerfile(&base_ref, &env_spec, &pdto.profile)
             .ok();
 
+        let internal_pkg_names = {
+            let targets = state.targets.read().await;
+            let build_tag = targets
+                .iter()
+                .find(|t| t.name == build_snap.target_name)
+                .map(|t| t.build_tag.clone())
+                .unwrap_or_default();
+            drop(targets);
+            let tags = state.tags.read().await;
+            let chain = crate::repo_snapshot::resolve_tag_chain(&tags, &build_tag);
+            drop(tags);
+            let builds = state.builds.read().await;
+            crate::repo_snapshot::tag_internal_package_names(&builds, &chain)
+        };
+        for pkg in &mut manifest.installed_packages {
+            if internal_pkg_names.contains(&pkg.name) {
+                pkg.source = buildit_core::InstalledPackageSource::Internal;
+            }
+        }
+
         let mut envs = state.env_images.write().await;
         if let Some(base_img) = envs.iter_mut().find(|e| e.env_key == manifest.base_env_key) {
             if manifest.base_cache_hit {
@@ -2114,6 +2207,12 @@ async fn complete_task(
             {
                 base_img.size_bytes = sz;
             }
+            if !manifest.base_installed_packages.is_empty() {
+                base_img.installed_packages = manifest.base_installed_packages.clone();
+            } else if !base_img.installed_packages.is_empty() {
+                manifest.base_installed_packages = base_img.installed_packages.clone();
+            }
+            base_img.repo_snapshot_id = Some(base_snap_id.clone());
             base_img.last_used_at = Utc::now();
         } else {
             envs.push(EnvImageRecord {
@@ -2123,7 +2222,7 @@ async fn complete_task(
                 distro_profile_id: pdto.id.clone(),
                 arch: manifest.arch.clone(),
                 buildroot_mode: manifest.buildroot_mode,
-                repo_snapshot_id: Some(manifest.repo_snapshot_id.clone()),
+                repo_snapshot_id: Some(base_snap_id.clone()),
                 oci_ref: base_ref,
                 oci_digest: None,
                 deps: pdto.profile.buildroot.base_packages.clone(),
@@ -2144,6 +2243,12 @@ async fn complete_task(
             {
                 buildroot_img.size_bytes = sz;
             }
+            if !manifest.installed_packages.is_empty() {
+                buildroot_img.installed_packages = manifest.installed_packages.clone();
+            } else if !buildroot_img.installed_packages.is_empty() {
+                manifest.installed_packages = buildroot_img.installed_packages.clone();
+            }
+            buildroot_img.repo_snapshot_id = Some(manifest.repo_snapshot_id.clone());
             buildroot_img.last_used_at = Utc::now();
         } else {
             envs.push(EnvImageRecord {
@@ -2179,6 +2284,7 @@ async fn complete_task(
 
         let mut builds = state.builds.write().await;
         if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+            b.manifest = Some(manifest.clone());
             b.base_dockerfile = base_df;
             b.buildroot_dockerfile = buildroot_df;
         }
@@ -2238,6 +2344,7 @@ async fn complete_task(
                         ),
                     )
                     .await;
+                let dest_tag_for_snap = dest_tag.clone();
                 let mut builds = state.builds.write().await;
                 if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
                     b.state = BuildState::Succeeded;
@@ -2248,6 +2355,18 @@ async fn complete_task(
                     }
                     b.finished_at = Some(Utc::now());
                 }
+                drop(builds);
+                // Refresh internal repo snapshot for the destination tag so downstream
+                // builds (including Chain Build nodes) immediately observe the new index.
+                let _ = crate::repo_snapshot::resolve_or_refresh_snapshot(
+                    &state,
+                    &pdto.profile,
+                    &dest_tag_for_snap,
+                    &manifest.arch,
+                    false,
+                    false,
+                )
+                .await;
             }
             Err(e) => {
                 error!(build_id = %build_id, error = %e, "isolated sign/index failed");
@@ -3550,6 +3669,238 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
 }
 
 #[derive(Serialize)]
+#[derive(Deserialize, Default)]
+struct RepoSnapshotQuery {
+    distro: Option<String>,
+    arch: Option<String>,
+    tag: Option<String>,
+}
+
+async fn list_repo_snapshots(
+    State(state): State<AppState>,
+    Query(q): Query<RepoSnapshotQuery>,
+) -> Json<serde_json::Value> {
+    let snaps = state.repo_snapshots.read().await;
+    let filtered: Vec<_> = snaps
+        .iter()
+        .filter(|s| q.distro.as_ref().is_none_or(|d| &s.distro_profile_id == d))
+        .filter(|s| q.arch.as_ref().is_none_or(|a| &s.arch == a))
+        .filter(|s| q.tag.as_ref().is_none_or(|t| &s.tag_name == t))
+        .cloned()
+        .collect();
+    Json(json!({ "snapshots": filtered }))
+}
+
+#[derive(Deserialize, Default)]
+struct RefreshRepoSnapshotReq {
+    distro_profile_id: Option<String>,
+    tag_name: Option<String>,
+    arch: Option<String>,
+    #[serde(default)]
+    force_pinned: bool,
+}
+
+async fn refresh_repo_snapshots(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Option<Json<RefreshRepoSnapshotReq>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let profiles = state.profiles.read().await.clone();
+    let targets = state.targets.read().await.clone();
+    let mut refreshed = Vec::new();
+
+    for pdto in &profiles {
+        if let Some(ref filter_distro) = req.distro_profile_id
+            && &pdto.id != filter_distro
+        {
+            continue;
+        }
+        let tag_name = req.tag_name.clone().unwrap_or_else(|| {
+            targets
+                .iter()
+                .find(|t| t.distro_profile_id == pdto.id)
+                .map(|t| t.build_tag.clone())
+                .unwrap_or_else(|| format!("{}-build", pdto.id))
+        });
+        for arch in &pdto.arches {
+            if let Some(ref filter_arch) = req.arch
+                && arch != filter_arch
+            {
+                continue;
+            }
+            let snap = crate::repo_snapshot::resolve_or_refresh_snapshot(
+                &state,
+                &pdto.profile,
+                &tag_name,
+                arch,
+                true,
+                req.force_pinned,
+            )
+            .await;
+            refreshed.push(snap);
+        }
+    }
+    state
+        .record_audit(
+            &p.subject,
+            "refresh_repo_snapshots",
+            "repo_snapshot",
+            &format!("count={}", refreshed.len()),
+        )
+        .await;
+    Ok(Json(json!({
+        "refreshed": refreshed.len(),
+        "lazy_base_build": true,
+        "snapshots": refreshed,
+    })))
+}
+
+async fn list_env_image_packages(
+    State(state): State<AppState>,
+    Path(env_key): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let envs = state.env_images.read().await;
+    let Some(img) = envs.iter().find(|e| e.env_key == env_key) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("env image '{env_key}' not found") })),
+        ));
+    };
+    Ok(Json(json!({
+        "env_key": img.env_key,
+        "layer_kind": img.layer_kind,
+        "distro_profile_id": img.distro_profile_id,
+        "arch": img.arch,
+        "repo_snapshot_id": img.repo_snapshot_id,
+        "count": img.installed_packages.len(),
+        "installed_packages": img.installed_packages,
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct ImpactedBuildsQuery {
+    version: Option<String>,
+    release: Option<String>,
+    arch: Option<String>,
+}
+
+async fn list_impacted_builds(
+    State(state): State<AppState>,
+    Path(pkg_name): Path<String>,
+    Query(q): Query<ImpactedBuildsQuery>,
+) -> Json<serde_json::Value> {
+    let envs = state.env_images.read().await.clone();
+    let builds = state.builds.read().await.clone();
+
+    let mut matched_env_keys: std::collections::HashMap<
+        String,
+        (EnvLayerKind, Vec<buildit_core::InstalledPackage>),
+    > = std::collections::HashMap::new();
+    for env in &envs {
+        let hits: Vec<_> = env
+            .installed_packages
+            .iter()
+            .filter(|p| p.name == pkg_name)
+            .filter(|p| q.version.as_ref().is_none_or(|v| &p.version == v))
+            .filter(|p| {
+                q.release
+                    .as_ref()
+                    .is_none_or(|r| p.release.as_deref() == Some(r.as_str()))
+            })
+            .filter(|p| {
+                q.arch
+                    .as_ref()
+                    .is_none_or(|a| p.arch.as_deref() == Some(a.as_str()))
+            })
+            .cloned()
+            .collect();
+        if !hits.is_empty() {
+            matched_env_keys.insert(env.env_key.clone(), (env.layer_kind, hits));
+        }
+    }
+
+    let mut impacted = Vec::new();
+    for b in &builds {
+        let mut matched_pkgs: Vec<buildit_core::InstalledPackage> = Vec::new();
+        let mut matched_layers: Vec<&'static str> = Vec::new();
+
+        if let Some(m) = &b.manifest {
+            if let Some((lk, pkgs)) = matched_env_keys.get(&m.env_key) {
+                matched_pkgs.extend(pkgs.clone());
+                matched_layers.push(match lk {
+                    EnvLayerKind::Base => "base",
+                    EnvLayerKind::Buildroot => "buildroot",
+                });
+            }
+            if let Some((lk, pkgs)) = matched_env_keys.get(&m.base_env_key) {
+                for p in pkgs {
+                    if !matched_pkgs.contains(p) {
+                        matched_pkgs.push(p.clone());
+                    }
+                }
+                let layer = match lk {
+                    EnvLayerKind::Base => "base",
+                    EnvLayerKind::Buildroot => "buildroot",
+                };
+                if !matched_layers.contains(&layer) {
+                    matched_layers.push(layer);
+                }
+            }
+            if matched_pkgs.is_empty() {
+                for p in m
+                    .installed_packages
+                    .iter()
+                    .chain(m.base_installed_packages.iter())
+                {
+                    if p.name == pkg_name
+                        && q.version.as_ref().is_none_or(|v| &p.version == v)
+                        && q.release
+                            .as_ref()
+                            .is_none_or(|r| p.release.as_deref() == Some(r.as_str()))
+                        && q.arch
+                            .as_ref()
+                            .is_none_or(|a| p.arch.as_deref() == Some(a.as_str()))
+                        && !matched_pkgs.contains(p)
+                    {
+                        matched_pkgs.push(p.clone());
+                    }
+                }
+                if !matched_pkgs.is_empty() {
+                    matched_layers.push("manifest");
+                }
+            }
+        }
+
+        if !matched_pkgs.is_empty() {
+            impacted.push(json!({
+                "build_id": b.id,
+                "package_name": b.package_name,
+                "nvr": b.nvr,
+                "distro_profile_id": b.distro_profile_id,
+                "target_name": b.target_name,
+                "state": b.state,
+                "env_key": b.env_key,
+                "matched_layers": matched_layers,
+                "matched_packages": matched_pkgs,
+                "created_at": b.created_at,
+            }));
+        }
+    }
+
+    Json(json!({
+        "query": {
+            "package": pkg_name,
+            "version": q.version,
+            "release": q.release,
+            "arch": q.arch,
+        },
+        "count": impacted.len(),
+        "impacted_builds": impacted,
+    }))
+}
+
 #[allow(dead_code)]
 struct ErrorResp {
     error: String,
@@ -3572,6 +3923,7 @@ mod tests {
                     ..Default::default()
                 },
                 runtime: buildit_core::RuntimeConfig::default(),
+                internal_repo_base_url: "http://host.docker.internal:8080".into(),
                 auth_required,
                 real_workers: true,
                 s3: None,
@@ -3601,5 +3953,119 @@ mod tests {
         );
         let p = require_principal(&state, &good).await.unwrap();
         assert!(p.has_role(Role::Admin));
+    }
+
+    #[tokio::test]
+    async fn impacted_builds_reverse_lookup_matches_installed_package_version() {
+        let state = test_state(false);
+        let now = Utc::now();
+        let build_id = Uuid::new_v4();
+        let pkg = buildit_core::InstalledPackage {
+            name: "openssl-libs".into(),
+            epoch: Some("1".into()),
+            version: "3.2.1".into(),
+            release: Some("2.fc44".into()),
+            arch: Some("x86_64".into()),
+            checksum: Some("sha256:abcd".into()),
+            source: buildit_core::InstalledPackageSource::External,
+        };
+        state.env_images.write().await.push(EnvImageRecord {
+            env_key: "br-key-1".into(),
+            layer_kind: EnvLayerKind::Buildroot,
+            parent_env_key: Some("base-key-1".into()),
+            distro_profile_id: "fedora-44".into(),
+            arch: "x86_64".into(),
+            buildroot_mode: buildit_core::BuildrootMode::RepoScratch,
+            repo_snapshot_id: Some("snap-1".into()),
+            oci_ref: "127.0.0.1:5000/buildit-env/fedora-44/x86_64:br-key-1".into(),
+            oci_digest: Some("sha256:deadbeef".into()),
+            deps: vec!["openssl-devel".into()],
+            installed_packages: vec![pkg.clone()],
+            size_bytes: 1000,
+            hit_count: 1,
+            pinned: false,
+            last_used_at: now,
+            created_at: now,
+        });
+        state.builds.write().await.push(BuildRecord {
+            id: build_id,
+            target_name: "f44-release".into(),
+            distro_profile_id: "fedora-44".into(),
+            package_id: None,
+            package_name: "samplepkg".into(),
+            nvr: "samplepkg-0.1.0-1.fc44".into(),
+            is_scratch: false,
+            source_type: SourceType::Git,
+            source_uri: "https://git.example.com/org/samplepkg".into(),
+            source_ref: "main".into(),
+            source_commit: None,
+            arches: vec!["x86_64".into()],
+            tags: vec!["f44-candidate".into()],
+            state: BuildState::Succeeded,
+            env_key: Some("br-key-1".into()),
+            env_cache_hit: Some(false),
+            base_cache_hit: Some(false),
+            error_summary: None,
+            manifest: Some(BuildManifest {
+                schema_version: ENV_KEY_SCHEMA_VERSION,
+                distro_profile_id: "fedora-44".into(),
+                arch: "x86_64".into(),
+                buildroot_mode: buildit_core::BuildrootMode::RepoScratch,
+                base_env_key: "base-key-1".into(),
+                env_key: "br-key-1".into(),
+                env_image_ref: "127.0.0.1:5000/buildit-env/fedora-44/x86_64:br-key-1".into(),
+                env_image_digest: Some("sha256:deadbeef".into()),
+                base_image_size_bytes: Some(500),
+                env_image_size_bytes: Some(1000),
+                env_cache_hit: false,
+                base_cache_hit: false,
+                base_repo_snapshot_id: "base-snap-1".into(),
+                repo_snapshot_id: "snap-1".into(),
+                internal_repos: vec![],
+                source_uri: "https://git.example.com/org/samplepkg".into(),
+                source_ref: "main".into(),
+                source_commit: None,
+                source_sha256: None,
+                resolved_build_deps: vec!["openssl-devel".into()],
+                base_installed_packages: vec![],
+                installed_packages: vec![pkg],
+                network_isolated: true,
+                compile_cache_mode: CompileCacheMode::Strict,
+                built_at: now,
+            }),
+            artifacts: vec![],
+            repo_index_sha256: None,
+            base_dockerfile: None,
+            buildroot_dockerfile: None,
+            compile_cache_mode: CompileCacheMode::Strict,
+            created_by: "admin".into(),
+            created_at: now,
+            finished_at: Some(now),
+        });
+
+        let Json(resp) = list_impacted_builds(
+            State(state.clone()),
+            Path("openssl-libs".into()),
+            Query(ImpactedBuildsQuery {
+                version: Some("3.2.1".into()),
+                release: None,
+                arch: Some("x86_64".into()),
+            }),
+        )
+        .await;
+        assert_eq!(resp["count"], 1);
+        assert_eq!(resp["impacted_builds"][0]["nvr"], "samplepkg-0.1.0-1.fc44");
+
+        let Json(miss) = list_impacted_builds(
+            State(state),
+            Path("openssl-libs".into()),
+            Query(ImpactedBuildsQuery {
+                version: Some("9.9.9".into()),
+                release: None,
+                arch: None,
+            }),
+        )
+        .await;
+        assert_eq!(miss["count"], 0);
     }
 }

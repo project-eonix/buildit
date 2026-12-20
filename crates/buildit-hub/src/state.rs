@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use buildit_core::{
     AuthProvider, BuildManifest, BuildState, CompileCacheMode, ContainerRuntime, DistroProfile,
-    EnvImageRecord, LogEntry, Role, RuntimeConfig, SignerFileConfig, SourceType,
+    EnvImageRecord, LogEntry, RepoSnapshotRecord, Role, RuntimeConfig, SignerFileConfig,
+    SourceType,
 };
 use buildit_distro::load_profiles_dir;
 use buildit_runtime::{DockerBuildKitRuntime, build_runtime};
@@ -229,6 +230,7 @@ pub struct HubConfig {
     pub data_dir: PathBuf,
     pub signer: SignerFileConfig,
     pub runtime: RuntimeConfig,
+    pub internal_repo_base_url: String,
     pub auth_required: bool,
     /// When true, submitted builds stay queued for real `buildit-worker` agents.
     pub real_workers: bool,
@@ -253,6 +255,7 @@ pub struct AppState {
     pub builds: Arc<RwLock<Vec<BuildRecord>>>,
     pub tasks: Arc<RwLock<Vec<BuildTaskRecord>>>,
     pub env_images: Arc<RwLock<Vec<EnvImageRecord>>>,
+    pub repo_snapshots: Arc<RwLock<Vec<RepoSnapshotRecord>>>,
     pub workers: Arc<RwLock<Vec<WorkerRecord>>>,
     pub keys: Arc<RwLock<Vec<PublicKeyMeta>>>,
     pub webhooks: Arc<RwLock<Vec<WebhookRecord>>>,
@@ -363,6 +366,9 @@ impl AppState {
         }
         if let Ok(rows) = db.load_env_images().await {
             *self.env_images.write().await = rows;
+        }
+        if let Ok(rows) = db.load_repo_snapshots().await {
+            *self.repo_snapshots.write().await = rows;
         }
         if let Ok(rows) = db.load_builds().await {
             *self.builds.write().await = rows;
@@ -565,6 +571,7 @@ impl AppState {
             builds: Arc::new(RwLock::new(vec![])),
             tasks: Arc::new(RwLock::new(vec![])),
             env_images: Arc::new(RwLock::new(vec![])),
+            repo_snapshots: Arc::new(RwLock::new(vec![])),
             workers: Arc::new(RwLock::new(vec![])),
             keys: Arc::new(RwLock::new(keys)),
             webhooks: Arc::new(RwLock::new(vec![])),

@@ -192,6 +192,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_repo_probe_interval_secs() -> u64 {
+    300
+}
+
 fn default_s3_region() -> String {
     "us-east-1".into()
 }
@@ -273,6 +277,10 @@ pub struct HubFileConfig {
     #[serde(default = "default_registry")]
     pub registry: String,
     #[serde(default)]
+    pub internal_repo_base_url: Option<String>,
+    #[serde(default = "default_repo_probe_interval_secs")]
+    pub repo_probe_interval_secs: u64,
+    #[serde(default)]
     pub auth_required: bool,
     #[serde(default = "default_true")]
     pub real_workers: bool,
@@ -297,6 +305,8 @@ impl Default for HubFileConfig {
             profiles_dir: default_profiles_dir(),
             data_dir: default_data_dir(),
             registry: default_registry(),
+            internal_repo_base_url: None,
+            repo_probe_interval_secs: default_repo_probe_interval_secs(),
             auth_required: false,
             real_workers: true,
             otel_endpoint: None,
