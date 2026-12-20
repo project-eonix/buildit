@@ -1,3 +1,88 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.hub.serviceAccount }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Values.hub.signerServiceAccount }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ .Release.Name }}-hub-runner
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "pods/log"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ .Release.Name }}-hub-runner
+subjects:
+  - kind: ServiceAccount
+    name: {{ .Values.hub.serviceAccount }}
+roleRef:
+  kind: Role
+  name: {{ .Release.Name }}-hub-runner
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Release.Name }}-hub-data
+spec:
+  accessModes:
+    - {{ if eq .Values.hub.pvc.accessMode "RWX" }}ReadWriteMany{{ else }}ReadWriteOnce{{ end }}
+  {{- if .Values.hub.pvc.storageClassName }}
+  storageClassName: {{ .Values.hub.pvc.storageClassName | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.hub.pvc.storage }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-hub-config
+data:
+  hub.yaml: |
+    bind: "0.0.0.0:8080"
+    profiles_dir: "/opt/buildit/profiles"
+    data_dir: "/var/lib/buildit"
+    registry: {{ .Values.hub.registry | quote }}
+    auth_required: {{ .Values.hub.authRequired }}
+    real_workers: true
+    {{- if .Values.hub.s3.endpoint }}
+    s3:
+      endpoint: {{ .Values.hub.s3.endpoint | quote }}
+      bucket: {{ .Values.hub.s3.bucket | quote }}
+      region: {{ .Values.hub.s3.region | quote }}
+    {{- end }}
+    {{- if .Values.hub.oidc.issuer }}
+    oidc:
+      issuer: {{ .Values.hub.oidc.issuer | quote }}
+      client_id: {{ .Values.hub.oidc.clientId | quote }}
+    {{- end }}
+    signer:
+      rpm_image: {{ .Values.hub.signer.rpmImage | quote }}
+      {{- if .Values.hub.signer.apkImage }}
+      apk_image: {{ .Values.hub.signer.apkImage | quote }}
+      {{- end }}
+      public_keys_dir: "/etc/buildit/pubkeys"
+      gpg_secret_name: {{ .Values.hub.signer.gpgSecretName | quote }}
+      abuild_secret_name: {{ .Values.hub.signer.abuildSecretName | quote }}
+    runtime:
+      kind: kubernetes
+      kubernetes:
+        namespace: {{ .Release.Namespace | quote }}
+        service_account: {{ .Values.hub.signerServiceAccount | quote }}
+        work_pvc: {{ printf "%s-hub-data" .Release.Name | quote }}
+        work_dir: "/var/lib/buildit"
+        pvc_access_mode: {{ .Values.hub.pvc.accessMode }}
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +92,8 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
   replicas: {{ .Values.hub.replicas }}
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: buildit-hub
@@ -21,41 +108,58 @@ spec:
         prometheus.io/port: "{{ .Values.hub.service.port }}"
         prometheus.io/path: "/metrics"
     spec:
+      serviceAccountName: {{ .Values.hub.serviceAccount }}
+      securityContext:
+        fsGroup: 1000
       containers:
         - name: hub
           image: "{{ .Values.hub.image.repository }}:{{ .Values.hub.image.tag }}"
           imagePullPolicy: {{ .Values.hub.image.pullPolicy }}
+          args: ["--config", "/etc/buildit/hub.yaml"]
           ports:
             - containerPort: 8080
           env:
-            - name: BUILDIT_HUB_BIND
-              value: "0.0.0.0:8080"
-            - name: BUILDIT_AUTH_REQUIRED
-              value: {{ .Values.hub.authRequired | quote }}
-            - name: BUILDIT_REGISTRY
-              value: {{ .Values.hub.registry | quote }}
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
             {{- if .Values.hub.databaseUrl }}
             - name: BUILDIT_DATABASE_URL
               value: {{ .Values.hub.databaseUrl | quote }}
             {{- end }}
-            {{- if .Values.hub.s3.endpoint }}
-            - name: BUILDIT_S3_ENDPOINT
-              value: {{ .Values.hub.s3.endpoint | quote }}
-            - name: BUILDIT_S3_BUCKET
-              value: {{ .Values.hub.s3.bucket | quote }}
-            - name: BUILDIT_S3_REGION
-              value: {{ .Values.hub.s3.region | quote }}
+            {{- if .Values.hub.adminToken }}
+            - name: BUILDIT_ADMIN_TOKEN
+              value: {{ .Values.hub.adminToken | quote }}
             {{- end }}
-            {{- if .Values.hub.oidc.issuer }}
-            - name: BUILDIT_OIDC_ISSUER
-              value: {{ .Values.hub.oidc.issuer | quote }}
-            - name: BUILDIT_OIDC_CLIENT_ID
-              value: {{ .Values.hub.oidc.clientId | quote }}
-            {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/buildit/hub.yaml
+              subPath: hub.yaml
+              readOnly: true
+            - name: hub-data
+              mountPath: /var/lib/buildit
+            - name: pubkeys
+              mountPath: /etc/buildit/pubkeys
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /healthz
               port: 8080
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-hub-config
+        - name: hub-data
+          persistentVolumeClaim:
+            claimName: {{ .Release.Name }}-hub-data
+        - name: pubkeys
+          configMap:
+            name: {{ .Values.hub.signer.pubkeysConfigMap }}
+            optional: true
 ---
 apiVersion: v1
 kind: Service

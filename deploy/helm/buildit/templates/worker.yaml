@@ -24,11 +24,37 @@ roleRef:
   name: {{ .Release.Name }}-worker-runner
   apiGroup: rbac.authorization.k8s.io
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-worker-config
+data:
+  worker.yaml: |
+    hub_url: "http://{{ .Release.Name }}-hub:{{ .Values.hub.service.port }}"
+    name: "worker-{{ .Values.worker.arch }}-${POD_NAME}"
+    arch: {{ .Values.worker.arch | quote }}
+    registry: {{ .Values.hub.registry | quote }}
+    work_dir: "/var/lib/buildit-worker"
+    concurrency: 1
+    runtime:
+      kind: kubernetes
+      kubernetes:
+        namespace: {{ .Release.Namespace | quote }}
+        service_account: {{ .Values.worker.serviceAccount | quote }}
+        {{- if .Values.worker.runtimeClassName }}
+        runtime_class: {{ .Values.worker.runtimeClassName | quote }}
+        {{- end }}
+        work_pvc: "work-${POD_NAME}"
+        work_dir: "/var/lib/buildit-worker"
+        pvc_access_mode: {{ .Values.worker.pvc.accessMode }}
+        buildkit_addr: "tcp://{{ .Release.Name }}-buildkitd:{{ .Values.buildkit.port }}"
+---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: {{ .Release.Name }}-worker
 spec:
+  serviceName: {{ .Release.Name }}-worker
   replicas: {{ .Values.worker.replicas }}
   selector:
     matchLabels:
@@ -41,33 +67,59 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
     spec:
       serviceAccountName: {{ .Values.worker.serviceAccount }}
+      securityContext:
+        fsGroup: 1000
       containers:
         - name: worker
           image: "{{ .Values.worker.image.repository }}:{{ .Values.worker.image.tag }}"
           imagePullPolicy: {{ .Values.worker.image.pullPolicy }}
+          args: ["--config", "/etc/buildit/worker.yaml"]
           env:
-            - name: BUILDIT_HUB_URL
-              value: "http://{{ .Release.Name }}-hub:{{ .Values.hub.service.port }}"
-            - name: BUILDIT_WORKER_ARCH
-              value: {{ .Values.worker.arch | quote }}
-            - name: BUILDIT_RUNTIME_KIND
-              value: {{ .Values.worker.runtimeKind | quote }}
-            - name: BUILDIT_K8S_NAMESPACE
+            - name: POD_NAME
               valueFrom:
                 fieldRef:
-                  fieldPath: metadata.namespace
-            - name: BUILDIT_K8S_SERVICE_ACCOUNT
-              value: {{ .Values.worker.serviceAccount | quote }}
-            {{- if .Values.worker.runtimeClassName }}
-            - name: BUILDIT_K8S_RUNTIME_CLASS
-              value: {{ .Values.worker.runtimeClassName | quote }}
+                  fieldPath: metadata.name
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            {{- if .Values.hub.adminToken }}
+            - name: BUILDIT_WORKER_TOKEN
+              value: {{ .Values.hub.adminToken | quote }}
             {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/buildit/worker.yaml
+              subPath: worker.yaml
+              readOnly: true
+            - name: work
+              mountPath: /var/lib/buildit-worker
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-worker-config
+  volumeClaimTemplates:
+    - metadata:
+        name: work
+      spec:
+        accessModes:
+          - {{ if eq .Values.worker.pvc.accessMode "RWX" }}ReadWriteMany{{ else }}ReadWriteOnce{{ end }}
+        {{- if .Values.worker.pvc.storageClassName }}
+        storageClassName: {{ .Values.worker.pvc.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.worker.pvc.storage }}
 {{- if .Values.networkPolicy.enabled }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ .Release.Name }}-stage2-offline
+  name: {{ .Release.Name }}-offline-step-deny-all
 spec:
   podSelector:
     matchLabels:

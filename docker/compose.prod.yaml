@@ -54,22 +54,18 @@ services:
         condition: service_started
     ports:
       - "${BUILDIT_HUB_PORT:-8080}:8080"
+    command: ["--config", "/etc/buildit/hub.yaml"]
     environment:
-      BUILDIT_HUB_BIND: 0.0.0.0:8080
       BUILDIT_DATABASE_URL: postgres://${BUILDIT_PG_USER:-buildit}:${BUILDIT_PG_PASSWORD}@postgres:5432/${BUILDIT_PG_DB:-buildit}
-      BUILDIT_REGISTRY: registry:5000
       BUILDIT_ADMIN_TOKEN: ${BUILDIT_ADMIN_TOKEN:?set BUILDIT_ADMIN_TOKEN}
-      BUILDIT_AUTH_REQUIRED: "true"
-      BUILDIT_REAL_WORKERS: "true"
-      BUILDIT_S3_ENDPOINT: http://minio:9000
-      BUILDIT_S3_BUCKET: ${BUILDIT_S3_BUCKET:-buildit-artifacts}
       BUILDIT_S3_ACCESS_KEY: ${BUILDIT_S3_ACCESS_KEY:-buildit}
       BUILDIT_S3_SECRET_KEY: ${BUILDIT_S3_SECRET_KEY}
-      BUILDIT_OIDC_ISSUER: ${BUILDIT_OIDC_ISSUER:-}
-      BUILDIT_OIDC_CLIENT_ID: ${BUILDIT_OIDC_CLIENT_ID:-}
       BUILDIT_OIDC_HS256_SECRET: ${BUILDIT_OIDC_HS256_SECRET:-}
-      BUILDIT_DEV_SECRETS_DIR: /run/secrets/buildit-signer
+    configs:
+      - source: hub_config
+        target: /etc/buildit/hub.yaml
     volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
       - hubdata:/var/lib/buildit
       - ${BUILDIT_SIGNER_SECRETS_DIR:-../.dev-secrets}:/run/secrets/buildit-signer:ro
 
@@ -81,16 +77,48 @@ services:
     depends_on:
       hub:
         condition: service_healthy
+    command: ["--config", "/etc/buildit/worker.yaml"]
     environment:
-      BUILDIT_HUB_URL: http://hub:8080
-      BUILDIT_WORKER_NAME: ${BUILDIT_WORKER_NAME:-worker-prod-1}
-      BUILDIT_WORKER_ARCH: ${BUILDIT_WORKER_ARCH:-x86_64}
       BUILDIT_WORKER_TOKEN: ${BUILDIT_ADMIN_TOKEN}
-      BUILDIT_REGISTRY: registry:5000
-      BUILDIT_RUNTIME_KIND: docker
+    configs:
+      - source: worker_config
+        target: /etc/buildit/worker.yaml
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - workerwork:/var/lib/buildit-worker
+
+configs:
+  hub_config:
+    content: |
+      bind: "0.0.0.0:8080"
+      profiles_dir: "/opt/buildit/profiles"
+      data_dir: "/var/lib/buildit"
+      registry: "registry:5000"
+      auth_required: true
+      real_workers: true
+      s3:
+        endpoint: "http://minio:9000"
+        bucket: "buildit-artifacts"
+        region: "us-east-1"
+      signer:
+        rpm_image: "buildit-signer:dev"
+        public_keys_dir: "/run/secrets/buildit-signer"
+        secrets_dir: "/run/secrets/buildit-signer"
+      runtime:
+        kind: docker
+        docker:
+          mount_mode: auto
+  worker_config:
+    content: |
+      hub_url: "http://hub:8080"
+      name: "worker-docker-1"
+      arch: "x86_64"
+      registry: "registry:5000"
+      work_dir: "/var/lib/buildit-worker"
+      runtime:
+        kind: docker
+        docker:
+          mount_mode: auto
 
 volumes:
   pgdata:

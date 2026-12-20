@@ -1,0 +1,39 @@
+# buildit-hub YAML configuration (non-sensitive settings only).
+# Sensitive credentials MUST be passed via environment variables:
+#   BUILDIT_ADMIN_TOKEN
+#   BUILDIT_DATABASE_URL
+#   BUILDIT_S3_ACCESS_KEY / BUILDIT_S3_SECRET_KEY
+#   BUILDIT_OIDC_HS256_SECRET
+
+bind: "0.0.0.0:8080"
+profiles_dir: "profiles"
+data_dir: ".buildit-data"
+registry: "127.0.0.1:5000"
+auth_required: false
+real_workers: true
+
+signer:
+  rpm_image: "buildit-signer:dev"
+  # Directory containing ONLY public keys for API/UI discovery.
+  public_keys_dir: ".dev-secrets"
+  # Docker mode: local directory containing signing private keys (mounted
+  # read-only only into ephemeral signer containers).
+  secrets_dir: ".dev-secrets"
+  # Kubernetes mode: Secret names mounted ONLY into ephemeral Signer Pods.
+  # gpg_secret_name: "buildit-signer-gpg"
+  # abuild_secret_name: "buildit-signer-abuild"
+
+runtime:
+  # Supported kinds: docker | kubernetes
+  kind: docker
+  docker:
+    binary: "docker"
+    use_buildx: false
+    # auto: bind on bare-metal, copy (docker cp) inside containers (DooD).
+    mount_mode: auto
+  # kubernetes:
+  #   namespace: "buildit"
+  #   service_account: "buildit-signer"
+  #   work_pvc: "buildit-hub-data"
+  #   work_dir: "/var/lib/buildit"
+  #   pvc_access_mode: RWO

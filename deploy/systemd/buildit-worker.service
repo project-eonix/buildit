@@ -8,13 +8,14 @@ Type=simple
 User=buildit-worker
 Group=docker
 WorkingDirectory=/var/lib/buildit-worker
-EnvironmentFile=-/etc/buildit/worker.env
-ExecStart=/usr/local/bin/buildit-worker agent
+EnvironmentFile=-/etc/buildit/worker.secrets.env
+ExecStart=/usr/local/bin/buildit-worker agent --config /etc/buildit/worker.yaml
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
+ProtectHome=true
 ReadWritePaths=/var/lib/buildit-worker
 LimitNOFILE=65536
 

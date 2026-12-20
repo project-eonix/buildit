@@ -1,0 +1,74 @@
+{{- if .Values.buildkit.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-buildkitd-config
+data:
+  buildkitd.toml: |
+    {{- range .Values.buildkit.insecureRegistries }}
+    [registry.{{ . | quote }}]
+      http = true
+      insecure = true
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-buildkitd
+spec:
+  replicas: {{ .Values.buildkit.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: buildkitd
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: buildkitd
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      containers:
+        - name: buildkitd
+          image: {{ .Values.buildkit.image | quote }}
+          args:
+            - "--addr"
+            - "tcp://0.0.0.0:{{ .Values.buildkit.port }}"
+            - "--config"
+            - "/etc/buildkit/buildkitd.toml"
+            - "--oci-worker-no-process-sandbox"
+          ports:
+            - containerPort: {{ .Values.buildkit.port }}
+              name: buildkit
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            seccompProfile:
+              type: Unconfined
+          volumeMounts:
+            - name: config
+              mountPath: /etc/buildkit/buildkitd.toml
+              subPath: buildkitd.toml
+              readOnly: true
+            - name: cache
+              mountPath: /home/user/.local/share/buildkit
+      volumes:
+        - name: config
+          configMap:
+            name: {{ .Release.Name }}-buildkitd-config
+        - name: cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .Release.Name }}-buildkitd
+spec:
+  selector:
+    app.kubernetes.io/name: buildkitd
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - name: buildkit
+      port: {{ .Values.buildkit.port }}
+      targetPort: {{ .Values.buildkit.port }}
+{{- end }}

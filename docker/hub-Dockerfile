@@ -25,12 +25,7 @@ WORKDIR /opt/buildit
 COPY --from=rust-builder /src/target/release/buildit-hub /usr/local/bin/buildit-hub
 COPY --from=web-builder /src/web/dist /opt/buildit/web/dist
 COPY profiles/ /opt/buildit/profiles/
-RUN mkdir -p /var/lib/buildit
-ENV BUILDIT_HUB_BIND=0.0.0.0:8080 \
-    BUILDIT_PROFILES_DIR=/opt/buildit/profiles \
-    BUILDIT_DATA_DIR=/var/lib/buildit \
-    BUILDIT_AUTH_REQUIRED=true \
-    BUILDIT_REAL_WORKERS=true
+RUN mkdir -p /etc/buildit /var/lib/buildit
 EXPOSE 8080
 HEALTHCHECK --interval=15s --timeout=3s --retries=5 \
     CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1

@@ -8,13 +8,25 @@ metadata:
 apiVersion: v1
 kind: ServiceAccount
 metadata:
+  name: buildit-hub
+  namespace: buildit
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
   name: buildit-worker
+  namespace: buildit
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: buildit-signer
   namespace: buildit
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: buildit-worker-pod-runner
+  name: buildit-pod-runner
   namespace: buildit
 rules:
   - apiGroups: [""]
@@ -32,13 +44,27 @@ subjects:
     namespace: buildit
 roleRef:
   kind: Role
-  name: buildit-worker-pod-runner
+  name: buildit-pod-runner
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: buildit-hub-pod-runner
+  namespace: buildit
+subjects:
+  - kind: ServiceAccount
+    name: buildit-hub
+    namespace: buildit
+roleRef:
+  kind: Role
+  name: buildit-pod-runner
   apiGroup: rbac.authorization.k8s.io
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: buildit-stage2-offline-deny-egress
+  name: buildit-offline-step-deny-all
   namespace: buildit
 spec:
   podSelector:

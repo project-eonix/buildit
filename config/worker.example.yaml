@@ -1,0 +1,30 @@
+# buildit-worker YAML configuration (non-sensitive settings only).
+# Sensitive credentials MUST be passed via environment variables:
+#   BUILDIT_WORKER_TOKEN
+
+hub_url: "http://127.0.0.1:8080"
+name: "worker-local"
+arch: "x86_64"
+registry: "127.0.0.1:5000"
+work_dir: ".buildit-worker-work"
+concurrency: 1
+
+compile_cache:
+  tool: "sccache"
+
+runtime:
+  # Supported kinds: docker | kubernetes
+  kind: docker
+  docker:
+    binary: "docker"
+    use_buildx: false
+    # auto: bind on bare-metal, copy (docker cp) inside containers (DooD).
+    mount_mode: auto
+  # kubernetes:
+  #   namespace: "buildit"
+  #   service_account: "buildit-worker"
+  #   runtime_class: ""
+  #   work_pvc: "work-${POD_NAME}"
+  #   work_dir: "/var/lib/buildit-worker"
+  #   pvc_access_mode: RWO
+  #   buildkit_addr: "tcp://buildkitd.buildit.svc.cluster.local:1234"

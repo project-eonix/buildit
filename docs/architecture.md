@@ -82,3 +82,23 @@ Following Koji conventions:
   `f44-stable` copies signed artifacts and regenerates the repository index.
 - Upstream recipes are never silently rewritten (for example, a missing `url`
   in `APKBUILD` fails loudly in `abuild validate`).
+
+## 5. Unified Container Runtime and Configuration
+
+All containerized execution across `buildit-worker` (Stage 0 dep extraction,
+Stage 1 image builds, Stage 2 offline package builds) and `buildit-hub`
+(`buildit-signer`) runs through the `ContainerRuntime` trait, configured via
+YAML (`--config` / `BUILDIT_CONFIG`) while sensitive credentials remain
+strictly in environment variables:
+
+- **Bare-metal (`runtime.kind: docker`, `mount_mode: auto -> bind`)**: invokes
+  the local Docker daemon with zero-copy `-v` bind mounts.
+- **Docker deployment (`runtime.kind: docker`, `mount_mode: auto -> copy`)**:
+  detects `/.dockerenv` and uses `docker create` + `docker cp` + `docker start`
+  so DooD containers sharing `/var/run/docker.sock` need no host path mapping.
+- **Kubernetes (`runtime.kind: kubernetes`)**: zero DinD and zero privileged
+  containers. Uses `kube-rs` to spawn isolated offline Pods (deny-all
+  `NetworkPolicy`, non-root `securityContext`, optional `runtimeClassName`)
+  with PVC `subPath` mounts (StatefulSet RWO with node affinity or RWX) and a
+  rootless `moby/buildkit:rootless` service for Stage 1 OCI builds. Signing
+  private key Secrets mount exclusively into ephemeral offline Signer Pods.

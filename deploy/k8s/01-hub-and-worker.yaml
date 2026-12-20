@@ -1,3 +1,112 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: buildkitd-config
+  namespace: buildit
+data:
+  buildkitd.toml: |
+    [registry."registry.buildit.svc.cluster.local:5000"]
+      http = true
+      insecure = true
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: buildkitd
+  namespace: buildit
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: buildkitd
+  template:
+    metadata:
+      labels:
+        app: buildkitd
+    spec:
+      containers:
+        - name: buildkitd
+          image: moby/buildkit:rootless
+          args:
+            - "--addr"
+            - "tcp://0.0.0.0:1234"
+            - "--config"
+            - "/etc/buildkit/buildkitd.toml"
+            - "--oci-worker-no-process-sandbox"
+          ports:
+            - containerPort: 1234
+              name: buildkit
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            seccompProfile:
+              type: Unconfined
+          volumeMounts:
+            - name: config
+              mountPath: /etc/buildkit/buildkitd.toml
+              subPath: buildkitd.toml
+              readOnly: true
+            - name: cache
+              mountPath: /home/user/.local/share/buildkit
+      volumes:
+        - name: config
+          configMap:
+            name: buildkitd-config
+        - name: cache
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: buildkitd
+  namespace: buildit
+spec:
+  selector:
+    app: buildkitd
+  ports:
+    - name: buildkit
+      port: 1234
+      targetPort: 1234
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: buildit-hub-config
+  namespace: buildit
+data:
+  hub.yaml: |
+    bind: "0.0.0.0:8080"
+    profiles_dir: "/opt/buildit/profiles"
+    data_dir: "/var/lib/buildit"
+    registry: "registry.buildit.svc.cluster.local:5000"
+    auth_required: true
+    real_workers: true
+    signer:
+      rpm_image: "ghcr.io/buildit/buildit-signer:0.1.0"
+      public_keys_dir: "/etc/buildit/pubkeys"
+      gpg_secret_name: "buildit-signer-gpg"
+      abuild_secret_name: "buildit-signer-abuild"
+    runtime:
+      kind: kubernetes
+      kubernetes:
+        namespace: "buildit"
+        service_account: "buildit-signer"
+        work_pvc: "buildit-hub-data"
+        work_dir: "/var/lib/buildit"
+        pvc_access_mode: RWO
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: buildit-hub-data
+  namespace: buildit
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -5,6 +114,8 @@ metadata:
   namespace: buildit
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: buildit-hub
@@ -17,19 +128,19 @@ spec:
         prometheus.io/port: "8080"
         prometheus.io/path: "/metrics"
     spec:
+      serviceAccountName: buildit-hub
       containers:
         - name: hub
           image: ghcr.io/buildit/buildit-hub:0.1.0
+          args: ["--config", "/etc/buildit/hub.yaml"]
           ports:
             - containerPort: 8080
               name: http
           env:
-            - name: BUILDIT_HUB_BIND
-              value: "0.0.0.0:8080"
-            - name: BUILDIT_AUTH_REQUIRED
-              value: "true"
-            - name: BUILDIT_REAL_WORKERS
-              value: "true"
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
             - name: BUILDIT_DATABASE_URL
               valueFrom:
                 secretKeyRef:
@@ -40,6 +151,16 @@ spec:
                 secretKeyRef:
                   name: buildit-secrets
                   key: admin-token
+          volumeMounts:
+            - name: config
+              mountPath: /etc/buildit/hub.yaml
+              subPath: hub.yaml
+              readOnly: true
+            - name: hub-data
+              mountPath: /var/lib/buildit
+            - name: pubkeys
+              mountPath: /etc/buildit/pubkeys
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /healthz
@@ -54,7 +175,19 @@ spec:
             periodSeconds: 20
           securityContext:
             runAsNonRoot: true
+            runAsUser: 1000
             allowPrivilegeEscalation: false
+      volumes:
+        - name: config
+          configMap:
+            name: buildit-hub-config
+        - name: hub-data
+          persistentVolumeClaim:
+            claimName: buildit-hub-data
+        - name: pubkeys
+          configMap:
+            name: buildit-signer-pubkeys
+            optional: true
 ---
 apiVersion: v1
 kind: Service
@@ -69,12 +202,36 @@ spec:
       port: 8080
       targetPort: 8080
 ---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: buildit-worker-config
+  namespace: buildit
+data:
+  worker.yaml: |
+    hub_url: "http://buildit-hub.buildit.svc.cluster.local:8080"
+    name: "worker-x86_64-${POD_NAME}"
+    arch: "x86_64"
+    registry: "registry.buildit.svc.cluster.local:5000"
+    work_dir: "/var/lib/buildit-worker"
+    concurrency: 1
+    runtime:
+      kind: kubernetes
+      kubernetes:
+        namespace: "buildit"
+        service_account: "buildit-worker"
+        work_pvc: "work-${POD_NAME}"
+        work_dir: "/var/lib/buildit-worker"
+        pvc_access_mode: RWO
+        buildkit_addr: "tcp://buildkitd.buildit.svc.cluster.local:1234"
+---
 apiVersion: apps/v1
-kind: Deployment
+kind: StatefulSet
 metadata:
   name: buildit-worker
   namespace: buildit
 spec:
+  serviceName: buildit-worker
   replicas: 2
   selector:
     matchLabels:
@@ -88,21 +245,41 @@ spec:
       containers:
         - name: worker
           image: ghcr.io/buildit/buildit-worker:0.1.0
+          args: ["--config", "/etc/buildit/worker.yaml"]
           env:
-            - name: BUILDIT_HUB_URL
-              value: "http://buildit-hub.buildit.svc.cluster.local:8080"
-            - name: BUILDIT_RUNTIME_KIND
-              value: "kubernetes"
-            - name: BUILDIT_K8S_NAMESPACE
-              value: "buildit"
-            - name: BUILDIT_K8S_SERVICE_ACCOUNT
-              value: "buildit-worker"
-            - name: BUILDIT_K8S_RUNTIME_CLASS
-              value: "kata"
-            - name: BUILDIT_WORKER_ARCH
-              value: "x86_64"
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
             - name: BUILDIT_WORKER_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: buildit-secrets
                   key: admin-token
+          volumeMounts:
+            - name: config
+              mountPath: /etc/buildit/worker.yaml
+              subPath: worker.yaml
+              readOnly: true
+            - name: work
+              mountPath: /var/lib/buildit-worker
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+      volumes:
+        - name: config
+          configMap:
+            name: buildit-worker-config
+  volumeClaimTemplates:
+    - metadata:
+        name: work
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi

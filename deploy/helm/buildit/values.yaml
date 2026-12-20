@@ -7,10 +7,22 @@ hub:
   service:
     type: ClusterIP
     port: 8080
+  serviceAccount: "buildit-hub"
+  signerServiceAccount: "buildit-signer"
   authRequired: true
   databaseUrl: ""
   adminToken: ""
   registry: "registry.buildit.svc.cluster.local:5000"
+  pvc:
+    storage: 10Gi
+    accessMode: RWO
+    storageClassName: ""
+  signer:
+    rpmImage: "ghcr.io/buildit/buildit-signer:0.1.0"
+    apkImage: ""
+    pubkeysConfigMap: "buildit-signer-pubkeys"
+    gpgSecretName: "buildit-signer-gpg"
+    abuildSecretName: "buildit-signer-abuild"
   s3:
     endpoint: ""
     bucket: "buildit-artifacts"
@@ -19,6 +31,14 @@ hub:
     issuer: ""
     clientId: ""
 
+buildkit:
+  enabled: true
+  replicas: 1
+  image: "moby/buildkit:rootless"
+  port: 1234
+  insecureRegistries:
+    - "registry.buildit.svc.cluster.local:5000"
+
 worker:
   replicas: 2
   image:
@@ -26,9 +46,12 @@ worker:
     tag: "0.1.0"
     pullPolicy: IfNotPresent
   arch: "x86_64"
-  runtimeKind: "kubernetes"
   runtimeClassName: ""
   serviceAccount: "buildit-worker"
+  pvc:
+    storage: 20Gi
+    accessMode: RWO
+    storageClassName: ""
 
 networkPolicy:
   enabled: true
