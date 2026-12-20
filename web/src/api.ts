@@ -12,12 +12,14 @@ import type {
   MassRebuildRecord,
   MirrorRecord,
   OverviewStats,
+  PackageDetailResponse,
   PackageSummary,
   PublicKeyMeta,
   RefreshRepoSnapshotsResponse,
   RepoSnapshotsResponse,
   ReproReport,
   SideTagSummary,
+  TagPackageRecord,
   TagRecord,
   TargetRecord,
   WebhookRecord,
@@ -62,6 +64,8 @@ function buildQuery(params: Record<string, string | undefined | null>): string {
 export const api = {
   overview: () => req<OverviewStats>("/api/v1/overview"),
   packages: () => req<PackageSummary[]>("/api/v1/packages"),
+  packageDetail: (name: string) =>
+    req<PackageDetailResponse>(`/api/v1/packages/${encodeURIComponent(name)}`),
   createPackage: (body: {
     name: string;
     description: string;
@@ -81,6 +85,8 @@ export const api = {
         distro: filters?.distro,
       })}`
     ),
+  tagPackages: (tag: string) =>
+    req<TagPackageRecord[]>(`/api/v1/tags/${encodeURIComponent(tag)}/packages`),
   addTagPackage: (tag: string, body: { package_name: string; owner: string; blocked: boolean }) =>
     req(`/api/v1/tags/${encodeURIComponent(tag)}/packages`, {
       method: "POST",

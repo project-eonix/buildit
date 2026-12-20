@@ -96,6 +96,31 @@ export interface ImpactedBuildsResponse {
   impacted_builds: ImpactedBuildEntry[];
 }
 
+export interface PackageRecord {
+  id: string;
+  name: string;
+  description: string;
+  upstream_repo_url: string;
+  default_ref: string;
+  owner: string;
+  source_prep?: Record<string, Record<string, unknown>>;
+  created_at: string;
+}
+
+export interface TagPackageRecord {
+  tag_name: string;
+  package_name: string;
+  owner: string;
+  blocked: boolean;
+  added_at: string;
+}
+
+export interface PackageDetailResponse {
+  package: PackageRecord;
+  tag_bindings: TagPackageRecord[];
+  builds: BuildRecord[];
+}
+
 export interface PackageSummary {
   id: string;
   name: string;
@@ -103,11 +128,18 @@ export interface PackageSummary {
   upstream_repo_url: string;
   default_ref: string;
   owner: string;
+  source_prep?: Record<string, Record<string, unknown>>;
   created_at: string;
   allowed_tags: string[];
   build_count: number;
   succeeded_count: number;
   distros: string[];
+}
+
+export interface SubmitPrefill {
+  targetName?: string;
+  packageName?: string;
+  nonce: number;
 }
 
 export interface OverviewStats {

@@ -1,15 +1,17 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
-import type { BuildRecord, PackageSummary, TargetRecord } from "../types";
+import type { BuildRecord, PackageSummary, SubmitPrefill, TargetRecord } from "../types";
 
 export function SubmitView({
   targets,
   packages,
+  prefill,
   onSubmitted,
   onNotify,
 }: {
   targets: TargetRecord[];
   packages: PackageSummary[];
+  prefill?: SubmitPrefill | null;
   onSubmitted: (b: BuildRecord) => Promise<void>;
   onNotify: (m: string) => void;
 }) {
@@ -26,6 +28,8 @@ export function SubmitView({
   const [file, setFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const lastPrefillRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (targets.length > 0 && !targets.some((t) => t.name === targetName)) {
       setTargetName(targets[0].name);
@@ -38,14 +42,29 @@ export function SubmitView({
     [targets, targetName]
   );
 
-  const pickPackage = (pkgName: string) => {
-    const found = packages.find((p) => p.name === pkgName);
-    setPackageName(pkgName);
-    if (found) {
-      if (found.upstream_repo_url) setSourceUri(found.upstream_repo_url);
-      if (found.default_ref) setSourceRef(found.default_ref);
+  const pickPackage = useCallback(
+    (pkgName: string) => {
+      const found = packages.find((p) => p.name === pkgName);
+      setPackageName(pkgName);
+      if (found) {
+        if (found.upstream_repo_url) setSourceUri(found.upstream_repo_url);
+        if (found.default_ref) setSourceRef(found.default_ref);
+      }
+    },
+    [packages]
+  );
+
+  useEffect(() => {
+    if (!prefill || lastPrefillRef.current === prefill.nonce) return;
+    if (prefill.targetName && targets.some((t) => t.name === prefill.targetName)) {
+      setTargetName(prefill.targetName);
+      setSelectedArches([]);
     }
-  };
+    if (prefill.packageName) {
+      pickPackage(prefill.packageName);
+    }
+    lastPrefillRef.current = prefill.nonce;
+  }, [prefill, targets, pickPackage]);
 
   const toggleArch = (arch: string) => {
     setSelectedArches((prev) =>

@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Box,
   GitBranch,
+  Keyboard,
   KeyRound,
   Layers,
   Menu,
@@ -14,6 +15,17 @@ import {
 } from "lucide-react";
 import { api } from "./api";
 import { BuildDetailDrawer } from "./components/BuildDetailDrawer";
+import { ShortcutHelpModal } from "./components/ShortcutHelpModal";
+import { isTypingTarget } from "./hooks/useKeyboardShortcuts";
+import {
+  type AppRoute,
+  buildHashRoute,
+  type DistrosTab,
+  type NavKey,
+  type PackagesTab,
+  parseHashRoute,
+  pushHash,
+} from "./routing";
 import { BuildsView } from "./views/BuildsView";
 import { DistrosView } from "./views/DistrosView";
 import { EnvCacheView } from "./views/EnvCacheView";
@@ -36,38 +48,70 @@ import type {
   PublicKeyMeta,
   RepoSnapshotRecord,
   SideTagSummary,
+  SubmitPrefill,
   TagRecord,
   TargetRecord,
   WebhookRecord,
   WorkerRecord,
 } from "./types";
 
-type NavKey =
-  | "overview"
-  | "packages"
-  | "builds"
-  | "submit"
-  | "orchestration"
-  | "distros"
-  | "env"
-  | "repos"
-  | "workers";
-
 const NAV_ITEMS: { key: NavKey; label: string; icon: typeof Activity }[] = [
   { key: "overview", label: "Overview", icon: Activity },
-  { key: "packages", label: "Packages & Impact", icon: Box },
+  { key: "packages", label: "Packages", icon: Box },
   { key: "builds", label: "Builds", icon: Package },
   { key: "submit", label: "Submit Build", icon: Plus },
   { key: "orchestration", label: "Chains & Mirrors", icon: GitBranch },
-  { key: "distros", label: "Distros & Targets", icon: Layers },
+  { key: "distros", label: "Targets & Tags", icon: Layers },
   { key: "env", label: "Env Cache & Snapshots", icon: RefreshCw },
   { key: "repos", label: "Repos & Keys", icon: KeyRound },
   { key: "workers", label: "Workers & Hooks", icon: Server },
 ];
 
 export function App() {
-  const [nav, setNav] = useState<NavKey>("overview");
+  const initialRoute = useRef<AppRoute>(
+    typeof window !== "undefined" ? parseHashRoute(window.location.hash) : parseHashRoute("")
+  );
+
+  const [nav, setNav] = useState<NavKey>(initialRoute.current.nav);
+  const [packagesTab, setPackagesTab] = useState<PackagesTab>(initialRoute.current.packagesTab);
+  const [selectedPackage, setSelectedPackage] = useState<string | null>(
+    initialRoute.current.selectedPackage
+  );
+  const [distrosTab, setDistrosTab] = useState<DistrosTab>(initialRoute.current.distrosTab);
+  const [selectedTag, setSelectedTag] = useState<string | null>(initialRoute.current.selectedTag);
+  const [selectedTarget, setSelectedTarget] = useState<string | null>(
+    initialRoute.current.selectedTarget
+  );
+  const [submitPrefill, setSubmitPrefill] = useState<SubmitPrefill | null>(() => {
+    const r = initialRoute.current;
+    if (r.nav === "submit" && (r.submitTarget || r.submitPackage)) {
+      return {
+        targetName: r.submitTarget ?? undefined,
+        packageName: r.submitPackage ?? undefined,
+        nonce: Date.now(),
+      };
+    }
+    return null;
+  });
+  const [impactSeed, setImpactSeed] = useState<ImpactLookupSeed | null>(() => {
+    const q = initialRoute.current.impactQuery;
+    if (q?.pkg) {
+      return {
+        pkgName: q.pkg,
+        version: q.version || undefined,
+        release: q.release || undefined,
+        arch: q.arch || undefined,
+        distro: q.distro || undefined,
+        nonce: Date.now(),
+      };
+    }
+    return null;
+  });
+
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const gChordTimerRef = useRef<number | null>(null);
+
   const [stats, setStats] = useState<OverviewStats | null>(null);
   const [packages, setPackages] = useState<PackageSummary[]>([]);
   const [builds, setBuilds] = useState<BuildRecord[]>([]);
@@ -85,8 +129,43 @@ export function App() {
   const [massRebuilds, setMassRebuilds] = useState<MassRebuildRecord[]>([]);
   const [mirrors, setMirrors] = useState<MirrorRecord[]>([]);
   const [selectedBuild, setSelectedBuild] = useState<BuildRecord | null>(null);
-  const [impactSeed, setImpactSeed] = useState<ImpactLookupSeed | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const applyRoute = useCallback((r: AppRoute) => {
+    setNav(r.nav);
+    setPackagesTab(r.packagesTab);
+    setSelectedPackage(r.selectedPackage);
+    setDistrosTab(r.distrosTab);
+    setSelectedTag(r.selectedTag);
+    setSelectedTarget(r.selectedTarget);
+    if (r.nav === "packages" && r.packagesTab === "impact" && r.impactQuery?.pkg) {
+      setImpactSeed({
+        pkgName: r.impactQuery.pkg,
+        version: r.impactQuery.version || undefined,
+        release: r.impactQuery.release || undefined,
+        arch: r.impactQuery.arch || undefined,
+        distro: r.impactQuery.distro || undefined,
+        nonce: Date.now(),
+      });
+    }
+    if (r.nav === "submit" && (r.submitTarget || r.submitPackage)) {
+      setSubmitPrefill({
+        targetName: r.submitTarget ?? undefined,
+        packageName: r.submitPackage ?? undefined,
+        nonce: Date.now(),
+      });
+    }
+    setMobileNavOpen(false);
+  }, []);
+
+  // Listen to browser Back/Forward hash navigation
+  useEffect(() => {
+    const onHashChange = () => {
+      applyRoute(parseHashRoute(window.location.hash));
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [applyRoute]);
 
   const loadAll = useCallback(async () => {
     try {
@@ -159,18 +238,198 @@ export function App() {
     return () => clearTimeout(timer);
   }, [notice]);
 
-  const handleSelectNav = (key: NavKey) => {
-    setNav(key);
-    setMobileNavOpen(false);
-  };
+  const handleSelectNav = useCallback(
+    (key: NavKey) => {
+      setNav(key);
+      if (key === "packages") {
+        setSelectedPackage(null);
+        setPackagesTab("list");
+        pushHash(buildHashRoute({ nav: "packages", packagesTab: "list" }));
+      } else if (key === "distros") {
+        setSelectedTag(null);
+        setSelectedTarget(null);
+        pushHash(buildHashRoute({ nav: "distros", distrosTab }));
+      } else {
+        pushHash(buildHashRoute({ nav: key }));
+      }
+      setMobileNavOpen(false);
+    },
+    [distrosTab]
+  );
 
-  const handleLookupImpact = (pkgName: string, version?: string) => {
+  const navigateToPackage = useCallback((name: string | null) => {
+    setNav("packages");
+    setPackagesTab("list");
+    setSelectedPackage(name);
+    pushHash(buildHashRoute({ nav: "packages", packagesTab: "list", selectedPackage: name }));
+    setMobileNavOpen(false);
+  }, []);
+
+  const navigateToPackagesTab = useCallback((tab: PackagesTab) => {
+    setNav("packages");
+    setSelectedPackage(null);
+    setPackagesTab(tab);
+    pushHash(buildHashRoute({ nav: "packages", packagesTab: tab }));
+  }, []);
+
+  const navigateToTag = useCallback((name: string | null) => {
+    setNav("distros");
+    setDistrosTab("tags");
+    setSelectedTarget(null);
+    setSelectedTag(name);
+    pushHash(buildHashRoute({ nav: "distros", distrosTab: "tags", selectedTag: name }));
+    setMobileNavOpen(false);
+  }, []);
+
+  const navigateToTarget = useCallback((name: string | null) => {
+    setNav("distros");
+    setDistrosTab("targets");
+    setSelectedTag(null);
+    setSelectedTarget(name);
+    pushHash(buildHashRoute({ nav: "distros", distrosTab: "targets", selectedTarget: name }));
+    setMobileNavOpen(false);
+  }, []);
+
+  const navigateToDistrosTab = useCallback((tab: DistrosTab) => {
+    setNav("distros");
+    setSelectedTag(null);
+    setSelectedTarget(null);
+    setDistrosTab(tab);
+    pushHash(buildHashRoute({ nav: "distros", distrosTab: tab }));
+  }, []);
+
+  const handleLookupImpact = useCallback((pkgName: string, version?: string) => {
     setImpactSeed({ pkgName, version, nonce: Date.now() });
     setNav("packages");
+    setSelectedPackage(null);
+    setPackagesTab("impact");
+    pushHash(
+      buildHashRoute({
+        nav: "packages",
+        packagesTab: "impact",
+        impactQuery: {
+          pkg: pkgName,
+          version: version ?? "",
+          release: "",
+          arch: "",
+          distro: "",
+        },
+      })
+    );
     setMobileNavOpen(false);
-  };
+  }, []);
 
-  const activeTitle = NAV_ITEMS.find((i) => i.key === nav)?.label ?? "buildit";
+  const handleUpdateImpactQuery = useCallback(
+    (q: { pkg: string; version: string; release: string; arch: string; distro: string } | null) => {
+      pushHash(
+        buildHashRoute({
+          nav: "packages",
+          packagesTab: "impact",
+          impactQuery: q,
+        }),
+        true
+      );
+    },
+    []
+  );
+
+  const navigateToSubmit = useCallback((opts?: { packageName?: string; targetName?: string }) => {
+    setSubmitPrefill({
+      packageName: opts?.packageName,
+      targetName: opts?.targetName,
+      nonce: Date.now(),
+    });
+    setNav("submit");
+    pushHash(
+      buildHashRoute({
+        nav: "submit",
+        submitPackage: opts?.packageName ?? null,
+        submitTarget: opts?.targetName ?? null,
+      })
+    );
+    setMobileNavOpen(false);
+  }, []);
+
+  // Global desktop keyboard shortcuts (`?`, `r`, and `g` navigation chords)
+  useEffect(() => {
+    const clearChord = () => {
+      if (gChordTimerRef.current !== null) {
+        window.clearTimeout(gChordTimerRef.current);
+        gChordTimerRef.current = null;
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (isTypingTarget(e.target)) return;
+      if (document.querySelector('[role="dialog"]')) return;
+
+      const key = e.key.toLowerCase();
+
+      if (gChordTimerRef.current !== null) {
+        clearChord();
+        if (key === "o") {
+          e.preventDefault();
+          handleSelectNav("overview");
+        } else if (key === "p") {
+          e.preventDefault();
+          navigateToPackagesTab("list");
+        } else if (key === "i") {
+          e.preventDefault();
+          navigateToPackagesTab("impact");
+        } else if (key === "b") {
+          e.preventDefault();
+          handleSelectNav("builds");
+        } else if (key === "s") {
+          e.preventDefault();
+          handleSelectNav("submit");
+        } else if (key === "t") {
+          e.preventDefault();
+          navigateToDistrosTab("targets");
+        } else if (key === "d") {
+          e.preventDefault();
+          navigateToDistrosTab("profiles");
+        }
+        return;
+      }
+
+      if (e.key === "?") {
+        e.preventDefault();
+        setShortcutHelpOpen(true);
+      } else if (key === "r") {
+        e.preventDefault();
+        loadAll();
+        flash("Refreshed");
+      } else if (key === "g") {
+        gChordTimerRef.current = window.setTimeout(() => {
+          gChordTimerRef.current = null;
+        }, 900);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      clearChord();
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [handleSelectNav, navigateToPackagesTab, navigateToDistrosTab, loadAll, flash]);
+
+  const activeTitle = (() => {
+    if (nav === "packages") {
+      if (selectedPackage) return "Package Detail";
+      if (packagesTab === "impact") return "Impact Lookup";
+      return "Packages";
+    }
+    if (nav === "distros") {
+      if (selectedTag) return "Tag Detail";
+      if (selectedTarget) return "Target Detail";
+      if (distrosTab === "tags") return "Tags";
+      if (distrosTab === "profiles") return "Distro Profiles";
+      return "Targets";
+    }
+    return NAV_ITEMS.find((i) => i.key === nav)?.label ?? "buildit";
+  })();
+
   const onlineWorkers = workers.filter((w) => w.status === "online").length;
 
   const sidebarContent = (
@@ -187,7 +446,7 @@ export function App() {
           type="button"
           onClick={() => setMobileNavOpen(false)}
           aria-label="Close navigation"
-          className="lg:hidden ml-2 p-1 rounded text-gray-400 hover:text-gray-700"
+          className="lg:hidden ml-2 p-1.5 rounded text-gray-400 hover:text-gray-700"
         >
           <X className="w-4 h-4" />
         </button>
@@ -200,7 +459,7 @@ export function App() {
               key={key}
               type="button"
               onClick={() => handleSelectNav(key)}
-              className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-md text-sm transition-colors ${
+              className={`w-full min-h-[40px] flex items-center gap-2.5 px-3 py-2 rounded-md text-sm transition-colors ${
                 active
                   ? "bg-blue-50 text-blue-700 font-medium"
                   : "text-gray-600 hover:bg-gray-50 hover:text-gray-900"
@@ -254,7 +513,7 @@ export function App() {
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation menu"
-              className="lg:hidden p-1.5 -ml-1 rounded-md text-gray-600 hover:bg-gray-100 hover:text-gray-900"
+              className="lg:hidden p-2 -ml-1.5 rounded-md text-gray-600 hover:bg-gray-100 hover:text-gray-900"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -268,8 +527,18 @@ export function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => setShortcutHelpOpen(true)}
+              title="Keyboard shortcuts (?)"
+              aria-label="Show keyboard shortcuts"
+              className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-gray-200 rounded-md hover:bg-gray-50 text-gray-600"
+            >
+              <Keyboard className="w-3.5 h-3.5" />
+              <kbd className="kbd-hint">?</kbd>
+            </button>
+            <button
+              type="button"
               onClick={loadAll}
-              className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium border border-gray-200 rounded-md hover:bg-gray-50 text-gray-700"
+              className="inline-flex items-center gap-1.5 min-h-[34px] px-2.5 sm:px-3 py-1.5 text-xs font-medium border border-gray-200 rounded-md hover:bg-gray-50 text-gray-700"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Refresh</span>
@@ -286,7 +555,7 @@ export function App() {
               profiles={profiles}
               snapshotCount={snapshots.length}
               onSelectBuild={setSelectedBuild}
-              onNewBuild={() => handleSelectNav("submit")}
+              onNewBuild={() => navigateToSubmit()}
             />
           )}
           {nav === "packages" && (
@@ -296,11 +565,18 @@ export function App() {
               profiles={profiles}
               workers={workers}
               builds={builds}
+              activeTab={packagesTab}
+              selectedPackage={selectedPackage}
               impactSeed={impactSeed}
+              onChangeTab={navigateToPackagesTab}
+              onSelectPackage={navigateToPackage}
+              onSelectTag={(t) => navigateToTag(t)}
+              onSelectTarget={(tg) => navigateToTarget(tg)}
               onSelectBuild={setSelectedBuild}
+              onUpdateImpactQuery={handleUpdateImpactQuery}
+              onSubmitForPackage={(pkgName) => navigateToSubmit({ packageName: pkgName })}
               onRefresh={loadAll}
               onNotify={flash}
-              onBuildPackage={() => handleSelectNav("submit")}
             />
           )}
           {nav === "builds" && (
@@ -309,6 +585,9 @@ export function App() {
               profiles={profiles}
               tags={tags}
               onSelect={setSelectedBuild}
+              onSelectPackage={(p) => navigateToPackage(p)}
+              onSelectTarget={(tg) => navigateToTarget(tg)}
+              onSelectTag={(t) => navigateToTag(t)}
               onRefresh={loadAll}
               onNotify={flash}
             />
@@ -317,10 +596,11 @@ export function App() {
             <SubmitView
               targets={targets}
               packages={packages}
+              prefill={submitPrefill}
               onSubmitted={async (b) => {
                 await loadAll();
                 setSelectedBuild(b);
-                setNav("builds");
+                handleSelectNav("builds");
                 flash(`Submitted ${b.nvr}`);
               }}
               onNotify={flash}
@@ -343,6 +623,17 @@ export function App() {
               profiles={profiles}
               tags={tags}
               targets={targets}
+              packages={packages}
+              builds={builds}
+              activeTab={distrosTab}
+              selectedTag={selectedTag}
+              selectedTarget={selectedTarget}
+              onChangeTab={navigateToDistrosTab}
+              onSelectTag={navigateToTag}
+              onSelectTarget={navigateToTarget}
+              onSelectPackage={(p) => navigateToPackage(p)}
+              onSelectBuild={setSelectedBuild}
+              onSubmitForTarget={(tgName) => navigateToSubmit({ targetName: tgName })}
               onRefresh={loadAll}
               onNotify={flash}
             />
@@ -376,13 +667,17 @@ export function App() {
 
       {/* Non-blocking toast notification */}
       {notice && (
-        <div className="fixed bottom-4 right-4 left-4 sm:left-auto z-50 sm:max-w-md flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-white border border-blue-200 shadow-lg text-xs text-blue-700">
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-4 right-4 left-4 sm:left-auto z-50 sm:max-w-md flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-lg bg-white border border-blue-200 shadow-lg text-xs text-blue-700"
+        >
           <span className="break-words">{notice}</span>
           <button
             type="button"
             onClick={() => setNotice(null)}
             aria-label="Dismiss notification"
-            className="text-blue-400 hover:text-blue-700 shrink-0"
+            className="text-blue-400 hover:text-blue-700 shrink-0 p-0.5"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -397,8 +692,13 @@ export function App() {
           onRefresh={loadAll}
           onNotify={flash}
           onLookupImpact={handleLookupImpact}
+          onSelectPackage={(p) => navigateToPackage(p)}
+          onSelectTarget={(tg) => navigateToTarget(tg)}
+          onSelectTag={(t) => navigateToTag(t)}
         />
       )}
+
+      {shortcutHelpOpen && <ShortcutHelpModal onClose={() => setShortcutHelpOpen(false)} />}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Copy, X } from "lucide-react";
 import { api, formatBytes, formatShortHash, formatTimestamp } from "../api";
+import { useEscape } from "../hooks/useKeyboardShortcuts";
 import { InstalledPackagesPanel } from "./InstalledPackagesPanel";
 import { StatusBadge } from "./StatusBadge";
 import type {
@@ -23,6 +24,9 @@ export function BuildDetailDrawer({
   onRefresh,
   onNotify,
   onLookupImpact,
+  onSelectPackage,
+  onSelectTarget,
+  onSelectTag,
 }: {
   build: BuildRecord;
   tags: TagRecord[];
@@ -30,7 +34,11 @@ export function BuildDetailDrawer({
   onRefresh: () => void;
   onNotify: (m: string) => void;
   onLookupImpact: (pkgName: string, version?: string) => void;
+  onSelectPackage?: (name: string) => void;
+  onSelectTarget?: (name: string) => void;
+  onSelectTag?: (name: string) => void;
 }) {
+  useEscape(onClose);
   const [tab, setTab] = useState<DrawerTab>("logs");
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [logsLoading, setLogsLoading] = useState(true);
@@ -151,7 +159,12 @@ export function BuildDetailDrawer({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-full sm:max-w-3xl bg-white border-l border-gray-200 h-full flex flex-col shadow-xl">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Build details for ${build.nvr}`}
+        className="w-full sm:max-w-3xl bg-white border-l border-gray-200 h-full flex flex-col shadow-xl"
+      >
         {/* Header */}
         <div className="px-4 sm:px-6 py-4 border-b border-gray-200 space-y-3">
           <div className="flex items-start justify-between gap-3">
@@ -167,11 +180,73 @@ export function BuildDetailDrawer({
                   </span>
                 )}
               </div>
-              <div className="text-xs text-gray-500 mt-1 font-mono break-all">
-                {build.distro_profile_id} · {build.arches.join(", ") || "default"} ·{" "}
-                {build.target_name}
-                {build.source_commit ? ` · ${build.source_commit.slice(0, 7)}` : ""}
+              <div className="text-xs text-gray-500 mt-1 font-mono break-all flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                {onSelectPackage ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onSelectPackage(build.package_name);
+                    }}
+                    className="text-blue-600 hover:text-blue-700 hover:underline"
+                  >
+                    {build.package_name}
+                  </button>
+                ) : (
+                  <span>{build.package_name}</span>
+                )}
+                <span>·</span>
+                <span>{build.distro_profile_id}</span>
+                <span>·</span>
+                <span>{build.arches.join(", ") || "default"}</span>
+                <span>·</span>
+                {onSelectTarget ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onSelectTarget(build.target_name);
+                    }}
+                    className="text-blue-600 hover:text-blue-700 hover:underline"
+                  >
+                    {build.target_name}
+                  </button>
+                ) : (
+                  <span>{build.target_name}</span>
+                )}
+                {build.source_commit ? (
+                  <>
+                    <span>·</span>
+                    <span>{build.source_commit.slice(0, 7)}</span>
+                  </>
+                ) : null}
               </div>
+              {build.tags.length > 0 && (
+                <div className="flex flex-wrap gap-1 mt-1.5">
+                  {build.tags.map((tg) =>
+                    onSelectTag ? (
+                      <button
+                        key={tg}
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onSelectTag(tg);
+                        }}
+                        className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700 hover:border-blue-300 hover:text-blue-700"
+                      >
+                        {tg}
+                      </button>
+                    ) : (
+                      <span
+                        key={tg}
+                        className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-gray-50 border border-gray-200 text-gray-700"
+                      >
+                        {tg}
+                      </span>
+                    )
+                  )}
+                </div>
+              )}
               <div className="text-[11px] text-gray-400 font-mono mt-0.5 break-all">
                 id: {build.id}
               </div>
