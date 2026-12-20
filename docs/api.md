@@ -90,9 +90,17 @@ JWTs, or configured SSO proxy headers) when `BUILDIT_AUTH_REQUIRED=1`.
 - `GET /api/v1/keys` - List public key metadata only (never private keys)
 - `GET /keys/{key_file}` - Export public key (`.pub` suffix accepted)
 - `GET /api/v1/audit` - List audit log entries
-- `GET / POST /api/v1/webhooks` - List or create webhook rules (optional
-  `status_token` for PR/commit check write-back)
+- `GET / POST /api/v1/webhooks` - List or create webhook rules (protected by
+  `AuthProvider`; secrets redacted, returns `has_status_token` and
+  `callback_path`; supports optional `package_name`, `api_base_url`,
+  `status_token`, `scratch_on_pr`, and `scratch_on_push`)
+- `PATCH / DELETE /api/v1/webhooks/{id}` - Update, enable/disable, rotate
+  secrets, clear `status_token`, or delete a webhook rule (protected)
 - `POST /api/v1/webhooks/{provider}/{id}` - GitHub/GitLab/Gitea webhook
+  receiver (signature/token verified; filters `ping`, deleted refs, PR/MR
+  actions, and comma-separated `branch_pattern` globs; records `source_commit`
+  at enqueue time, emits `pending`/terminal/canceled commit status write-backs
+  linking to `/#/builds/{id}`, and resolves exact NVR from built artifacts)
 - `GET / POST /api/v1/mirrors` - List or register multi-region mirrors / CDN
 - `DELETE /api/v1/mirrors/{id}` - Remove a mirror
 - `POST /api/v1/mirrors/{id}/sync` - Trigger mirror sync

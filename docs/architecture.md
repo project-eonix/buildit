@@ -57,9 +57,13 @@
 5. **Immutable formal NVRs**: once a formal build (`is_scratch = false`)
    succeeds, `(distro_profile_id, nvr)` cannot be overwritten. PR/test builds
    use `is_scratch = true`.
-6. **Webhook verification**: verifies GitHub (`X-Hub-Signature-256`), Gitea
-   (`X-Gitea-Signature`), and GitLab (`X-Gitlab-Token`) using constant-time
-   comparisons, with configurable self-hosted VCS API endpoints.
+6. **Webhook verification and lifecycle**: management routes (`/api/v1/webhooks`
+   and `/api/v1/webhooks/{id}`) enforce `AuthProvider` and redact secrets.
+   Receivers verify GitHub (`X-Hub-Signature-256`), Gitea (`X-Gitea-Signature`),
+   and GitLab (`X-Gitlab-Token`) using constant-time comparisons, filter events
+   and `branch_pattern` globs, persist `source_commit` at enqueue time, resolve
+   exact NVRs from built artifacts, and write back `pending`/terminal/canceled
+   statuses to configurable self-hosted VCS API endpoints.
 
 ## 3. Pluggable Auth (`AuthProvider`)
 
