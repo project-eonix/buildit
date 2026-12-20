@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use buildit_core::{
     CompileCacheConfig, CompileCacheMode, ContainerRuntime, DistroProfile, ImageBuildSpec,
-    RuntimeLogLine,
+    RuntimeLogLine, WorkerFileConfig,
 };
 use buildit_distro::load_profile_file;
-use buildit_runtime::{DockerBuildKitRuntime, KubernetesPodRuntime};
+use buildit_runtime::{DockerBuildKitRuntime, build_runtime};
 use buildit_storage::OciRegistryClient;
 use buildit_worker::{
     PipelineExecutionRequest, build_pipeline_plan, classify_artifact_kind,
@@ -62,22 +62,11 @@ enum Commands {
         #[arg(long, default_value = ".buildit-worker-tmp")]
         work_dir: PathBuf,
     },
-    /// Register with buildit-hub, poll real task leases, run Docker builds, and upload artifacts.
+    /// Register with buildit-hub, poll task leases, execute builds via the configured runtime, and upload artifacts.
     Agent {
-        #[arg(long, env = "BUILDIT_HUB_URL", default_value = "http://127.0.0.1:8080")]
-        hub_url: String,
-        #[arg(long, env = "BUILDIT_WORKER_NAME", default_value = "worker-local")]
-        name: String,
-        #[arg(long, env = "BUILDIT_WORKER_ARCH", default_value = "aarch64")]
-        arch: String,
-        #[arg(long, env = "BUILDIT_REGISTRY", default_value = "127.0.0.1:5000")]
-        registry: String,
-        #[arg(long, env = "BUILDIT_WORKER_TOKEN")]
-        token: Option<String>,
-        #[arg(long, env = "BUILDIT_RUNTIME_KIND", default_value = "docker")]
-        runtime_kind: String,
-        #[arg(long, default_value = ".buildit-worker-work")]
-        work_dir: PathBuf,
+        /// Path to the worker YAML configuration file.
+        #[arg(long, env = "BUILDIT_CONFIG")]
+        config: Option<PathBuf>,
     },
 }
 
@@ -152,15 +141,15 @@ async fn main() -> Result<()> {
             work_dir,
         } => {
             let loaded = load_profile_file(&profile)?;
+            let rt = DockerBuildKitRuntime::default();
             let prep = clone_and_prepare_git_source(&source_uri, &source_ref, &loaded, &work_dir).await?;
-            let deps = extract_deps_sandboxed(&sandbox_image_for(&loaded), &prep.recipe_dir, &loaded)
+            let deps = extract_deps_sandboxed(&rt, &sandbox_image_for(&loaded), &prep.recipe_dir, &loaded)
                 .await
                 .unwrap_or_default();
             info!(?deps, commit = ?prep.commit_sha, "stage 0 prep finished");
 
             let out_dir = work_dir.join("out");
             let _ = tokio::fs::remove_dir_all(&out_dir).await;
-            let rt = DockerBuildKitRuntime::default();
             let oci = OciRegistryClient::new(true);
             let req = PipelineExecutionRequest {
                 build_id: uuid::Uuid::new_v4().to_string(),
@@ -188,51 +177,38 @@ async fn main() -> Result<()> {
                 "artifacts": artifacts,
             }))?);
         }
-        Commands::Agent {
-            hub_url,
-            name,
-            arch,
-            registry,
-            token,
-            runtime_kind,
-            work_dir,
-        } => {
-            run_agent(hub_url, name, arch, registry, token, runtime_kind, work_dir).await?;
+        Commands::Agent { config } => {
+            let cfg = match config {
+                Some(path) => {
+                    info!(path = %path.display(), "loading buildit-worker YAML configuration");
+                    WorkerFileConfig::load_yaml(&path)?
+                }
+                None => {
+                    warn!("no --config / BUILDIT_CONFIG provided; using default local Docker worker configuration");
+                    WorkerFileConfig::default()
+                }
+            };
+            let token = std::env::var("BUILDIT_WORKER_TOKEN")
+                .ok()
+                .filter(|s| !s.is_empty());
+            run_agent(cfg, token).await?;
         }
     }
     Ok(())
 }
 
-async fn run_agent(
-    hub_url: String,
-    name: String,
-    arch: String,
-    registry: String,
-    token: Option<String>,
-    runtime_kind: String,
-    work_dir: PathBuf,
-) -> Result<()> {
+async fn run_agent(cfg: WorkerFileConfig, token: Option<String>) -> Result<()> {
     let client = reqwest::Client::new();
-    let base = hub_url.trim_end_matches('/').to_string();
+    let base = cfg.hub_url.trim_end_matches('/').to_string();
     let reg_url = format!("{base}/api/v1/workers/register");
 
-    let runtime: Box<dyn ContainerRuntime> = if runtime_kind.eq_ignore_ascii_case("kubernetes") {
-        let ns = std::env::var("BUILDIT_K8S_NAMESPACE").unwrap_or_else(|_| "buildit".into());
-        let sa = std::env::var("BUILDIT_K8S_SERVICE_ACCOUNT")
-            .unwrap_or_else(|_| "buildit-worker".into());
-        let rc = std::env::var("BUILDIT_K8S_RUNTIME_CLASS")
-            .ok()
-            .filter(|s| !s.is_empty());
-        Box::new(KubernetesPodRuntime::new(ns, sa, rc))
-    } else {
-        Box::new(DockerBuildKitRuntime::default())
-    };
+    let runtime: Box<dyn ContainerRuntime> = build_runtime(&cfg.runtime)?;
 
     let mut req = client.post(&reg_url).json(&RegisterPayload {
-        name: &name,
-        arch: &arch,
+        name: &cfg.name,
+        arch: &cfg.arch,
         runtime_kind: runtime.kind(),
-        concurrency: 1,
+        concurrency: cfg.concurrency,
     });
     if let Some(tok) = &token {
         req = req.bearer_auth(tok);
@@ -247,9 +223,18 @@ async fn run_agent(
         .and_then(|v| v.as_str())
         .context("missing worker id in register response")?
         .to_string();
-    info!(worker_id = %worker_id, arch = %arch, runtime = %runtime.kind(), registry = %registry, "registered buildit-worker agent");
+    info!(
+        worker_id = %worker_id,
+        name = %cfg.name,
+        arch = %cfg.arch,
+        runtime = %runtime.kind(),
+        registry = %cfg.registry,
+        "registered buildit-worker agent"
+    );
 
     let oci = OciRegistryClient::new(true);
+    let jobs_root = cfg.work_dir.join("jobs");
+    tokio::fs::create_dir_all(&jobs_root).await?;
 
     loop {
         // 1. Heartbeat
@@ -264,7 +249,7 @@ async fn run_agent(
         // 2. Poll task lease matching our arch
         let mut lease_req = client
             .post(format!("{base}/api/v1/workers/{worker_id}/lease"))
-            .json(&json!({ "arch": arch }));
+            .json(&json!({ "arch": cfg.arch }));
         if let Some(tok) = &token {
             lease_req = lease_req.bearer_auth(tok);
         }
@@ -300,8 +285,8 @@ async fn run_agent(
             &client,
             &base,
             token.as_deref(),
-            &registry,
-            &work_dir,
+            &cfg,
+            &jobs_root,
             runtime.as_ref(),
             &oci,
             &task,
@@ -326,14 +311,14 @@ async fn execute_leased_task(
     client: &reqwest::Client,
     base: &str,
     token: Option<&str>,
-    registry: &str,
-    work_root: &Path,
+    cfg: &WorkerFileConfig,
+    jobs_root: &Path,
     runtime: &dyn ContainerRuntime,
     oci: &OciRegistryClient,
     task: &LeasedTask,
 ) -> Result<()> {
     let profile = buildit_distro::parse_and_validate_profile(&task.profile_yaml)?;
-    let job_dir = work_root.join(&task.task_id);
+    let job_dir = jobs_root.join(&task.task_id);
     let _ = tokio::fs::remove_dir_all(&job_dir).await;
     tokio::fs::create_dir_all(&job_dir).await?;
 
@@ -365,7 +350,7 @@ async fn execute_leased_task(
         clone_and_prepare_git_source(&task.source_uri, &task.source_ref, &profile, &job_dir)
             .await?;
 
-    // Stream Docker/BuildKit runtime logs to hub
+    // Stream runtime logs to hub
     let (log_tx, mut log_rx) = mpsc::channel::<RuntimeLogLine>(256);
     let log_client = client.clone();
     let log_url = format!("{base}/api/v1/tasks/{}/logs", task.task_id);
@@ -391,7 +376,7 @@ async fn execute_leased_task(
         &profile,
         &task.arch,
         &task.repo_snapshot_id,
-        registry,
+        &cfg.registry,
         &[],
         BTreeMap::new(),
     )?;
@@ -436,9 +421,10 @@ async fn execute_leased_task(
         runtime.push_image(&base_plan.base_image_ref).await?;
     }
 
-    // Stage 0 sandboxed dep extraction (NEVER swallow errors!)
+    // Stage 0 sandboxed dep extraction via ContainerRuntime (NEVER swallow errors!)
     let mut deps =
-        extract_deps_sandboxed(&base_plan.base_image_ref, &prep.recipe_dir, &profile).await?;
+        extract_deps_sandboxed(runtime, &base_plan.base_image_ref, &prep.recipe_dir, &profile)
+            .await?;
     for d in &task.extra_deps {
         if !deps.contains(d) {
             deps.push(d.clone());
@@ -456,7 +442,7 @@ async fn execute_leased_task(
     )
     .await;
 
-    // Stage 1 + Stage 2: real base/buildroot cache + offline (--network=none) build
+    // Stage 1 + Stage 2: real base/buildroot cache + offline isolated build
     let out_dir = job_dir.join("out");
     let req = PipelineExecutionRequest {
         build_id: task.build_id.clone(),
@@ -464,7 +450,7 @@ async fn execute_leased_task(
         profile: profile.clone(),
         arch: task.arch.clone(),
         repo_snapshot_id: task.repo_snapshot_id.clone(),
-        registry: registry.to_string(),
+        registry: cfg.registry.clone(),
         source_uri: task.source_uri.clone(),
         source_ref: task.source_ref.clone(),
         source_commit: prep.commit_sha,
@@ -477,10 +463,9 @@ async fn execute_leased_task(
         push_to_registry: true,
         compile_cache: Some(CompileCacheConfig {
             mode: task.compile_cache_mode,
-            tool: std::env::var("BUILDIT_COMPILE_CACHE_TOOL")
-                .unwrap_or_else(|_| "sccache".into()),
-            s3_endpoint: std::env::var("BUILDIT_S3_ENDPOINT").ok(),
-            s3_bucket: std::env::var("BUILDIT_S3_BUCKET").ok(),
+            tool: cfg.compile_cache.tool.clone(),
+            s3_endpoint: cfg.compile_cache.s3_endpoint.clone(),
+            s3_bucket: cfg.compile_cache.s3_bucket.clone(),
             s3_prefix: format!("compile-cache/{}/{}", profile.profile_key(), task.arch),
         }),
     };

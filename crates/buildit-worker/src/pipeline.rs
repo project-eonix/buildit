@@ -330,6 +330,7 @@ pub async fn run_build_pipeline(
                 image: plan.buildroot_image_ref.clone(),
                 step,
                 mounts,
+                secret_mounts: Vec::new(),
                 memory_limit_mb: Some(4096),
                 cpus: None,
                 timeout_secs: 3600,

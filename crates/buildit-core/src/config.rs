@@ -1,0 +1,538 @@
+//! Structured YAML configuration models for `buildit-hub` and `buildit-worker`.
+//!
+//! Non-sensitive configuration lives exclusively in YAML config files
+//! (`--config` / `BUILDIT_CONFIG`). Sensitive credentials (tokens, database
+//! URLs, S3 keys, OIDC secrets) are read exclusively from environment
+//! variables and never stored in YAML files.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("failed to read config file '{path}': {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("failed to parse YAML config '{path}': {source}")]
+    Yaml {
+        path: PathBuf,
+        #[source]
+        source: serde_yaml::Error,
+    },
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RuntimeKind {
+    #[default]
+    Docker,
+    Kubernetes,
+}
+
+impl RuntimeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Docker => "docker",
+            Self::Kubernetes => "kubernetes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum DockerMountMode {
+    /// Detect `/.dockerenv`: use `copy` inside containers (DooD) and `bind` on bare-metal.
+    #[default]
+    Auto,
+    /// Direct host bind mounts (`-v host:container`), zero-copy on bare-metal.
+    Bind,
+    /// `docker create` + `docker cp` + `docker start` + `docker cp`, works in DooD without host path mapping.
+    Copy,
+}
+
+fn default_docker_binary() -> String {
+    "docker".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerRuntimeConfig {
+    #[serde(default = "default_docker_binary")]
+    pub binary: String,
+    #[serde(default)]
+    pub use_buildx: bool,
+    #[serde(default)]
+    pub mount_mode: DockerMountMode,
+}
+
+impl Default for DockerRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            binary: default_docker_binary(),
+            use_buildx: false,
+            mount_mode: DockerMountMode::Auto,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum PvcAccessMode {
+    /// ReadWriteOnce: pin spawned Pods to the controller Pod's node.
+    #[default]
+    Rwo,
+    /// ReadWriteMany: allow spawned Pods to schedule on any node.
+    Rwx,
+}
+
+fn default_k8s_namespace() -> String {
+    "buildit".into()
+}
+
+fn default_k8s_service_account() -> String {
+    "buildit-worker".into()
+}
+
+fn default_buildctl_bin() -> String {
+    "buildctl".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KubernetesRuntimeConfig {
+    #[serde(default = "default_k8s_namespace")]
+    pub namespace: String,
+    #[serde(default = "default_k8s_service_account")]
+    pub service_account: String,
+    #[serde(default)]
+    pub runtime_class: Option<String>,
+    /// Shared PVC name mounted at `work_dir`. Supports `${POD_NAME}` expansion
+    /// for StatefulSet per-replica PVCs (e.g. `work-${POD_NAME}`).
+    #[serde(default)]
+    pub work_pvc: String,
+    /// Mount root of `work_pvc` inside the controller Pod (used to compute `subPath`).
+    #[serde(default)]
+    pub work_dir: PathBuf,
+    #[serde(default)]
+    pub pvc_access_mode: PvcAccessMode,
+    /// Optional explicit node name override; when omitted in RWO mode,
+    /// Downward API env `NODE_NAME` is used.
+    #[serde(default)]
+    pub node_name: Option<String>,
+    /// Rootless BuildKit daemon address (e.g. `tcp://buildkitd.buildit.svc.cluster.local:1234`).
+    #[serde(default)]
+    pub buildkit_addr: Option<String>,
+    #[serde(default = "default_buildctl_bin")]
+    pub buildctl_bin: String,
+    #[serde(default)]
+    pub image_pull_secrets: Vec<String>,
+}
+
+impl Default for KubernetesRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            namespace: default_k8s_namespace(),
+            service_account: default_k8s_service_account(),
+            runtime_class: None,
+            work_pvc: String::new(),
+            work_dir: PathBuf::new(),
+            pvc_access_mode: PvcAccessMode::Rwo,
+            node_name: None,
+            buildkit_addr: None,
+            buildctl_bin: default_buildctl_bin(),
+            image_pull_secrets: Vec::new(),
+        }
+    }
+}
+
+impl KubernetesRuntimeConfig {
+    /// Resolve runtime placeholders (`${POD_NAME}`) and Downward API `NODE_NAME`.
+    pub fn resolved(&self) -> Self {
+        let mut out = self.clone();
+        out.work_pvc = expand_pod_template(&out.work_pvc);
+        if out.node_name.is_none() {
+            out.node_name = std::env::var("NODE_NAME").ok().filter(|s| !s.is_empty());
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    #[serde(default)]
+    pub kind: RuntimeKind,
+    #[serde(default)]
+    pub docker: DockerRuntimeConfig,
+    #[serde(default)]
+    pub kubernetes: KubernetesRuntimeConfig,
+}
+
+fn default_bind() -> String {
+    "0.0.0.0:8080".into()
+}
+
+fn default_profiles_dir() -> PathBuf {
+    PathBuf::from("profiles")
+}
+
+fn default_data_dir() -> PathBuf {
+    PathBuf::from(".buildit-data")
+}
+
+fn default_registry() -> String {
+    "127.0.0.1:5000".into()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_s3_region() -> String {
+    "us-east-1".into()
+}
+
+fn default_roles_claim() -> String {
+    "roles".into()
+}
+
+fn default_rpm_signer_image() -> String {
+    "buildit-signer:dev".into()
+}
+
+fn default_public_keys_dir() -> PathBuf {
+    PathBuf::from(".dev-secrets")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct S3FileConfig {
+    pub endpoint: String,
+    pub bucket: String,
+    #[serde(default = "default_s3_region")]
+    pub region: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OidcFileConfig {
+    pub issuer: String,
+    pub client_id: String,
+    #[serde(default = "default_roles_claim")]
+    pub roles_claim: String,
+    #[serde(default)]
+    pub rs256_pubkey_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignerFileConfig {
+    #[serde(default = "default_rpm_signer_image")]
+    pub rpm_image: String,
+    #[serde(default)]
+    pub apk_image: Option<String>,
+    /// Directory containing ONLY public keys for hub API/UI discovery.
+    #[serde(default = "default_public_keys_dir")]
+    pub public_keys_dir: PathBuf,
+    /// Docker mode: local directory containing signing private keys (mounted
+    /// read-only only into ephemeral signer containers).
+    #[serde(default)]
+    pub secrets_dir: Option<PathBuf>,
+    /// Kubernetes mode: Secret name containing GPG private key material,
+    /// mounted ONLY into ephemeral offline Signer Pods.
+    #[serde(default)]
+    pub gpg_secret_name: Option<String>,
+    /// Kubernetes mode: Secret name containing abuild RSA key material,
+    /// mounted ONLY into ephemeral offline Signer Pods.
+    #[serde(default)]
+    pub abuild_secret_name: Option<String>,
+}
+
+impl Default for SignerFileConfig {
+    fn default() -> Self {
+        Self {
+            rpm_image: default_rpm_signer_image(),
+            apk_image: None,
+            public_keys_dir: default_public_keys_dir(),
+            secrets_dir: Some(PathBuf::from(".dev-secrets")),
+            gpg_secret_name: None,
+            abuild_secret_name: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HubFileConfig {
+    #[serde(default = "default_bind")]
+    pub bind: String,
+    #[serde(default = "default_profiles_dir")]
+    pub profiles_dir: PathBuf,
+    #[serde(default = "default_data_dir")]
+    pub data_dir: PathBuf,
+    #[serde(default = "default_registry")]
+    pub registry: String,
+    #[serde(default)]
+    pub auth_required: bool,
+    #[serde(default = "default_true")]
+    pub real_workers: bool,
+    #[serde(default)]
+    pub otel_endpoint: Option<String>,
+    #[serde(default)]
+    pub sso_user_header: Option<String>,
+    #[serde(default)]
+    pub s3: Option<S3FileConfig>,
+    #[serde(default)]
+    pub oidc: Option<OidcFileConfig>,
+    #[serde(default)]
+    pub signer: SignerFileConfig,
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
+}
+
+impl Default for HubFileConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_bind(),
+            profiles_dir: default_profiles_dir(),
+            data_dir: default_data_dir(),
+            registry: default_registry(),
+            auth_required: false,
+            real_workers: true,
+            otel_endpoint: None,
+            sso_user_header: None,
+            s3: None,
+            oidc: None,
+            signer: SignerFileConfig::default(),
+            runtime: RuntimeConfig::default(),
+        }
+    }
+}
+
+impl HubFileConfig {
+    pub fn load_yaml(path: &Path) -> Result<Self, ConfigError> {
+        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut cfg: Self = serde_yaml::from_str(&raw).map_err(|source| ConfigError::Yaml {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if cfg.runtime.kubernetes.work_dir.as_os_str().is_empty() {
+            cfg.runtime.kubernetes.work_dir = cfg.data_dir.clone();
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.runtime.kind == RuntimeKind::Kubernetes {
+            if self.runtime.kubernetes.work_pvc.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "runtime.kubernetes.work_pvc must be set when runtime.kind is kubernetes".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_hub_url() -> String {
+    "http://127.0.0.1:8080".into()
+}
+
+fn default_worker_name() -> String {
+    "worker-local".into()
+}
+
+fn default_worker_arch() -> String {
+    match std::env::consts::ARCH {
+        "aarch64" => "aarch64".into(),
+        _ => "x86_64".into(),
+    }
+}
+
+fn default_worker_work_dir() -> PathBuf {
+    PathBuf::from(".buildit-worker-work")
+}
+
+fn default_concurrency() -> u32 {
+    1
+}
+
+fn default_compile_cache_tool() -> String {
+    "sccache".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerCompileCacheConfig {
+    #[serde(default = "default_compile_cache_tool")]
+    pub tool: String,
+    #[serde(default)]
+    pub s3_endpoint: Option<String>,
+    #[serde(default)]
+    pub s3_bucket: Option<String>,
+}
+
+impl Default for WorkerCompileCacheConfig {
+    fn default() -> Self {
+        Self {
+            tool: default_compile_cache_tool(),
+            s3_endpoint: None,
+            s3_bucket: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerFileConfig {
+    #[serde(default = "default_hub_url")]
+    pub hub_url: String,
+    /// Supports `${POD_NAME}` expansion for StatefulSet workers.
+    #[serde(default = "default_worker_name")]
+    pub name: String,
+    #[serde(default = "default_worker_arch")]
+    pub arch: String,
+    #[serde(default = "default_registry")]
+    pub registry: String,
+    #[serde(default = "default_worker_work_dir")]
+    pub work_dir: PathBuf,
+    #[serde(default = "default_concurrency")]
+    pub concurrency: u32,
+    #[serde(default)]
+    pub compile_cache: WorkerCompileCacheConfig,
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
+}
+
+impl Default for WorkerFileConfig {
+    fn default() -> Self {
+        Self {
+            hub_url: default_hub_url(),
+            name: default_worker_name(),
+            arch: default_worker_arch(),
+            registry: default_registry(),
+            work_dir: default_worker_work_dir(),
+            concurrency: default_concurrency(),
+            compile_cache: WorkerCompileCacheConfig::default(),
+            runtime: RuntimeConfig::default(),
+        }
+    }
+}
+
+impl WorkerFileConfig {
+    pub fn load_yaml(path: &Path) -> Result<Self, ConfigError> {
+        let raw = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        let mut cfg: Self = serde_yaml::from_str(&raw).map_err(|source| ConfigError::Yaml {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        cfg.name = expand_pod_template(&cfg.name);
+        if cfg.runtime.kubernetes.work_dir.as_os_str().is_empty() {
+            cfg.runtime.kubernetes.work_dir = cfg.work_dir.clone();
+        }
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.runtime.kind == RuntimeKind::Kubernetes {
+            if self.runtime.kubernetes.work_pvc.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "runtime.kubernetes.work_pvc must be set when runtime.kind is kubernetes".into(),
+                ));
+            }
+            if self
+                .runtime
+                .kubernetes
+                .buildkit_addr
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(ConfigError::Invalid(
+                    "runtime.kubernetes.buildkit_addr must be set for Kubernetes workers".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Expand `${POD_NAME}` using Kubernetes Downward API `POD_NAME` (falling back
+/// to `HOSTNAME`) so static ConfigMaps work cleanly across StatefulSet replicas.
+pub fn expand_pod_template(input: &str) -> String {
+    if !input.contains("${POD_NAME}") {
+        return input.to_string();
+    }
+    let pod_name = std::env::var("POD_NAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "local".into());
+    input.replace("${POD_NAME}", &pod_name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_k8s_worker_yaml_and_validate() {
+        let yaml = r#"
+hub_url: http://buildit-hub.buildit.svc.cluster.local:8080
+name: worker-x86_64-${POD_NAME}
+arch: x86_64
+registry: registry.buildit.svc.cluster.local:5000
+work_dir: /var/lib/buildit-worker
+runtime:
+  kind: kubernetes
+  kubernetes:
+    namespace: buildit
+    service_account: buildit-worker
+    work_pvc: work-${POD_NAME}
+    pvc_access_mode: RWO
+    buildkit_addr: tcp://buildkitd.buildit.svc.cluster.local:1234
+"#;
+        let cfg: WorkerFileConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.runtime.kind, RuntimeKind::Kubernetes);
+        assert_eq!(cfg.runtime.kubernetes.pvc_access_mode, PvcAccessMode::Rwo);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn k8s_worker_config_requires_work_pvc_and_buildkit_addr() {
+        let mut cfg = WorkerFileConfig::default();
+        cfg.runtime.kind = RuntimeKind::Kubernetes;
+        assert!(cfg.validate().is_err());
+        cfg.runtime.kubernetes.work_pvc = "work-0".into();
+        assert!(cfg.validate().is_err());
+        cfg.runtime.kubernetes.buildkit_addr = Some("tcp://buildkitd:1234".into());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn parse_docker_hub_yaml_defaults() {
+        let yaml = r#"
+bind: 0.0.0.0:8080
+registry: registry:5000
+runtime:
+  kind: docker
+  docker:
+    mount_mode: auto
+signer:
+  rpm_image: buildit-signer:0.1.0
+  public_keys_dir: /etc/buildit/pubkeys
+  secrets_dir: /run/secrets/buildit-signer
+"#;
+        let cfg: HubFileConfig = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(cfg.runtime.kind, RuntimeKind::Docker);
+        assert_eq!(cfg.runtime.docker.mount_mode, DockerMountMode::Auto);
+        assert!(cfg.validate().is_ok());
+    }
+}

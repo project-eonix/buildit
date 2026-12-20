@@ -143,9 +143,12 @@ mod tests {
             HubConfig {
                 registry: "127.0.0.1:5000".into(),
                 data_dir: std::env::temp_dir().join(format!("buildit-obs-{}", Uuid::new_v4())),
-                dev_secrets_dir: PathBuf::from("../../.dev-secrets"),
-                rpm_signer_image: "buildit-signer:dev".into(),
-                apk_signer_image: "127.0.0.1:5000/test".into(),
+                signer: buildit_core::SignerFileConfig {
+                    public_keys_dir: PathBuf::from("../../.dev-secrets"),
+                    secrets_dir: Some(PathBuf::from("../../.dev-secrets")),
+                    ..Default::default()
+                },
+                runtime: buildit_core::RuntimeConfig::default(),
                 auth_required: false,
                 real_workers: true,
                 s3: None,

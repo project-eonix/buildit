@@ -73,7 +73,7 @@ RUN mkdir -p /rootfs/etc/apk/keys \
     && cp -a /etc/apk/keys/* /rootfs/etc/apk/keys/ 2>/dev/null || true \
     && printf '{repos_escaped}' > /rootfs/etc/apk/repositories \
     && apk --root /rootfs --initdb --no-cache --repositories-file /rootfs/etc/apk/repositories add {pkgs} \
-    && (chroot /rootfs id -u {build_user} >/dev/null 2>&1 || chroot /rootfs adduser -D -G abuild {build_user}) \
+    && (chroot /rootfs id -u {build_user} >/dev/null 2>&1 || chroot /rootfs adduser -D -u 1000 -G abuild {build_user}) \
     && mkdir -p /rootfs/home/{build_user}/.abuild /rootfs/var/cache/distfiles \
     && chroot /rootfs chown -R {build_user}:abuild /home/{build_user} /var/cache/distfiles
 
@@ -103,7 +103,7 @@ LABEL org.buildit.layer="base" \
 FROM {base_digest}
 RUN printf '{repos_escaped}' > /etc/apk/repositories \
     && apk add --no-cache {pkgs} \
-    && (id -u {build_user} >/dev/null 2>&1 || adduser -D -G abuild {build_user}) \
+    && (id -u {build_user} >/dev/null 2>&1 || adduser -D -u 1000 -G abuild {build_user}) \
     && mkdir -p /home/{build_user}/.abuild /var/cache/distfiles \
     && chown -R {build_user}:abuild /home/{build_user} /var/cache/distfiles
 ENV LC_ALL=C.UTF-8 HOME=/home/{build_user}

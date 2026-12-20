@@ -1,12 +1,18 @@
 //! Core domain types, traits, and deterministic cache hashing for buildit.
 
 pub mod auth;
+pub mod config;
 pub mod driver;
 pub mod env_key;
 pub mod model;
 pub mod runtime;
 
 pub use auth::{AuthError, AuthProvider, Principal, Role};
+pub use config::{
+    ConfigError, DockerMountMode, DockerRuntimeConfig, HubFileConfig, KubernetesRuntimeConfig,
+    OidcFileConfig, PvcAccessMode, RuntimeConfig, RuntimeKind, S3FileConfig, SignerFileConfig,
+    WorkerCompileCacheConfig, WorkerFileConfig, expand_pod_template,
+};
 pub use driver::{
     BuildContext, ContainerStep, DistroDriver, DriverError, RenderedCommand, RepoIndexRequest,
     SignRequest,
@@ -21,4 +27,7 @@ pub use model::{
     LogEntry, RepoConfig, RepoMutability, RepoSnapshotRecord, RepoSyncPolicy, RepositoryDef,
     SignAlgo, SourceConfig, SourceType, TaskKind, TaskState,
 };
-pub use runtime::{BindMount, ContainerRuntime, ImageBuildSpec, RunOptions, RuntimeError, RuntimeLogLine};
+pub use runtime::{
+    BindMount, ContainerRuntime, ImageBuildSpec, RunOptions, RuntimeError, RuntimeLogLine,
+    SecretMount,
+};

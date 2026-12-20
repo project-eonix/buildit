@@ -84,7 +84,7 @@ RUN mkdir -p /rootfs/etc/yum.repos.d /rootfs/etc/pki/rpm-gpg /tmp/buildit-repos 
     && cp /tmp/buildit-repos/buildit.repo /rootfs/etc/yum.repos.d/buildit.repo \
     && dnf5 --installroot=/rootfs clean all \
     && rm -rf /rootfs/var/cache/dnf* /rootfs/var/cache/libdnf5* /tmp/buildit-repos \
-    && (chroot /rootfs id -u {build_user} >/dev/null 2>&1 || chroot /rootfs useradd -m -s /bin/bash {build_user})
+    && (chroot /rootfs id -u {build_user} >/dev/null 2>&1 || chroot /rootfs useradd -m -u 1000 -s /bin/bash {build_user})
 
 FROM scratch
 COPY --from=bootstrap /rootfs /
@@ -115,7 +115,7 @@ RUN rm -f /etc/yum.repos.d/*.repo \
     && printf '{repos_escaped}' > /etc/yum.repos.d/buildit.repo \
     && dnf5 --setopt=install_weak_deps=False --setopt=tsflags=nodocs -y install {pkgs} \
     && dnf5 clean all \
-    && (id -u {build_user} >/dev/null 2>&1 || useradd -m -s /bin/bash {build_user})
+    && (id -u {build_user} >/dev/null 2>&1 || useradd -m -u 1000 -s /bin/bash {build_user})
 ENV LC_ALL=C.UTF-8 HOME=/home/{build_user}
 LABEL org.buildit.layer="base" \
       org.buildit.distro="{profile_key}" \

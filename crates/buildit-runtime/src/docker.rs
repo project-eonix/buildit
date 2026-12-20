@@ -1,20 +1,24 @@
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use buildit_core::{
-    ContainerRuntime, ImageBuildSpec, RunOptions, RuntimeError, RuntimeLogLine,
+    ContainerRuntime, DockerMountMode, DockerRuntimeConfig, ImageBuildSpec, RunOptions,
+    RuntimeError, RuntimeLogLine,
 };
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::{debug, info};
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct DockerBuildKitRuntime {
     pub docker_bin: String,
     pub use_buildx: bool,
+    pub mount_mode: DockerMountMode,
 }
 
 impl Default for DockerBuildKitRuntime {
@@ -22,6 +26,7 @@ impl Default for DockerBuildKitRuntime {
         Self {
             docker_bin: "docker".into(),
             use_buildx: false,
+            mount_mode: DockerMountMode::Auto,
         }
     }
 }
@@ -31,10 +36,35 @@ impl DockerBuildKitRuntime {
         Self {
             docker_bin: docker_bin.into(),
             use_buildx,
+            mount_mode: DockerMountMode::Auto,
         }
     }
 
-    /// Pure helper to construct `docker run` CLI arguments (unit-testable without daemon).
+    pub fn from_config(cfg: &DockerRuntimeConfig) -> Self {
+        Self {
+            docker_bin: cfg.binary.clone(),
+            use_buildx: cfg.use_buildx,
+            mount_mode: cfg.mount_mode,
+        }
+    }
+
+    /// Resolve `Auto` mount mode: use `Copy` inside containers (DooD where
+    /// `/.dockerenv` exists) and zero-copy `Bind` on bare-metal hosts.
+    pub fn effective_mount_mode(&self) -> DockerMountMode {
+        match self.mount_mode {
+            DockerMountMode::Auto => {
+                if Path::new("/.dockerenv").exists() {
+                    DockerMountMode::Copy
+                } else {
+                    DockerMountMode::Bind
+                }
+            }
+            explicit => explicit,
+        }
+    }
+
+    /// Pure helper to construct `docker run` CLI arguments for `bind` mode
+    /// (unit-testable without a Docker daemon).
     pub fn build_run_args(opts: &RunOptions, container_name: &str) -> Vec<String> {
         let mut args = vec![
             "run".into(),
@@ -42,13 +72,49 @@ impl DockerBuildKitRuntime {
             "--name".into(),
             container_name.into(),
         ];
+        Self::push_common_container_args(&mut args, opts);
 
-        // Enforce strict network isolation unless explicitly permitted (Stage 2 is always false).
+        for mount in &opts.mounts {
+            let mode = if mount.read_only { "ro" } else { "rw" };
+            args.push("-v".into());
+            args.push(format!(
+                "{}:{}:{mode}",
+                mount.host_path.to_string_lossy(),
+                mount.container_path
+            ));
+        }
+        for secret in &opts.secret_mounts {
+            if let Some(local_path) = &secret.local_path {
+                args.push("-v".into());
+                args.push(format!(
+                    "{}:{}:ro",
+                    local_path.to_string_lossy(),
+                    secret.container_path
+                ));
+            }
+        }
+
+        args.push(opts.image.clone());
+        args.extend(opts.step.command.iter().cloned());
+        args
+    }
+
+    /// Pure helper to construct `docker create` CLI arguments for `copy` mode
+    /// (no host `-v` bind mounts; files are streamed via `docker cp`).
+    pub fn build_create_args(opts: &RunOptions, container_name: &str) -> Vec<String> {
+        let mut args = vec!["create".into(), "--name".into(), container_name.into()];
+        Self::push_common_container_args(&mut args, opts);
+        args.push(opts.image.clone());
+        args.extend(opts.step.command.iter().cloned());
+        args
+    }
+
+    fn push_common_container_args(args: &mut Vec<String>, opts: &RunOptions) {
+        // Enforce strict network isolation unless explicitly permitted.
         if !opts.step.network_enabled {
             args.push("--network".into());
             args.push("none".into());
         }
-
         if let Some(platform) = &opts.platform {
             args.push("--platform".into());
             args.push(platform.clone());
@@ -73,19 +139,6 @@ impl DockerBuildKitRuntime {
             args.push("-e".into());
             args.push(format!("{k}={v}"));
         }
-        for mount in &opts.mounts {
-            let mode = if mount.read_only { "ro" } else { "rw" };
-            args.push("-v".into());
-            args.push(format!(
-                "{}:{}:{mode}",
-                mount.host_path.to_string_lossy(),
-                mount.container_path
-            ));
-        }
-
-        args.push(opts.image.clone());
-        args.extend(opts.step.command.iter().cloned());
-        args
     }
 
     async fn stream_command(
@@ -193,6 +246,172 @@ impl DockerBuildKitRuntime {
         }
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
+
+    /// Stream a local directory into `<container>:/` at `<container_path>` via
+    /// `docker cp - <container>:/`, ensuring all parent directories exist and
+    /// writable mount roots are accessible to non-root build users.
+    async fn copy_dir_into_container(
+        &self,
+        container: &str,
+        host_dir: &Path,
+        container_path: &str,
+        writable: bool,
+    ) -> Result<(), RuntimeError> {
+        let host_dir = host_dir.to_path_buf();
+        let target_rel = container_path.trim_start_matches('/').to_string();
+        if target_rel.is_empty() {
+            return Err(RuntimeError::ExecFailed {
+                code: None,
+                message: "container mount path cannot be '/'".into(),
+            });
+        }
+
+        let tar_bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            let mut builder = tar::Builder::new(Vec::new());
+            // Create parent directory entries with 0755 and target root with 0777 (writable) or 0755.
+            let parts: Vec<&str> = target_rel.split('/').filter(|s| !s.is_empty()).collect();
+            let mut acc = PathBuf::new();
+            for (idx, part) in parts.iter().enumerate() {
+                acc.push(part);
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_entry_type(tar::EntryType::Directory);
+                hdr.set_size(0);
+                let mode = if idx + 1 == parts.len() && writable {
+                    0o777
+                } else {
+                    0o755
+                };
+                hdr.set_mode(mode);
+                hdr.set_cksum();
+                builder.append_data(&mut hdr, &acc, std::io::empty())?;
+            }
+            if host_dir.exists() {
+                builder.append_dir_all(&target_rel, &host_dir)?;
+            }
+            builder.into_inner()
+        })
+        .await
+        .map_err(|e| RuntimeError::ExecFailed {
+            code: None,
+            message: format!("failed to pack tar for docker cp: {e}"),
+        })?
+        .map_err(RuntimeError::Io)?;
+
+        let mut child = Command::new(&self.docker_bin)
+            .args(["cp", "-", &format!("{container}:/")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| RuntimeError::Unavailable(format!("docker cp spawn failed: {e}")))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&tar_bytes).await?;
+        }
+        let out = child.wait_with_output().await?;
+        if !out.status.success() {
+            return Err(RuntimeError::ExecFailed {
+                code: out.status.code(),
+                message: format!(
+                    "docker cp into {container}:{container_path} failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    async fn run_step_copy(
+        &self,
+        opts: &RunOptions,
+        container_name: &str,
+        log_tx: Option<mpsc::Sender<RuntimeLogLine>>,
+    ) -> Result<(), RuntimeError> {
+        let create_args = Self::build_create_args(opts, container_name);
+        let create_out = Command::new(&self.docker_bin)
+            .args(&create_args)
+            .output()
+            .await
+            .map_err(|e| RuntimeError::Unavailable(format!("docker create failed: {e}")))?;
+        if !create_out.status.success() {
+            return Err(RuntimeError::ExecFailed {
+                code: create_out.status.code(),
+                message: String::from_utf8_lossy(&create_out.stderr).trim().to_string(),
+            });
+        }
+
+        let exec_res: Result<(), RuntimeError> = async {
+            for mount in &opts.mounts {
+                self.copy_dir_into_container(
+                    container_name,
+                    &mount.host_path,
+                    &mount.container_path,
+                    !mount.read_only,
+                )
+                .await?;
+            }
+            for secret in &opts.secret_mounts {
+                if let Some(local_path) = &secret.local_path {
+                    self.copy_dir_into_container(
+                        container_name,
+                        local_path,
+                        &secret.container_path,
+                        false,
+                    )
+                    .await?;
+                }
+            }
+
+            let mut start_cmd = Command::new(&self.docker_bin);
+            start_cmd.args(["start", "-a", container_name]);
+            let (code, output) = self
+                .stream_command(start_cmd, opts.timeout_secs, log_tx)
+                .await?;
+            if code != Some(0) {
+                return Err(RuntimeError::ExecFailed {
+                    code,
+                    message: output,
+                });
+            }
+
+            for mount in &opts.mounts {
+                if mount.read_only {
+                    continue;
+                }
+                tokio::fs::create_dir_all(&mount.host_path).await?;
+                let src = format!(
+                    "{container_name}:{}/.",
+                    mount.container_path.trim_end_matches('/')
+                );
+                let out = Command::new(&self.docker_bin)
+                    .args(["cp", &src])
+                    .arg(&mount.host_path)
+                    .output()
+                    .await
+                    .map_err(|e| RuntimeError::Unavailable(format!("docker cp out failed: {e}")))?;
+                if !out.status.success() {
+                    return Err(RuntimeError::ExecFailed {
+                        code: out.status.code(),
+                        message: format!(
+                            "docker cp from {src} failed: {}",
+                            String::from_utf8_lossy(&out.stderr).trim()
+                        ),
+                    });
+                }
+            }
+            Ok(())
+        }
+        .await;
+
+        let _ = Command::new(&self.docker_bin)
+            .args(["rm", "-f", container_name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+
+        exec_res
+    }
 }
 
 #[async_trait]
@@ -251,7 +470,20 @@ impl ContainerRuntime for DockerBuildKitRuntime {
         opts: RunOptions,
         log_tx: Option<mpsc::Sender<RuntimeLogLine>>,
     ) -> Result<(), RuntimeError> {
-        let name = format!("buildit-{}", opts.step.name.replace('/', "-"));
+        let suffix = &Uuid::new_v4().simple().to_string()[..8];
+        let step_clean: String = opts
+            .step
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '-' })
+            .take(40)
+            .collect();
+        let name = format!("buildit-{step_clean}-{suffix}");
+
+        if self.effective_mount_mode() == DockerMountMode::Copy {
+            return self.run_step_copy(&opts, &name, log_tx).await;
+        }
+
         let args = Self::build_run_args(&opts, &name);
         let mut cmd = Command::new(&self.docker_bin);
         cmd.args(&args);

@@ -11,10 +11,10 @@ use axum::{Json, Router};
 use buildit_core::{
     BaseEnvCacheSpec, BuildManifest, BuildState, CompileCacheMode, DistroFamily,
     ENV_KEY_SCHEMA_VERSION, EnvCacheSpec, EnvImageRecord, EnvLayerKind, Principal, Role,
-    SourceType, format_oci_ref,
+    SecretMount, SourceType, format_oci_ref,
 };
 use buildit_distro::{driver_for_family, parse_and_validate_profile};
-use buildit_signer::{sign_and_index_apk_repo_docker, sign_and_index_rpm_repo_docker};
+use buildit_signer::{sign_and_index_apk_repo, sign_and_index_rpm_repo};
 use chrono::Utc;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
@@ -750,9 +750,31 @@ async fn sign_and_index_for_profile(
 ) -> Result<buildit_signer::SignedRepoResult, buildit_signer::SignerError> {
     match profile_dto.profile.family {
         DistroFamily::Apk => {
-            sign_and_index_apk_repo_docker(
-                &state.cfg.apk_signer_image,
-                &state.cfg.dev_secrets_dir.join("abuild"),
+            let apk_image = state.cfg.signer.apk_image.clone().unwrap_or_else(|| {
+                format!(
+                    "{}/buildit-env/alpine-3.24/aarch64:base-test",
+                    state.cfg.registry
+                )
+            });
+            let key_mount = SecretMount {
+                k8s_secret_name: state
+                    .cfg
+                    .signer
+                    .abuild_secret_name
+                    .clone()
+                    .unwrap_or_default(),
+                local_path: state
+                    .cfg
+                    .signer
+                    .secrets_dir
+                    .as_ref()
+                    .map(|d| d.join("abuild")),
+                container_path: "/keys".into(),
+            };
+            sign_and_index_apk_repo(
+                state.runtime.as_ref(),
+                &apk_image,
+                key_mount,
                 files,
                 repo_root,
                 arch,
@@ -760,9 +782,25 @@ async fn sign_and_index_for_profile(
             .await
         }
         DistroFamily::Rpm => {
-            sign_and_index_rpm_repo_docker(
-                &state.cfg.rpm_signer_image,
-                &state.cfg.dev_secrets_dir.join("gpg"),
+            let key_mount = SecretMount {
+                k8s_secret_name: state
+                    .cfg
+                    .signer
+                    .gpg_secret_name
+                    .clone()
+                    .unwrap_or_default(),
+                local_path: state
+                    .cfg
+                    .signer
+                    .secrets_dir
+                    .as_ref()
+                    .map(|d| d.join("gpg")),
+                container_path: "/gpgkeys".into(),
+            };
+            sign_and_index_rpm_repo(
+                state.runtime.as_ref(),
+                &state.cfg.signer.rpm_image,
+                key_mount,
                 files,
                 repo_root,
             )
@@ -3528,9 +3566,12 @@ mod tests {
             HubConfig {
                 registry: "127.0.0.1:5000".into(),
                 data_dir: std::env::temp_dir().join(format!("buildit-hub-test-{}", Uuid::new_v4())),
-                dev_secrets_dir: PathBuf::from("../../.dev-secrets"),
-                rpm_signer_image: "buildit-signer:dev".into(),
-                apk_signer_image: "127.0.0.1:5000/buildit-env/alpine-3.24/aarch64:base-test".into(),
+                signer: buildit_core::SignerFileConfig {
+                    public_keys_dir: PathBuf::from("../../.dev-secrets"),
+                    secrets_dir: Some(PathBuf::from("../../.dev-secrets")),
+                    ..Default::default()
+                },
+                runtime: buildit_core::RuntimeConfig::default(),
                 auth_required,
                 real_workers: true,
                 s3: None,

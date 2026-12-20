@@ -33,11 +33,23 @@ pub struct BindMount {
     pub read_only: bool,
 }
 
+/// Read-only secret mount for isolated workloads (e.g. signing private keys).
+/// On Kubernetes, mounts `k8s_secret_name` directly into the ephemeral Pod so
+/// the controller Pod never needs the private key on its own filesystem.
+/// On Docker, mounts `local_path` read-only into the ephemeral container.
+#[derive(Debug, Clone)]
+pub struct SecretMount {
+    pub k8s_secret_name: String,
+    pub local_path: Option<PathBuf>,
+    pub container_path: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub image: String,
     pub step: ContainerStep,
     pub mounts: Vec<BindMount>,
+    pub secret_mounts: Vec<SecretMount>,
     pub memory_limit_mb: Option<u64>,
     pub cpus: Option<f32>,
     pub timeout_secs: u64,

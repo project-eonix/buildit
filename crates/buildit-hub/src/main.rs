@@ -13,6 +13,8 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::Result;
+use buildit_core::HubFileConfig;
+use clap::Parser;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
@@ -24,43 +26,47 @@ use crate::auth::OidcConfig;
 use crate::db::Db;
 use crate::state::{AppState, HubConfig, S3StoreSettings};
 
+#[derive(Parser)]
+#[command(name = "buildit-hub", about = "Control plane HTTP API and console for buildit")]
+struct Cli {
+    /// Path to the hub YAML configuration file.
+    #[arg(long, env = "BUILDIT_CONFIG")]
+    config: Option<PathBuf>,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    let otel_endpoint = std::env::var("BUILDIT_OTEL_ENDPOINT").ok();
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
         .with_target(true)
         .init();
-    if let Some(ep) = &otel_endpoint {
+
+    let cli = Cli::parse();
+    let file_cfg = match cli.config {
+        Some(path) => {
+            info!(path = %path.display(), "loading buildit-hub YAML configuration");
+            HubFileConfig::load_yaml(&path)?
+        }
+        None => {
+            warn!("no --config / BUILDIT_CONFIG provided; using default local Docker hub configuration");
+            HubFileConfig::default()
+        }
+    };
+
+    if let Some(ep) = &file_cfg.otel_endpoint {
         info!(otel_endpoint = %ep, "OpenTelemetry trace correlation enabled");
     }
 
-    let bind = std::env::var("BUILDIT_HUB_BIND").unwrap_or_else(|_| "0.0.0.0:8080".into());
-    let profiles_dir =
-        PathBuf::from(std::env::var("BUILDIT_PROFILES_DIR").unwrap_or_else(|_| "profiles".into()));
-    let dev_secrets_dir = PathBuf::from(
-        std::env::var("BUILDIT_DEV_SECRETS_DIR").unwrap_or_else(|_| ".dev-secrets".into()),
-    );
-    let data_dir =
-        PathBuf::from(std::env::var("BUILDIT_DATA_DIR").unwrap_or_else(|_| ".buildit-data".into()));
-    let registry =
-        std::env::var("BUILDIT_REGISTRY").unwrap_or_else(|_| "127.0.0.1:5000".into());
-    let admin_token =
-        std::env::var("BUILDIT_ADMIN_TOKEN").unwrap_or_else(|_| "bi_dev_admin_token".into());
-    let rpm_signer_image =
-        std::env::var("BUILDIT_RPM_SIGNER_IMAGE").unwrap_or_else(|_| "buildit-signer:dev".into());
-    let apk_signer_image = std::env::var("BUILDIT_APK_SIGNER_IMAGE").unwrap_or_else(|_| {
-        format!("{registry}/buildit-env/alpine-3.24/aarch64:base-test")
-    });
-    let auth_required = std::env::var("BUILDIT_AUTH_REQUIRED")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let real_workers = std::env::var("BUILDIT_REAL_WORKERS")
-        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true);
+    // Sensitive credentials come exclusively from environment variables.
+    let admin_token = std::env::var("BUILDIT_ADMIN_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "bi_dev_admin_token".into());
 
-    let db = if let Ok(url) = std::env::var("BUILDIT_DATABASE_URL") {
+    let db = if let Ok(url) = std::env::var("BUILDIT_DATABASE_URL")
+        && !url.is_empty()
+    {
         match Db::connect(&url).await {
             Ok(db) => Some(db),
             Err(e) => {
@@ -72,68 +78,63 @@ async fn main() -> Result<()> {
         None
     };
 
-    let s3 = match (
-        std::env::var("BUILDIT_S3_ENDPOINT").ok(),
-        std::env::var("BUILDIT_S3_BUCKET").ok(),
-    ) {
-        (Some(endpoint), Some(bucket)) if !endpoint.is_empty() && !bucket.is_empty() => {
-            let region =
-                std::env::var("BUILDIT_S3_REGION").unwrap_or_else(|_| "us-east-1".into());
-            let access_key =
-                std::env::var("BUILDIT_S3_ACCESS_KEY").unwrap_or_else(|_| "buildit".into());
-            let secret_key = std::env::var("BUILDIT_S3_SECRET_KEY")
-                .unwrap_or_else(|_| "buildit_dev_secret".into());
-            info!(endpoint = %endpoint, bucket = %bucket, "configured S3/MinIO artifact store");
-            Some(S3StoreSettings {
-                endpoint,
-                bucket,
-                region,
-                access_key,
-                secret_key,
-            })
+    let s3 = file_cfg.s3.as_ref().map(|s3_cfg| {
+        let access_key = std::env::var("BUILDIT_S3_ACCESS_KEY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "buildit".into());
+        let secret_key = std::env::var("BUILDIT_S3_SECRET_KEY")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "buildit_dev_secret".into());
+        info!(
+            endpoint = %s3_cfg.endpoint,
+            bucket = %s3_cfg.bucket,
+            "configured S3/MinIO artifact store"
+        );
+        S3StoreSettings {
+            endpoint: s3_cfg.endpoint.clone(),
+            bucket: s3_cfg.bucket.clone(),
+            region: s3_cfg.region.clone(),
+            access_key,
+            secret_key,
         }
-        _ => None,
-    };
+    });
 
-    let oidc = match (
-        std::env::var("BUILDIT_OIDC_ISSUER").ok(),
-        std::env::var("BUILDIT_OIDC_CLIENT_ID").ok(),
-    ) {
-        (Some(issuer), Some(client_id)) if !issuer.is_empty() && !client_id.is_empty() => {
-            let hs256_secret = std::env::var("BUILDIT_OIDC_HS256_SECRET").ok();
-            let rs256_pubkey_pem = std::env::var("BUILDIT_OIDC_RS256_PUBKEY_FILE")
-                .ok()
-                .and_then(|p| std::fs::read_to_string(p).ok());
-            let roles_claim =
-                std::env::var("BUILDIT_OIDC_ROLES_CLAIM").unwrap_or_else(|_| "roles".into());
-            info!(issuer = %issuer, client_id = %client_id, "enabled OIDC/SSO auth provider");
-            Some(OidcConfig {
-                issuer,
-                client_id,
-                hs256_secret,
-                rs256_pubkey_pem,
-                roles_claim,
-            })
+    let oidc = file_cfg.oidc.as_ref().map(|oidc_cfg| {
+        let hs256_secret = std::env::var("BUILDIT_OIDC_HS256_SECRET")
+            .ok()
+            .filter(|s| !s.is_empty());
+        let rs256_pubkey_pem = oidc_cfg
+            .rs256_pubkey_file
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok());
+        info!(
+            issuer = %oidc_cfg.issuer,
+            client_id = %oidc_cfg.client_id,
+            "enabled OIDC/SSO auth provider"
+        );
+        OidcConfig {
+            issuer: oidc_cfg.issuer.clone(),
+            client_id: oidc_cfg.client_id.clone(),
+            hs256_secret,
+            rs256_pubkey_pem,
+            roles_claim: oidc_cfg.roles_claim.clone(),
         }
-        _ => None,
-    };
-    let sso_user_header = std::env::var("BUILDIT_SSO_HEADER_USER")
-        .ok()
-        .filter(|s| !s.is_empty());
+    });
 
     let cfg = HubConfig {
-        registry,
-        data_dir,
-        dev_secrets_dir,
-        rpm_signer_image,
-        apk_signer_image,
-        auth_required,
-        real_workers,
+        registry: file_cfg.registry.clone(),
+        data_dir: file_cfg.data_dir.clone(),
+        signer: file_cfg.signer.clone(),
+        runtime: file_cfg.runtime.clone(),
+        auth_required: file_cfg.auth_required,
+        real_workers: file_cfg.real_workers,
         s3,
         oidc,
-        sso_user_header,
+        sso_user_header: file_cfg.sso_user_header.clone(),
     };
-    let state = AppState::bootstrap(profiles_dir, cfg, admin_token, db);
+    let state = AppState::bootstrap(file_cfg.profiles_dir.clone(), cfg, admin_token, db);
     state.ensure_storage_ready().await;
     state.hydrate_from_db().await;
 
@@ -148,12 +149,18 @@ async fn main() -> Result<()> {
         .layer(TraceLayer::new_for_http());
 
     if web_dist.exists() {
-        let index = web_dist.join("index.html");
-        app = app.fallback_service(ServeDir::new(web_dist).not_found_service(ServeFile::new(index)));
+        let index_html = web_dist.join("index.html");
+        app = app.fallback_service(
+            ServeDir::new(&web_dist).not_found_service(ServeFile::new(index_html)),
+        );
     }
 
-    let addr: SocketAddr = bind.parse()?;
-    info!(addr = %addr, real_workers, auth_required, "buildit-hub listening");
+    let addr: SocketAddr = file_cfg.bind.parse()?;
+    info!(
+        %addr,
+        runtime = file_cfg.runtime.kind.as_str(),
+        "buildit-hub listening"
+    );
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())

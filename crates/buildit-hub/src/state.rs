@@ -3,10 +3,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use buildit_core::{
-    AuthProvider, BuildManifest, BuildState, CompileCacheMode, DistroProfile, EnvImageRecord,
-    LogEntry, Role, SourceType,
+    AuthProvider, BuildManifest, BuildState, CompileCacheMode, ContainerRuntime, DistroProfile,
+    EnvImageRecord, LogEntry, Role, RuntimeConfig, SignerFileConfig, SourceType,
 };
 use buildit_distro::load_profiles_dir;
+use buildit_runtime::{DockerBuildKitRuntime, build_runtime};
 use buildit_signer::{PublicKeyMeta, discover_dev_public_keys};
 use buildit_storage::{ArtifactStore, LocalArtifactStore, S3ArtifactStore};
 use chrono::{DateTime, Utc};
@@ -226,9 +227,8 @@ pub struct S3StoreSettings {
 pub struct HubConfig {
     pub registry: String,
     pub data_dir: PathBuf,
-    pub dev_secrets_dir: PathBuf,
-    pub rpm_signer_image: String,
-    pub apk_signer_image: String,
+    pub signer: SignerFileConfig,
+    pub runtime: RuntimeConfig,
     pub auth_required: bool,
     /// When true, submitted builds stay queued for real `buildit-worker` agents.
     pub real_workers: bool,
@@ -240,6 +240,7 @@ pub struct HubConfig {
 #[derive(Clone)]
 pub struct AppState {
     pub cfg: HubConfig,
+    pub runtime: Arc<dyn ContainerRuntime>,
     pub db: Option<Db>,
     pub auth: Arc<AuthChain>,
     pub store: Arc<dyn ArtifactStore>,
@@ -542,11 +543,16 @@ impl AppState {
         })
         .collect();
 
-        let keys = discover_dev_public_keys(&cfg.dev_secrets_dir);
+        let keys = discover_dev_public_keys(&cfg.signer.public_keys_dir);
         let store: Arc<dyn ArtifactStore> = Self::build_artifact_store(&cfg);
+        let runtime: Arc<dyn ContainerRuntime> = match build_runtime(&cfg.runtime) {
+            Ok(rt) => Arc::from(rt),
+            Err(_) => Arc::new(DockerBuildKitRuntime::default()),
+        };
 
         Self {
             cfg,
+            runtime,
             db,
             auth,
             store,

@@ -1,9 +1,14 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use buildit_core::{DistroFamily, DistroProfile};
+use buildit_core::{
+    BindMount, ContainerRuntime, ContainerStep, DistroFamily, DistroProfile, RunOptions,
+    RuntimeLogLine,
+};
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
+use tokio::sync::mpsc;
 
 #[derive(Debug, Clone)]
 pub struct PreparedSource {
@@ -138,9 +143,11 @@ fn has_spec_file(dir: &Path) -> bool {
         })
 }
 
-/// Extract build dependencies strictly inside a sandboxed `--network=none` container.
-/// Never executes `.spec` `%()` macros or `APKBUILD` shell code on the Hub host!
+/// Extract build dependencies strictly inside a sandboxed offline container/Pod
+/// via `ContainerRuntime`. Never executes `.spec` `%()` macros or `APKBUILD`
+/// shell code on the Hub host!
 pub async fn extract_deps_sandboxed(
+    runtime: &dyn ContainerRuntime,
     sandbox_image: &str,
     recipe_dir: &Path,
     profile: &DistroProfile,
@@ -156,32 +163,47 @@ pub async fn extract_deps_sandboxed(
         DistroFamily::Custom => "true",
     };
 
-    let out = Command::new("docker")
-        .args([
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--user",
-            "65534:65534",
-            "-v",
-            &format!("{}:/specs:ro", recipe_dir.display()),
-            sandbox_image,
-            "sh",
-            "-c",
-            script,
-        ])
-        .output()
-        .await
-        .context("failed to run sandboxed Stage 0 dep extraction")?;
+    let (tx, mut rx) = mpsc::channel::<RuntimeLogLine>(256);
+    let collect = tokio::spawn(async move {
+        let mut stdout = String::new();
+        while let Some(item) = rx.recv().await {
+            if item.stream == "stdout" {
+                stdout.push_str(&item.line);
+                stdout.push('\n');
+            }
+        }
+        stdout
+    });
 
-    if !out.status.success() {
-        bail!(
-            "stage 0 sandboxed dep extraction failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    runtime
+        .run_step(
+            RunOptions {
+                image: sandbox_image.to_string(),
+                step: ContainerStep {
+                    name: "stage0-deps".into(),
+                    workdir: "/specs".into(),
+                    user: Some("65534:65534".into()),
+                    command: vec!["sh".into(), "-c".into(), script.into()],
+                    env: BTreeMap::new(),
+                    network_enabled: false,
+                },
+                mounts: vec![BindMount {
+                    host_path: recipe_dir.to_path_buf(),
+                    container_path: "/specs".into(),
+                    read_only: true,
+                }],
+                secret_mounts: Vec::new(),
+                memory_limit_mb: Some(512),
+                cpus: None,
+                timeout_secs: 180,
+                platform: None,
+            },
+            Some(tx),
+        )
+        .await
+        .context("stage 0 sandboxed dep extraction failed")?;
+
+    let stdout = collect.await.unwrap_or_default();
     Ok(driver.parse_dep_output(&stdout))
 }
 

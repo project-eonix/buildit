@@ -1,48 +1,78 @@
-//! Container runtime adapters (Docker/BuildKit in Phase 1; Kubernetes Pod planned).
+//! Container runtime backends (Docker/BuildKit and native Kubernetes Pods).
 
 pub mod docker;
 pub mod k8s;
 
+use buildit_core::{ContainerRuntime, RuntimeConfig, RuntimeError, RuntimeKind};
+
 pub use docker::DockerBuildKitRuntime;
 pub use k8s::KubernetesPodRuntime;
+
+/// Instantiate the configured `ContainerRuntime` backend from `RuntimeConfig`.
+pub fn build_runtime(cfg: &RuntimeConfig) -> Result<Box<dyn ContainerRuntime>, RuntimeError> {
+    match cfg.kind {
+        RuntimeKind::Docker => Ok(Box::new(DockerBuildKitRuntime::from_config(&cfg.docker))),
+        RuntimeKind::Kubernetes => Ok(Box::new(KubernetesPodRuntime::from_config(
+            &cfg.kubernetes,
+        ))),
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use buildit_core::{BindMount, ContainerStep, RunOptions};
+    use buildit_core::{BindMount, ContainerStep, RunOptions, SecretMount};
 
     use super::DockerBuildKitRuntime;
 
     #[test]
-    fn run_args_enforce_network_none_and_limits() {
+    fn docker_run_args_enforce_offline_network_and_mounts() {
         let opts = RunOptions {
-            image: "localhost:5000/buildit-env/alpine-3.24/x86_64:abc".into(),
+            image: "registry.local:5000/buildit-env/fedora-44/x86_64:abc123".into(),
             step: ContainerStep {
-                name: "build-samplepkg".into(),
-                command: vec!["sh".into(), "-c".into(), "abuild -r -K".into()],
+                name: "stage2-build".into(),
                 workdir: "/workspace/src".into(),
-                user: Some("builder".into()),
-                env: BTreeMap::from([("REPODEST".into(), "/workspace/out".into())]),
+                user: Some("mockbuild".into()),
+                command: vec!["bash".into(), "-lc".into(), "rpmbuild -ba foo.spec".into()],
+                env: BTreeMap::from([("SOURCE_DATE_EPOCH".into(), "1700000000".into())]),
                 network_enabled: false,
             },
-            mounts: vec![BindMount {
-                host_path: PathBuf::from("/tmp/src"),
-                container_path: "/workspace/src".into(),
-                read_only: true,
+            mounts: vec![
+                BindMount {
+                    host_path: PathBuf::from("/tmp/src"),
+                    container_path: "/workspace/src".into(),
+                    read_only: true,
+                },
+                BindMount {
+                    host_path: PathBuf::from("/tmp/out"),
+                    container_path: "/workspace/out".into(),
+                    read_only: false,
+                },
+            ],
+            secret_mounts: vec![SecretMount {
+                k8s_secret_name: "unused".into(),
+                local_path: Some(PathBuf::from("/tmp/keys")),
+                container_path: "/keys".into(),
             }],
-            memory_limit_mb: Some(2048),
+            memory_limit_mb: Some(4096),
             cpus: Some(2.0),
-            timeout_secs: 600,
+            timeout_secs: 1800,
             platform: Some("linux/amd64".into()),
         };
 
         let args = DockerBuildKitRuntime::build_run_args(&opts, "buildit-test");
         assert!(args.windows(2).any(|w| w == ["--network", "none"]));
-        assert!(args.windows(2).any(|w| w == ["--memory", "2048m"]));
-        assert!(args.windows(2).any(|w| w == ["--platform", "linux/amd64"]));
-        assert!(args.contains(&"/tmp/src:/workspace/src:ro".to_string()));
-        assert!(args.contains(&"REPODEST=/workspace/out".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--memory", "4096m"]));
+        assert!(args.windows(2).any(|w| w == ["--user", "mockbuild"]));
+        assert!(args.iter().any(|a| a == "/tmp/src:/workspace/src:ro"));
+        assert!(args.iter().any(|a| a == "/tmp/out:/workspace/out:rw"));
+        assert!(args.iter().any(|a| a == "/tmp/keys:/keys:ro"));
+
+        let create_args = DockerBuildKitRuntime::build_create_args(&opts, "buildit-copy");
+        assert_eq!(create_args[0], "create");
+        assert!(create_args.windows(2).any(|w| w == ["--network", "none"]));
+        assert!(!create_args.iter().any(|a| a == "-v"));
     }
 }
