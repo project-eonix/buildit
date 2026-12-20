@@ -50,7 +50,8 @@ pub async fn render_prometheus_metrics(state: &AppState) -> String {
     let base_count = envs.iter().filter(|e| e.layer_kind == EnvLayerKind::Base).count();
     let br_count = envs.iter().filter(|e| e.layer_kind == EnvLayerKind::Buildroot).count();
     let total_env_bytes: u64 = envs.iter().map(|e| e.size_bytes).sum();
-    let online_workers = workers.iter().filter(|w| w.status == "online").count();
+    let now = Utc::now();
+    let online_workers = workers.iter().filter(|w| w.is_online_at(now)).count();
     let queued_tasks = tasks.iter().filter(|t| t.state == "queued").count();
     let leased_tasks = tasks.iter().filter(|t| t.state == "leased").count();
     let active_builds = builds.iter().filter(|b| !b.state.is_terminal()).count();

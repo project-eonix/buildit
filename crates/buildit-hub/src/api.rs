@@ -126,6 +126,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/audit", get(list_audit_logs))
         // Workers & real task lease queue
         .route("/api/v1/workers", get(list_workers))
+        .route("/api/v1/workers/{id}", delete(delete_worker))
         .route("/api/v1/workers/register", post(register_worker))
         .route("/api/v1/workers/{id}/heartbeat", post(worker_heartbeat))
         .route("/api/v1/workers/{id}/lease", post(lease_task))
@@ -268,7 +269,8 @@ async fn overview(State(state): State<AppState>) -> Json<serde_json::Value> {
         0.0
     };
     let total_env_bytes: u64 = envs.iter().map(|e| e.size_bytes).sum();
-    let online_workers = workers.iter().filter(|w| w.status == "online").count();
+    let now = Utc::now();
+    let online_workers = workers.iter().filter(|w| w.is_online_at(now)).count();
 
     Json(json!({
         "total_builds": total_builds,
@@ -1425,15 +1427,22 @@ async fn get_build_logs(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Json<Vec<buildit_core::LogEntry>> {
-    let logs = state.logs.read().await;
-    Json(logs.get(&id).cloned().unwrap_or_default())
+    Json(state.load_or_get_build_logs(id).await)
 }
 
 async fn stream_build_logs(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let existing = state.logs.read().await.get(&id).cloned().unwrap_or_default();
+    let existing = state.load_or_get_build_logs(id).await;
+    let is_terminal = state
+        .builds
+        .read()
+        .await
+        .iter()
+        .find(|b| b.id == id)
+        .map(|b| b.state.is_terminal())
+        .unwrap_or(false);
     let rx = {
         let mut chans = state.log_channels.write().await;
         chans
@@ -1446,13 +1455,19 @@ async fn stream_build_logs(
         let data = serde_json::to_string(&entry).unwrap_or_default();
         Ok(Event::default().data(data))
     }));
-    let live = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(entry) => {
-            let data = serde_json::to_string(&entry).unwrap_or_default();
-            Some(Ok(Event::default().data(data)))
-        }
-        Err(_) => None,
-    });
+    let live: futures_util::stream::BoxStream<'static, Result<Event, Infallible>> = if is_terminal {
+        Box::pin(stream::once(async {
+            Ok(Event::default().event("done").data("complete"))
+        }))
+    } else {
+        Box::pin(BroadcastStream::new(rx).filter_map(|item| match item {
+            Ok(entry) => {
+                let data = serde_json::to_string(&entry).unwrap_or_default();
+                Some(Ok(Event::default().data(data)))
+            }
+            Err(_) => None,
+        }))
+    };
 
     Sse::new(history.chain(live)).keep_alive(KeepAlive::default())
 }
@@ -1830,7 +1845,48 @@ async fn list_audit_logs(State(state): State<AppState>) -> Json<Vec<crate::state
 }
 
 async fn list_workers(State(state): State<AppState>) -> Json<Vec<WorkerRecord>> {
-    Json(state.workers.read().await.clone())
+    let now = Utc::now();
+    let mut workers: Vec<WorkerRecord> = state
+        .workers
+        .read()
+        .await
+        .iter()
+        .map(|w| w.with_effective_status(now))
+        .collect();
+    workers.sort_by(|a, b| {
+        let a_online = a.status == "online";
+        let b_online = b.status == "online";
+        b_online
+            .cmp(&a_online)
+            .then_with(|| b.last_heartbeat_at.cmp(&a.last_heartbeat_at))
+    });
+    Json(workers)
+}
+
+async fn delete_worker(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let removed_name = {
+        let mut workers = state.workers.write().await;
+        let idx = workers.iter().position(|w| w.id == id);
+        idx.map(|i| workers.remove(i).name)
+    };
+    let Some(name) = removed_name else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("worker '{id}' not found") })),
+        ));
+    };
+    if let Some(db) = &state.db {
+        let _ = db.delete_worker(id).await;
+    }
+    state
+        .record_audit(&p.subject, "delete_worker", "worker", &name)
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -2023,17 +2079,26 @@ async fn push_task_log(
     Path(task_id): Path<Uuid>,
     Json(req): Json<PushLogReq>,
 ) -> StatusCode {
-    let build_id = state
+    let task_meta = state
         .tasks
         .read()
         .await
         .iter()
         .find(|t| t.id == task_id)
-        .map(|t| t.build_id);
-    let Some(bid) = build_id else {
+        .map(|t| (t.build_id, t.worker_id));
+    let Some((bid, wid)) = task_meta else {
         return StatusCode::NOT_FOUND;
     };
-    state.append_log(bid, &req.stage, &req.stream, req.line).await;
+    if let Some(worker_id) = wid {
+        let mut workers = state.workers.write().await;
+        if let Some(w) = workers.iter_mut().find(|w| w.id == worker_id) {
+            w.status = "online".into();
+            w.last_heartbeat_at = Utc::now();
+        }
+    }
+    state
+        .append_task_log(bid, Some(task_id), &req.stage, &req.stream, req.line)
+        .await;
     let new_state = match req.stage.as_str() {
         "env" => Some(BuildState::EnvBuilding),
         "build" => Some(BuildState::Building),
@@ -2237,6 +2302,8 @@ async fn complete_task(
             let builds = state.builds.read().await;
             crate::repo_snapshot::tag_internal_package_names(&builds, &chain)
         };
+        buildit_core::InstalledPackage::deduplicate(&mut manifest.installed_packages);
+        buildit_core::InstalledPackage::deduplicate(&mut manifest.base_installed_packages);
         for pkg in &mut manifest.installed_packages {
             if internal_pkg_names.contains(&pkg.name) {
                 pkg.source = buildit_core::InstalledPackageSource::Internal;
@@ -4159,5 +4226,80 @@ mod tests {
         )
         .await;
         assert_eq!(miss["count"], 0);
+    }
+
+    #[tokio::test]
+    async fn stale_worker_reports_offline_and_can_be_deleted() {
+        let state = test_state(false);
+        let stale_id = Uuid::new_v4();
+        let fresh_id = Uuid::new_v4();
+        let now = Utc::now();
+        state.workers.write().await.push(WorkerRecord {
+            id: stale_id,
+            name: "old-docker-worker".into(),
+            arch: "x86_64".into(),
+            runtime_kind: "docker".into(),
+            concurrency: 1,
+            active_tasks: 0,
+            status: "online".into(),
+            last_heartbeat_at: now - chrono::Duration::minutes(10),
+        });
+        state.workers.write().await.push(WorkerRecord {
+            id: fresh_id,
+            name: "live-k8s-worker".into(),
+            arch: "x86_64".into(),
+            runtime_kind: "kubernetes".into(),
+            concurrency: 1,
+            active_tasks: 0,
+            status: "online".into(),
+            last_heartbeat_at: now,
+        });
+
+        let Json(workers) = list_workers(State(state.clone())).await;
+        assert_eq!(workers.len(), 2);
+        assert_eq!(workers[0].name, "live-k8s-worker");
+        assert_eq!(workers[0].status, "online");
+        assert_eq!(workers[1].name, "old-docker-worker");
+        assert_eq!(workers[1].status, "offline");
+
+        let Json(ov) = overview(State(state.clone())).await;
+        assert_eq!(ov["online_workers"], 1);
+
+        let status = delete_worker(State(state.clone()), HeaderMap::new(), Path(stale_id))
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let Json(after) = list_workers(State(state)).await;
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].id, fresh_id);
+    }
+
+    #[test]
+    fn installed_package_deduplicate_collapses_duplicates_and_keeps_internal() {
+        let mut pkgs = vec![
+            buildit_core::InstalledPackage {
+                name: "glibc".into(),
+                epoch: None,
+                version: "2.43".into(),
+                release: Some("10.fc44".into()),
+                arch: Some("x86_64".into()),
+                checksum: None,
+                source: buildit_core::InstalledPackageSource::External,
+            },
+            buildit_core::InstalledPackage {
+                name: "glibc".into(),
+                epoch: None,
+                version: "2.43".into(),
+                release: Some("10.fc44".into()),
+                arch: Some("x86_64".into()),
+                checksum: Some("sha256:abc".into()),
+                source: buildit_core::InstalledPackageSource::Internal,
+            },
+        ];
+        buildit_core::InstalledPackage::deduplicate(&mut pkgs);
+        assert_eq!(pkgs.len(), 1);
+        assert_eq!(pkgs[0].source, buildit_core::InstalledPackageSource::Internal);
+        assert_eq!(pkgs[0].checksum.as_deref(), Some("sha256:abc"));
     }
 }

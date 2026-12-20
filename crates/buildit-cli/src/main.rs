@@ -58,6 +58,11 @@ enum Commands {
         /// Build UUID.
         build_id: String,
     },
+    /// Fetch stored logs for a build.
+    Logs {
+        /// Build UUID.
+        build_id: String,
+    },
     /// Submit a build from a Git repository.
     Submit {
         #[arg(long)]
@@ -72,6 +77,9 @@ enum Commands {
         source_ref: String,
         #[arg(long, value_delimiter = ',')]
         deps: Vec<String>,
+        /// Target architectures (comma-separated; omit to use target defaults).
+        #[arg(long, value_delimiter = ',')]
+        arch: Vec<String>,
         #[arg(long)]
         scratch: bool,
         /// Compile cache mode: "strict" (default) or "fast".
@@ -201,6 +209,11 @@ enum Commands {
     Profiles,
     /// List registered worker nodes.
     Workers,
+    /// Remove a retired or offline worker record.
+    DeleteWorker {
+        /// Worker UUID.
+        worker_id: String,
+    },
 }
 
 #[tokio::main]
@@ -228,6 +241,14 @@ async fn main() -> Result<()> {
 
     let send_post = |path: &str, body: serde_json::Value| {
         let mut req = client.post(format!("{base}{path}")).json(&body);
+        if let Some(tok) = &cli.token {
+            req = req.bearer_auth(tok);
+        }
+        req
+    };
+
+    let send_delete = |path: &str| {
+        let mut req = client.delete(format!("{base}{path}"));
         if let Some(tok) = &cli.token {
             req = req.bearer_auth(tok);
         }
@@ -282,6 +303,14 @@ async fn main() -> Result<()> {
             send_get(&format!("/api/v1/builds/{}", encode_path_segment(&build_id)))
                 .send()
                 .await?
+        }
+        Commands::Logs { build_id } => {
+            send_get(&format!(
+                "/api/v1/builds/{}/logs",
+                encode_path_segment(&build_id)
+            ))
+            .send()
+            .await?
         }
         Commands::Env => send_get("/api/v1/env-images").send().await?,
         Commands::EnvPackages {
@@ -385,6 +414,14 @@ async fn main() -> Result<()> {
         }
         Commands::Profiles => send_get("/api/v1/distros/profiles").send().await?,
         Commands::Workers => send_get("/api/v1/workers").send().await?,
+        Commands::DeleteWorker { worker_id } => {
+            send_delete(&format!(
+                "/api/v1/workers/{}",
+                encode_path_segment(&worker_id)
+            ))
+            .send()
+            .await?
+        }
         Commands::Submit {
             target,
             package,
@@ -392,6 +429,7 @@ async fn main() -> Result<()> {
             source_uri,
             source_ref,
             deps,
+            arch,
             scratch,
             compile_cache,
         } => {
@@ -403,6 +441,7 @@ async fn main() -> Result<()> {
                     "nvr": nvr,
                     "source_uri": source_uri,
                     "source_ref": source_ref,
+                    "arches": arch,
                     "build_deps": deps,
                     "is_scratch": scratch,
                     "compile_cache_mode": compile_cache,

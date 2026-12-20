@@ -4,8 +4,8 @@
 
 use buildit_core::{
     BuildManifest, BuildState, BuildrootMode, CompileCacheMode, DistroProfile, EnvImageRecord,
-    EnvLayerKind, ExternalRepoDigest, InstalledPackage, InternalRepoDef, RepoSnapshotRecord,
-    SourceType,
+    EnvLayerKind, ExternalRepoDigest, InstalledPackage, InternalRepoDef, LogEntry,
+    RepoSnapshotRecord, SourceType,
 };
 use buildit_distro::parse_and_validate_profile;
 use chrono::{DateTime, Utc};
@@ -30,6 +30,8 @@ const MIGRATION_0002: &str = include_str!("../../../migrations/0002_packages.sql
 const MIGRATION_0003: &str = include_str!("../../../migrations/0003_p1_p2.sql");
 const MIGRATION_0004: &str =
     include_str!("../../../migrations/0004_repo_snapshots_and_inventory.sql");
+const MIGRATION_0005: &str =
+    include_str!("../../../migrations/0005_build_logs_and_worker_cleanup.sql");
 
 #[derive(Clone)]
 pub struct Db {
@@ -54,6 +56,7 @@ impl Db {
             ("0002_packages.sql", MIGRATION_0002),
             ("0003_p1_p2.sql", MIGRATION_0003),
             ("0004_repo_snapshots_and_inventory.sql", MIGRATION_0004),
+            ("0005_build_logs_and_worker_cleanup.sql", MIGRATION_0005),
         ] {
             if let Err(e) = sqlx::raw_sql(sql).execute(&self.pool).await {
                 warn!(migration = name, error = %e, "migration execution returned error");
@@ -108,6 +111,69 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    pub async fn delete_worker(&self, id: Uuid) -> Result<bool, sqlx::Error> {
+        let res = sqlx::query("DELETE FROM workers WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn insert_build_log(
+        &self,
+        build_id: Uuid,
+        task_id: Option<Uuid>,
+        stage: &str,
+        stream: &str,
+        line: &str,
+        created_at: DateTime<Utc>,
+    ) -> Result<u64, sqlx::Error> {
+        let normalized_stream = match stream {
+            "stdout" | "stderr" | "system" => stream,
+            _ => "stdout",
+        };
+        let row = sqlx::query(
+            r#"
+            INSERT INTO task_logs (task_id, build_id, stage, stream, line, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING id
+            "#,
+        )
+        .bind(task_id)
+        .bind(build_id)
+        .bind(stage)
+        .bind(normalized_stream)
+        .bind(line)
+        .bind(created_at)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get::<i64, _>("id").max(0) as u64)
+    }
+
+    pub async fn load_build_logs(&self, build_id: Uuid) -> Result<Vec<LogEntry>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, stage, stream, line, created_at
+            FROM task_logs
+            WHERE build_id = $1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(build_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| LogEntry {
+                id: r.get::<i64, _>("id").max(0) as u64,
+                stage: r.get("stage"),
+                stream: r.get("stream"),
+                line: r.get("line"),
+                timestamp: r.get("created_at"),
+            })
+            .collect())
     }
 
     pub async fn record_audit(
@@ -314,9 +380,11 @@ impl Db {
     }
 
     pub async fn upsert_env_image(&self, img: &EnvImageRecord) -> Result<(), sqlx::Error> {
+        let mut deduped_pkgs = img.installed_packages.clone();
+        InstalledPackage::deduplicate(&mut deduped_pkgs);
         let deps_json = serde_json::to_value(&img.deps).unwrap_or_else(|_| serde_json::json!([]));
-        let installed_json = serde_json::to_value(&img.installed_packages)
-            .unwrap_or_else(|_| serde_json::json!([]));
+        let installed_json =
+            serde_json::to_value(&deduped_pkgs).unwrap_or_else(|_| serde_json::json!([]));
         let layer_kind = match img.layer_kind {
             EnvLayerKind::Base => "base",
             EnvLayerKind::Buildroot => "buildroot",
@@ -362,12 +430,12 @@ impl Db {
         .execute(&self.pool)
         .await?;
 
-        if !img.installed_packages.is_empty() {
+        if !deduped_pkgs.is_empty() {
             sqlx::query("DELETE FROM env_image_packages WHERE env_key = $1")
                 .bind(&img.env_key)
                 .execute(&self.pool)
                 .await?;
-            for pkg in &img.installed_packages {
+            for pkg in &deduped_pkgs {
                 sqlx::query(
                     r#"
                     INSERT INTO env_image_packages (

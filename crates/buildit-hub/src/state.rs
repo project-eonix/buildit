@@ -65,6 +65,9 @@ pub struct TargetRecord {
     pub enabled_arches: Vec<String>,
 }
 
+/// Workers whose last heartbeat is older than this threshold are reported as offline.
+pub const WORKER_STALE_AFTER_SECS: i64 = 90;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerRecord {
     pub id: Uuid,
@@ -75,6 +78,21 @@ pub struct WorkerRecord {
     pub active_tasks: u32,
     pub status: String,
     pub last_heartbeat_at: DateTime<Utc>,
+}
+
+impl WorkerRecord {
+    pub fn is_online_at(&self, now: DateTime<Utc>) -> bool {
+        self.status == "online"
+            && (now - self.last_heartbeat_at).num_seconds() <= WORKER_STALE_AFTER_SECS
+    }
+
+    pub fn with_effective_status(&self, now: DateTime<Utc>) -> Self {
+        let mut copy = self.clone();
+        if copy.status == "online" && !self.is_online_at(now) {
+            copy.status = "offline".into();
+        }
+        copy
+    }
 }
 
 fn default_artifact_kind() -> String {
@@ -364,13 +382,33 @@ impl AppState {
         {
             *self.tag_packages.write().await = rows;
         }
-        if let Ok(rows) = db.load_env_images().await {
+        if let Ok(mut rows) = db.load_env_images().await {
+            for img in &mut rows {
+                let before = img.installed_packages.len();
+                buildit_core::InstalledPackage::deduplicate(&mut img.installed_packages);
+                if img.installed_packages.len() != before {
+                    let _ = db.upsert_env_image(img).await;
+                }
+            }
             *self.env_images.write().await = rows;
         }
         if let Ok(rows) = db.load_repo_snapshots().await {
             *self.repo_snapshots.write().await = rows;
         }
-        if let Ok(rows) = db.load_builds().await {
+        if let Ok(mut rows) = db.load_builds().await {
+            for b in &mut rows {
+                if let Some(m) = &mut b.manifest {
+                    let before_br = m.installed_packages.len();
+                    let before_base = m.base_installed_packages.len();
+                    buildit_core::InstalledPackage::deduplicate(&mut m.installed_packages);
+                    buildit_core::InstalledPackage::deduplicate(&mut m.base_installed_packages);
+                    if m.installed_packages.len() != before_br
+                        || m.base_installed_packages.len() != before_base
+                    {
+                        let _ = db.upsert_build(b).await;
+                    }
+                }
+            }
             *self.builds.write().await = rows;
         }
         if let Ok(rows) = db.load_tasks().await {
@@ -587,14 +625,41 @@ impl AppState {
     }
 
     pub async fn append_log(&self, build_id: Uuid, stage: &str, stream: &str, line: String) {
+        self.append_task_log(build_id, None, stage, stream, line)
+            .await;
+    }
+
+    pub async fn append_task_log(
+        &self,
+        build_id: Uuid,
+        task_id: Option<Uuid>,
+        stage: &str,
+        stream: &str,
+        line: String,
+    ) {
+        let now = Utc::now();
+        let db_id = if let Some(db) = &self.db {
+            db.insert_build_log(build_id, task_id, stage, stream, &line, now)
+                .await
+                .ok()
+        } else {
+            None
+        };
+
         let mut logs = self.logs.write().await;
         let entries = logs.entry(build_id).or_default();
+        let id = db_id.unwrap_or_else(|| {
+            entries
+                .last()
+                .map(|e| e.id + 1)
+                .unwrap_or((entries.len() as u64) + 1)
+        });
         let entry = LogEntry {
-            id: (entries.len() as u64) + 1,
+            id,
             stage: stage.to_string(),
             stream: stream.to_string(),
             line,
-            timestamp: Utc::now(),
+            timestamp: now,
         };
         entries.push(entry.clone());
         drop(logs);
@@ -603,6 +668,29 @@ impl AppState {
         if let Some(tx) = chans.get(&build_id) {
             let _ = tx.send(entry);
         }
+    }
+
+    pub async fn load_or_get_build_logs(&self, build_id: Uuid) -> Vec<LogEntry> {
+        {
+            let logs = self.logs.read().await;
+            if let Some(entries) = logs.get(&build_id)
+                && !entries.is_empty()
+            {
+                return entries.clone();
+            }
+        }
+        if let Some(db) = &self.db
+            && let Ok(persisted) = db.load_build_logs(build_id).await
+            && !persisted.is_empty()
+        {
+            let mut logs = self.logs.write().await;
+            let entries = logs.entry(build_id).or_default();
+            if entries.is_empty() {
+                *entries = persisted.clone();
+            }
+            return entries.clone();
+        }
+        Vec::new()
     }
 
     pub async fn record_audit(
