@@ -31,7 +31,7 @@ repositories:
     sync_policy: tracking     # pinned | tracking
 source:
   recipe_file: "APKBUILD"
-  dep_extract_cmd: 'sh -c ''set -eu; . ./APKBUILD; printf "%s\n" ${makedepends:-}'''
+  dep_extract_cmd: 'sh -c ''set -e; . ./APKBUILD; printf "%s\n" ${makedepends:-}'''
   # Optional Stage 0 sandboxed prep command and recipe subdirectory:
   # prep_cmd: ""
   # recipe_subdir: ""

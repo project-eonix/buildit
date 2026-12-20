@@ -35,7 +35,7 @@ repositories:
     sync_policy: tracking
 source:
   recipe_file: "APKBUILD"
-  dep_extract_cmd: 'sh -c ''set -eu; . ./APKBUILD; printf "%s\n" ${makedepends:-} ${checkdepends:-}'''
+  dep_extract_cmd: 'sh -c ''set -e; . ./APKBUILD; printf "%s\n" ${makedepends:-} ${checkdepends:-}'''
 build:
   user: "builder"
   cmd: "abuild checksum && abuild -K -d validate unpack prepare build rootpkg"
