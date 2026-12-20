@@ -47,7 +47,7 @@ source:
     sh -c 'SPEC=$(find . -maxdepth 2 -name "*.spec" | head -n 1);
     if [ -n "$SPEC" ]; then rpmspec -q --buildrequires --srpm "$SPEC";
     else SRPM=$(find . -maxdepth 2 -name "*.src.rpm" | head -n 1);
-    [ -n "$SRPM" ] && rpm -qp --requires "$SRPM"; fi'
+    [ -n "$SRPM" ] && rpm --nosignature -qp --requires "$SRPM" 2>/dev/null; fi'
   package_cmd: >-
     sh -c 'if ls *.src.rpm >/dev/null 2>&1; then
       mkdir -p "$OUT_DIR/SRPMS";

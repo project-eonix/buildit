@@ -269,7 +269,8 @@ LABEL org.buildit.layer="base" \
         let lines = raw_stdout
             .lines()
             .filter(|l| !l.trim().is_empty())
-            .filter(|l| !l.contains("rpmlib("));
+            .filter(|l| !l.contains("rpmlib("))
+            .filter(|l| !l.trim_start().starts_with("warning:"));
         normalize_deps(lines)
     }
 
