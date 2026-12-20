@@ -91,6 +91,9 @@ export function App() {
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(
     initialRoute.current.selectedTask
   );
+  const [pendingBuildId, setPendingBuildId] = useState<string | null>(
+    initialRoute.current.selectedBuild
+  );
   const [submitPrefill, setSubmitPrefill] = useState<SubmitPrefill | null>(() => {
     const r = initialRoute.current;
     if (r.nav === "submit" && (r.submitTarget || r.submitPackage)) {
@@ -150,6 +153,12 @@ export function App() {
     setSelectedTag(r.selectedTag);
     setSelectedTarget(r.selectedTarget);
     setSelectedTaskId(r.selectedTask);
+    if (r.nav === "builds" && r.selectedBuild) {
+      setPendingBuildId(r.selectedBuild);
+    } else if (r.nav === "builds") {
+      setPendingBuildId(null);
+      setSelectedBuild(null);
+    }
     if (r.nav === "packages" && r.packagesTab === "impact" && r.impactQuery?.pkg) {
       setImpactSeed({
         pkgName: r.impactQuery.pkg,
@@ -473,17 +482,48 @@ export function App() {
       const local = builds.find((b) => b.id === buildId);
       if (local) {
         setSelectedBuild(local);
+        if (nav === "builds") {
+          pushHash(buildHashRoute({ nav: "builds", selectedBuild: buildId }));
+        }
         return;
       }
       try {
         const fetched = await api.build(buildId);
         setSelectedBuild(fetched);
+        if (nav === "builds") {
+          pushHash(buildHashRoute({ nav: "builds", selectedBuild: buildId }));
+        }
       } catch (e) {
         flash((e as Error).message);
       }
     },
-    [builds, flash]
+    [builds, flash, nav]
   );
+
+  useEffect(() => {
+    if (!pendingBuildId) return;
+    const match = builds.find((b) => b.id === pendingBuildId);
+    if (match) {
+      setSelectedBuild(match);
+      setPendingBuildId(null);
+      return;
+    }
+    let active = true;
+    api
+      .build(pendingBuildId)
+      .then((fetched) => {
+        if (active) {
+          setSelectedBuild(fetched);
+          setPendingBuildId(null);
+        }
+      })
+      .catch(() => {
+        // Keep pending until builds list loads or user navigates away
+      });
+    return () => {
+      active = false;
+    };
+  }, [pendingBuildId, builds]);
 
   const sidebarContent = (
     <div className="h-full flex flex-col bg-white">
@@ -652,7 +692,10 @@ export function App() {
               builds={builds}
               profiles={profiles}
               tags={tags}
-              onSelect={setSelectedBuild}
+              onSelect={(b) => {
+                setSelectedBuild(b);
+                pushHash(buildHashRoute({ nav: "builds", selectedBuild: b.id }));
+              }}
               onSelectPackage={(p) => navigateToPackage(p)}
               onSelectTarget={(tg) => navigateToTarget(tg)}
               onSelectTag={(t) => navigateToTag(t)}
@@ -770,7 +813,13 @@ export function App() {
         <BuildDetailDrawer
           build={selectedBuild}
           tags={tags}
-          onClose={() => setSelectedBuild(null)}
+          onClose={() => {
+            setSelectedBuild(null);
+            setPendingBuildId(null);
+            if (nav === "builds") {
+              pushHash(buildHashRoute({ nav: "builds", selectedBuild: null }));
+            }
+          }}
           onRefresh={loadAll}
           onNotify={flash}
           onLookupImpact={handleLookupImpact}

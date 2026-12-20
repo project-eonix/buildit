@@ -320,10 +320,16 @@ export interface WebhookRecord {
   name: string;
   provider: string;
   repo_url: string;
+  package_name?: string | null;
+  api_base_url?: string | null;
   branch_pattern: string;
   target_name: string;
+  has_status_token: boolean;
   scratch_on_pr: boolean;
+  scratch_on_push: boolean;
   enabled: boolean;
+  callback_path: string;
+  created_at: string;
 }
 
 export interface AuditLogEntry {

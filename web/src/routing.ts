@@ -28,6 +28,7 @@ export interface AppRoute {
   selectedTag: string | null;
   selectedTarget: string | null;
   selectedTask: string | null;
+  selectedBuild: string | null;
   submitTarget: string | null;
   submitPackage: string | null;
 }
@@ -41,6 +42,7 @@ export const DEFAULT_ROUTE: AppRoute = {
   selectedTag: null,
   selectedTarget: null,
   selectedTask: null,
+  selectedBuild: null,
   submitTarget: null,
   submitPackage: null,
 };
@@ -136,6 +138,14 @@ export function parseHashRoute(rawHash: string): AppRoute {
     };
   }
 
+  if (head === "builds") {
+    return {
+      ...DEFAULT_ROUTE,
+      nav: "builds",
+      selectedBuild: parts[1] ? parts.slice(1).join("/") : null,
+    };
+  }
+
   if (head === "submit") {
     return {
       ...DEFAULT_ROUTE,
@@ -185,6 +195,11 @@ export function buildHashRoute(route: Partial<AppRoute> & { nav: NavKey }): stri
       return route.selectedTask
         ? `#/tasks/${encodeURIComponent(route.selectedTask)}`
         : "#/tasks";
+    }
+    case "builds": {
+      return route.selectedBuild
+        ? `#/builds/${encodeURIComponent(route.selectedBuild)}`
+        : "#/builds";
     }
     case "submit": {
       const sp = new URLSearchParams();

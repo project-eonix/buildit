@@ -218,11 +218,40 @@ export const api = {
     name: string;
     provider: string;
     repo_url: string;
+    package_name?: string | null;
+    api_base_url?: string | null;
     branch_pattern: string;
     target_name: string;
     secret: string;
+    status_token?: string | null;
     scratch_on_pr: boolean;
+    scratch_on_push: boolean;
+    enabled?: boolean;
   }) => req<WebhookRecord>("/api/v1/webhooks", { method: "POST", body: JSON.stringify(body) }),
+  updateWebhook: (
+    id: string,
+    body: {
+      name?: string;
+      provider?: string;
+      repo_url?: string;
+      package_name?: string;
+      api_base_url?: string;
+      branch_pattern?: string;
+      target_name?: string;
+      secret?: string;
+      status_token?: string;
+      clear_status_token?: boolean;
+      scratch_on_pr?: boolean;
+      scratch_on_push?: boolean;
+      enabled?: boolean;
+    }
+  ) =>
+    req<WebhookRecord>(`/api/v1/webhooks/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(body),
+    }),
+  deleteWebhook: (id: string) =>
+    req<void>(`/api/v1/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" }),
   audit: () => req<AuditLogEntry[]>("/api/v1/audit"),
   tasks: (filters?: {
     state?: string;
