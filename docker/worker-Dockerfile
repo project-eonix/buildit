@@ -4,10 +4,16 @@ ARG BUILDKIT_IMAGE=moby/buildkit:rootless
 FROM ${BUILDKIT_IMAGE} AS buildkit-bins
 
 FROM rust:1-bookworm AS rust-builder
+ARG TARGETARCH
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
-RUN cargo build --release --bin buildit-worker
+RUN --mount=type=cache,id=buildit-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=buildit-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=buildit-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --bin buildit-worker \
+    && mkdir -p /out \
+    && cp /src/target/release/buildit-worker /out/buildit-worker
 
 FROM ${RUNTIME_BASE}
 RUN sed -e 's|^metalink=|#metalink=|g' \
@@ -19,5 +25,5 @@ RUN sed -e 's|^metalink=|#metalink=|g' \
 WORKDIR /var/lib/buildit-worker
 RUN mkdir -p /etc/buildit /var/lib/buildit-worker/jobs
 COPY --from=buildkit-bins /usr/bin/buildctl /usr/local/bin/buildctl
-COPY --from=rust-builder /src/target/release/buildit-worker /usr/local/bin/buildit-worker
+COPY --from=rust-builder /out/buildit-worker /usr/local/bin/buildit-worker
 ENTRYPOINT ["/usr/local/bin/buildit-worker", "agent"]

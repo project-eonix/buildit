@@ -3,16 +3,23 @@ ARG RUNTIME_BASE=fedora:44
 FROM node:23-bookworm-slim AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json* ./
-RUN npm ci || npm install
+RUN --mount=type=cache,id=buildit-npm-cache,target=/root/.npm \
+    npm ci || npm install
 COPY web/ ./
 RUN npm run build
 
 FROM rust:1-bookworm AS rust-builder
+ARG TARGETARCH
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY migrations/ migrations/
-RUN cargo build --release --bin buildit-hub
+RUN --mount=type=cache,id=buildit-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=buildit-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=buildit-target-${TARGETARCH},target=/src/target,sharing=locked \
+    cargo build --release --bin buildit-hub \
+    && mkdir -p /out \
+    && cp /src/target/release/buildit-hub /out/buildit-hub
 
 FROM ${RUNTIME_BASE}
 RUN sed -e 's|^metalink=|#metalink=|g' \
@@ -22,7 +29,7 @@ RUN sed -e 's|^metalink=|#metalink=|g' \
         ca-certificates curl openssl docker-cli \
     && dnf5 clean all
 WORKDIR /opt/buildit
-COPY --from=rust-builder /src/target/release/buildit-hub /usr/local/bin/buildit-hub
+COPY --from=rust-builder /out/buildit-hub /usr/local/bin/buildit-hub
 COPY --from=web-builder /src/web/dist /opt/buildit/web/dist
 COPY profiles/ /opt/buildit/profiles/
 RUN mkdir -p /etc/buildit /var/lib/buildit
