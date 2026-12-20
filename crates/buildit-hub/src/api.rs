@@ -3648,18 +3648,29 @@ fn default_true_bool() -> bool {
     true
 }
 
-async fn create_webhook(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<WebhookDto>), (StatusCode, Json<serde_json::Value>)> {
-    let p = require_principal(&state, &headers).await?;
-    if !p.has_role(Role::Maintainer) && !p.has_role(Role::Admin) {
+async fn require_webhook_writer(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(state, headers).await?;
+    if (state.cfg.auth_required || p.provider != "anonymous")
+        && !p.has_role(Role::Maintainer)
+        && !p.has_role(Role::Admin)
+    {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "maintainer or admin role required" })),
         ));
     }
+    Ok(p)
+}
+
+async fn create_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<WebhookDto>), (StatusCode, Json<serde_json::Value>)> {
+    let p = require_webhook_writer(&state, &headers).await?;
     let req: CreateWebhookReq = serde_json::from_slice(&body).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -3768,13 +3779,7 @@ async fn update_webhook(
     Path(id): Path<Uuid>,
     body: axum::body::Bytes,
 ) -> Result<Json<WebhookDto>, (StatusCode, Json<serde_json::Value>)> {
-    let p = require_principal(&state, &headers).await?;
-    if !p.has_role(Role::Maintainer) && !p.has_role(Role::Admin) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "maintainer or admin role required" })),
-        ));
-    }
+    let p = require_webhook_writer(&state, &headers).await?;
     let req: UpdateWebhookReq = serde_json::from_slice(&body).map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
@@ -3886,13 +3891,7 @@ async fn delete_webhook(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
-    let p = require_principal(&state, &headers).await?;
-    if !p.has_role(Role::Maintainer) && !p.has_role(Role::Admin) {
-        return Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({ "error": "maintainer or admin role required" })),
-        ));
-    }
+    let p = require_webhook_writer(&state, &headers).await?;
     let removed = {
         let mut hooks = state.webhooks.write().await;
         let before = hooks.len();
@@ -7617,5 +7616,20 @@ mod tests {
         assert!(list.is_empty());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn webhook_crud_allows_anonymous_when_auth_not_required() {
+        let state = test_state(false);
+        state.targets.write().await.push(TargetRecord {
+            id: Uuid::new_v4(),
+            name: "f44-release".into(),
+            distro_profile_id: "fedora-44".into(),
+            build_tag: "f44-build".into(),
+            dest_tag: "f44-build".into(),
+            enabled_arches: vec!["x86_64".into()],
+        });
+        let p = require_webhook_writer(&state, &HeaderMap::new()).await.unwrap();
+        assert_eq!(p.provider, "anonymous");
     }
 }
