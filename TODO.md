@@ -36,3 +36,19 @@ Phases 1 (P0), 2 (P1), and 3 (P2) are complete and verified end-to-end.
 - [x] Add production Dockerfiles (`hub-Dockerfile`, `worker-Dockerfile`),
   `compose.prod.yaml`, systemd service units, Kubernetes manifests, Helm chart,
   and `KubernetesPodRuntime` (rootless BuildKit / Kata / gVisor)
+
+## In Progress (Phase 4 - Repo Snapshots & Installed Package Inventory)
+- [ ] Phase 4.1 (`buildit-core`, `profiles/`): add `RepoMutability`
+  (`immutable`/`mutable`), `RepoSyncPolicy` (`pinned`/`tracking`),
+  `InstalledPackage`, `RepoSnapshot`, and dual-layer snapshot cache keys
+- [ ] Phase 4.2 (`buildit-hub`): implement `repo_snapshots` and
+  `env_image_packages` tables, lazy external repo metadata prober
+  (`repomd.xml` / `APKINDEX.tar.gz`), manual refresh API, and reverse
+  impacted-builds lookup API
+- [ ] Phase 4.3 (`buildit-distro`, `buildit-worker`): inject non-empty internal
+  tag inheritance chain repos in Stage 1 (higher priority than external repos,
+  public keys only) and extract full `installed_packages` inventory for base
+  and buildroot images
+- [ ] Phase 4.4 (`buildit-hub`, tests): wire Chain Build upstream publishes to
+  internal repo snapshots, upgrade SPDX/CycloneDX SBOMs to emit exact
+  `installed_packages`, and verify end-to-end

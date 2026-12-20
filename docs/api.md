@@ -25,6 +25,9 @@ JWTs, or configured SSO proxy headers) when `BUILDIT_AUTH_REQUIRED=1`.
 - `GET / POST /api/v1/targets` - List or create build targets
 - `GET / POST /api/v1/packages` - List or register first-class packages
 - `GET /api/v1/packages/{name}` - Package detail, tag bindings, and history
+- `GET /api/v1/packages/{name}/impacted-builds` - Reverse lookup of historical
+  builds whose base or buildroot installed `{name}` (optional `version`,
+  `release`, `arch` filters)
 
 ## Builds, Supply Chain, Reproducibility, and Diagnostics
 - `GET /api/v1/builds` - Filter builds (`distro`, `target`, `arch`, `state`,
@@ -56,8 +59,16 @@ JWTs, or configured SSO proxy headers) when `BUILDIT_AUTH_REQUIRED=1`.
 - `GET /api/v1/mass-rebuilds/{id}` - Inspect mass rebuild wave progress
 - `POST /api/v1/mass-rebuilds/{id}/cancel` - Cancel a running mass rebuild
 
-## Env Image Cache
+## Env Image Cache and Repository Snapshots
+- `GET /api/v1/repo-snapshots` - List recorded external/internal repo snapshots
+  (`distro`, `arch`, `tag` filters)
+- `POST /api/v1/repo-snapshots/refresh` - Probe external repo metadata
+  (`repomd.xml` / `APKINDEX.tar.gz`) and record a new snapshot without
+  triggering eager base image builds
 - `GET /api/v1/env-images` - List cached base and buildroot images with sizes
+  and installed package counts
+- `GET /api/v1/env-images/{env_key}/packages` - List exact installed packages
+  (NEVRA / APK version, checksum, source) recorded for an env image
 - `POST /api/v1/env-images/{env_key}/pin` - Pin or unpin an image
 - `POST /api/v1/env-images/warm` - Pre-warm base images for active profiles
 - `POST /api/v1/env-images/gc` - Preview (`dry_run`) or run reference-counted
