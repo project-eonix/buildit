@@ -251,17 +251,26 @@ async fn run_agent(cfg: WorkerFileConfig, token: Option<String>) -> Result<()> {
     let jobs_root = cfg.work_dir.join("jobs");
     tokio::fs::create_dir_all(&jobs_root).await?;
 
-    loop {
-        // 1. Heartbeat
-        let mut hb = client
-            .post(format!("{base}/api/v1/workers/{worker_id}/heartbeat"))
-            .json(&json!({ "status": "online" }));
-        if let Some(tok) = &token {
-            hb = hb.bearer_auth(tok);
-        }
-        let _ = hb.send().await;
+    // Background heartbeat loop so the worker remains online during long builds.
+    {
+        let hb_client = client.clone();
+        let hb_url = format!("{base}/api/v1/workers/{worker_id}/heartbeat");
+        let hb_tok = token.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(15));
+            loop {
+                ticker.tick().await;
+                let mut req = hb_client.post(&hb_url).json(&json!({ "status": "online" }));
+                if let Some(tok) = &hb_tok {
+                    req = req.bearer_auth(tok);
+                }
+                let _ = req.send().await;
+            }
+        });
+    }
 
-        // 2. Poll task lease matching our arch
+    loop {
+        // 1. Poll task lease matching our arch
         let mut lease_req = client
             .post(format!("{base}/api/v1/workers/{worker_id}/lease"))
             .json(&json!({ "arch": cfg.arch }));

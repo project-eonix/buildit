@@ -288,10 +288,7 @@ LABEL org.buildit.layer="base" \
                 })
             })
             .collect();
-        pkgs.sort_by(|a, b| {
-            (&a.name, &a.epoch, &a.version, &a.release, &a.arch)
-                .cmp(&(&b.name, &b.epoch, &b.version, &b.release, &b.arch))
-        });
+        InstalledPackage::deduplicate(&mut pkgs);
         pkgs
     }
 

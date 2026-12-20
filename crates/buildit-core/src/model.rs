@@ -317,6 +317,35 @@ impl InstalledPackage {
         }
         out
     }
+
+    /// Sort canonically and collapse duplicate `(name, epoch, version, release, arch)`
+    /// entries while preserving `Internal` provenance and any non-empty checksum.
+    pub fn deduplicate(pkgs: &mut Vec<InstalledPackage>) {
+        pkgs.sort_by(|a, b| {
+            (&a.name, &a.epoch, &a.version, &a.release, &a.arch)
+                .cmp(&(&b.name, &b.epoch, &b.version, &b.release, &b.arch))
+        });
+        let mut deduped: Vec<InstalledPackage> = Vec::with_capacity(pkgs.len());
+        for pkg in pkgs.drain(..) {
+            if let Some(last) = deduped.last_mut()
+                && last.name == pkg.name
+                && last.epoch == pkg.epoch
+                && last.version == pkg.version
+                && last.release == pkg.release
+                && last.arch == pkg.arch
+            {
+                if pkg.source == InstalledPackageSource::Internal {
+                    last.source = InstalledPackageSource::Internal;
+                }
+                if last.checksum.is_none() && pkg.checksum.is_some() {
+                    last.checksum = pkg.checksum;
+                }
+                continue;
+            }
+            deduped.push(pkg);
+        }
+        *pkgs = deduped;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

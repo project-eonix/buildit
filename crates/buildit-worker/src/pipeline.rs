@@ -514,7 +514,9 @@ pub async fn collect_installed_packages(
     if res.is_err() {
         return Vec::new();
     }
-    driver.parse_installed_packages(&raw)
+    let mut pkgs = driver.parse_installed_packages(&raw);
+    InstalledPackage::deduplicate(&mut pkgs);
+    pkgs
 }
 
 async fn write_manifest(out_dir: &Path, manifest: &BuildManifest) -> Result<()> {

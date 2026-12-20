@@ -309,7 +309,9 @@ impl KubernetesPodRuntime {
         log_tx: Option<mpsc::Sender<RuntimeLogLine>>,
     ) -> Result<(), RuntimeError> {
         let wait_fut = async {
-            let mut log_task: Option<tokio::task::JoinHandle<bool>> = None;
+            // Returns `(completed_cleanly, streamed_line_count)` so fallback full-log
+            // retrieval never re-emits lines that were already streamed.
+            let mut log_task: Option<tokio::task::JoinHandle<(bool, usize)>> = None;
 
             loop {
                 let pod = pods.get(pod_name).await.map_err(|e| {
@@ -366,28 +368,45 @@ impl KubernetesPodRuntime {
                             follow: true,
                             ..Default::default()
                         };
+                        let mut streamed_lines = 0usize;
                         match pods_clone.log_stream(&name_clone, &lp).await {
                             Ok(stream) => {
                                 let mut lines = stream.lines();
-                                while let Ok(Some(line)) =
-                                    futures_util::TryStreamExt::try_next(&mut lines).await
-                                {
-                                    if line.contains("failed to create fsnotify watcher") {
-                                        warn!(pod = %name_clone, "kubelet fsnotify limit hit on follow stream; will fetch full logs on exit");
-                                        return false;
+                                loop {
+                                    match futures_util::TryStreamExt::try_next(&mut lines).await {
+                                        Ok(Some(line)) => {
+                                            if line.contains("failed to create fsnotify watcher") {
+                                                warn!(
+                                                    pod = %name_clone,
+                                                    streamed_lines,
+                                                    "kubelet fsnotify limit hit on follow stream; will fetch remaining logs on exit"
+                                                );
+                                                return (false, streamed_lines);
+                                            }
+                                            streamed_lines += 1;
+                                            let _ = tx_clone
+                                                .send(RuntimeLogLine {
+                                                    stream: "stdout".into(),
+                                                    line,
+                                                })
+                                                .await;
+                                        }
+                                        Ok(None) => return (true, streamed_lines),
+                                        Err(e) => {
+                                            warn!(
+                                                pod = %name_clone,
+                                                streamed_lines,
+                                                error = %e,
+                                                "pod log stream interrupted; will fetch remaining logs on exit"
+                                            );
+                                            return (false, streamed_lines);
+                                        }
                                     }
-                                    let _ = tx_clone
-                                        .send(RuntimeLogLine {
-                                            stream: "stdout".into(),
-                                            line,
-                                        })
-                                        .await;
                                 }
-                                true
                             }
                             Err(e) => {
                                 warn!(pod = %name_clone, error = %e, "pod log stream ended with error");
-                                false
+                                (false, 0)
                             }
                         }
                     }));
@@ -395,20 +414,20 @@ impl KubernetesPodRuntime {
 
                 match phase {
                     "Succeeded" => {
-                        let streamed_ok = if let Some(handle) = log_task.take() {
+                        let (streamed_ok, streamed_lines) = if let Some(handle) = log_task.take() {
                             timeout(Duration::from_secs(10), handle)
                                 .await
                                 .ok()
                                 .and_then(|r| r.ok())
-                                .unwrap_or(false)
+                                .unwrap_or((false, 0))
                         } else {
-                            false
+                            (false, 0)
                         };
                         if !streamed_ok
                             && let Some(tx) = &log_tx
                             && let Ok(full_logs) = pods.logs(pod_name, &LogParams::default()).await
                         {
-                            for line in full_logs.lines() {
+                            for line in full_logs.lines().skip(streamed_lines) {
                                 let _ = tx
                                     .send(RuntimeLogLine {
                                         stream: "stdout".into(),
@@ -420,21 +439,21 @@ impl KubernetesPodRuntime {
                         return Ok(());
                     }
                     "Failed" => {
-                        let streamed_ok = if let Some(handle) = log_task.take() {
+                        let (streamed_ok, streamed_lines) = if let Some(handle) = log_task.take() {
                             timeout(Duration::from_secs(10), handle)
                                 .await
                                 .ok()
                                 .and_then(|r| r.ok())
-                                .unwrap_or(false)
+                                .unwrap_or((false, 0))
                         } else {
-                            false
+                            (false, 0)
                         };
                         let full_logs = pods
                             .logs(pod_name, &LogParams::default())
                             .await
                             .unwrap_or_default();
                         if !streamed_ok && let Some(tx) = &log_tx {
-                            for line in full_logs.lines() {
+                            for line in full_logs.lines().skip(streamed_lines) {
                                 let _ = tx
                                     .send(RuntimeLogLine {
                                         stream: "stdout".into(),

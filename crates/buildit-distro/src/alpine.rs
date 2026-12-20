@@ -274,10 +274,7 @@ LABEL org.buildit.layer="base" \
         }
         flush(&mut pkgs, &mut name, &mut version_raw, &mut arch, &mut checksum);
 
-        pkgs.sort_by(|a, b| {
-            (&a.name, &a.version, &a.release, &a.arch)
-                .cmp(&(&b.name, &b.version, &b.release, &b.arch))
-        });
+        InstalledPackage::deduplicate(&mut pkgs);
         pkgs
     }
 

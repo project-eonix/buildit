@@ -1,5 +1,5 @@
 ARG RUNTIME_BASE=fedora:44
-ARG BUILDKIT_IMAGE=moby/buildkit:rootless
+ARG BUILDKIT_IMAGE=moby/buildkit:v0.20.2-rootless
 
 FROM ${BUILDKIT_IMAGE} AS buildkit-bins
 
