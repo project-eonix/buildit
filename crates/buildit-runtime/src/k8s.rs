@@ -192,7 +192,8 @@ impl KubernetesPodRuntime {
             });
         }
 
-        let (run_as_user, run_as_group) = parse_k8s_user(opts.step.user.as_deref());
+        let (run_as_user, run_as_group) =
+            parse_k8s_user(opts.step.user.as_deref(), opts.step.user_uid);
         let security_context = SecurityContext {
             run_as_non_root: Some(true),
             run_as_user: Some(run_as_user),
@@ -507,23 +508,30 @@ impl KubernetesPodRuntime {
     }
 }
 
-/// Map `ContainerStep.user` to numeric `(runAsUser, runAsGroup)` for Kubernetes
-/// `securityContext`. Named non-root distro users (`builder`, `mockbuild`) map
-/// to UID `1000` (pinned in the generated base Dockerfiles).
-fn parse_k8s_user(user: Option<&str>) -> (i64, Option<i64>) {
+/// Map `ContainerStep.user` / `ContainerStep.user_uid` to numeric
+/// `(runAsUser, runAsGroup)` for Kubernetes `securityContext`.
+fn parse_k8s_user(user: Option<&str>, user_uid: Option<u32>) -> (i64, Option<i64>) {
+    if let Some(uid) = user_uid
+        && uid > 0
+    {
+        let gid = user.and_then(|u| {
+            u.split_once(':')
+                .and_then(|(_, g)| g.trim().parse::<i64>().ok())
+        });
+        return (i64::from(uid), gid);
+    }
     let Some(u) = user.map(str::trim).filter(|s| !s.is_empty()) else {
         return (1000, None);
     };
-    if let Some((uid_s, gid_s)) = u.split_once(':') {
-        if let Ok(uid) = uid_s.parse::<i64>() {
-            let gid = gid_s.parse::<i64>().ok();
-            return (if uid == 0 { 1000 } else { uid }, gid);
-        }
+    if let Some((uid_s, gid_s)) = u.split_once(':')
+        && let Ok(uid) = uid_s.parse::<i64>()
+    {
+        let gid = gid_s.parse::<i64>().ok();
+        return (if uid == 0 { 1000 } else { uid }, gid);
     }
     if let Ok(uid) = u.parse::<i64>() {
         return (if uid == 0 { 1000 } else { uid }, None);
     }
-    // Named non-root users (`builder`, `mockbuild`, etc.) are pinned to UID 1000.
     (1000, None)
 }
 
@@ -647,9 +655,18 @@ impl ContainerRuntime for KubernetesPodRuntime {
             collected
         });
 
-        let status = timeout(Duration::from_secs(1800), child.wait())
+        let build_timeout = if spec.timeout_secs == 0 {
+            1800
+        } else {
+            spec.timeout_secs
+        };
+        let status = timeout(Duration::from_secs(build_timeout), child.wait())
             .await
-            .map_err(|_| RuntimeError::BuildFailed("rootless BuildKit build timed out".into()))?
+            .map_err(|_| {
+                RuntimeError::BuildFailed(format!(
+                    "rootless BuildKit build timed out after {build_timeout}s"
+                ))
+            })?
             .map_err(RuntimeError::Io)?;
 
         let _ = out_handle.await;
@@ -754,6 +771,7 @@ mod tests {
                 name: "stage2-build".into(),
                 workdir: "/workspace/src".into(),
                 user: Some("builder".into()),
+                user_uid: Some(1000),
                 command: vec!["sh".into(), "-c".into(), "abuild -r".into()],
                 env: BTreeMap::from([("SOURCE_DATE_EPOCH".into(), "1700000000".into())]),
                 network_enabled: false,
@@ -818,6 +836,7 @@ mod tests {
                 name: "sign-rpm".into(),
                 workdir: "/signing".into(),
                 user: Some("1000:1000".into()),
+                user_uid: Some(1000),
                 command: vec!["bash".into(), "-lc".into(), "true".into()],
                 env: BTreeMap::new(),
                 network_enabled: false,
@@ -859,6 +878,7 @@ mod tests {
                 context_dir: PathBuf::from("/var/lib/buildit-worker/ctx"),
                 dockerfile_content: "FROM scratch".into(),
                 platform: Some("linux/amd64".into()),
+                timeout_secs: 1800,
             })
             .unwrap();
         assert_eq!(args[0], "--addr");

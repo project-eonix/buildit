@@ -454,7 +454,12 @@ impl ContainerRuntime for DockerBuildKitRuntime {
         cmd.arg(&spec.context_dir);
 
         info!(tag = %spec.tag, "building buildroot image with BuildKit");
-        let (code, output) = self.stream_command(cmd, 1800, log_tx).await?;
+        let timeout_secs = if spec.timeout_secs == 0 {
+            1800
+        } else {
+            spec.timeout_secs
+        };
+        let (code, output) = self.stream_command(cmd, timeout_secs, log_tx).await?;
         if code != Some(0) {
             return Err(RuntimeError::BuildFailed(output));
         }

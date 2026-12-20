@@ -24,6 +24,7 @@ pub struct ImageBuildSpec {
     pub context_dir: PathBuf,
     pub dockerfile_content: String,
     pub platform: Option<String>,
+    pub timeout_secs: u64,
 }
 
 #[derive(Debug, Clone)]

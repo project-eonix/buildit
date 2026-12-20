@@ -25,6 +25,10 @@ where
     set.into_iter().collect()
 }
 
+fn default_env_build_uid() -> u32 {
+    1000
+}
+
 /// Specification hashed to produce the base image key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BaseEnvCacheSpec {
@@ -36,6 +40,10 @@ pub struct BaseEnvCacheSpec {
     pub buildroot_mode: BuildrootMode,
     pub bootstrap_image: Option<String>,
     pub base_image_digest: Option<String>,
+    #[serde(default)]
+    pub package_manager: Option<String>,
+    #[serde(default = "default_env_build_uid")]
+    pub build_uid: u32,
     pub repo_snapshot_id: String,
     pub repos: Vec<(String, String)>,
     pub sorted_base_packages: Vec<String>,
@@ -76,6 +84,8 @@ impl BaseEnvCacheSpec {
             buildroot_mode: profile.buildroot.mode,
             bootstrap_image: profile.buildroot.bootstrap_image.clone(),
             base_image_digest: profile.base_image_digest_for(arch).map(ToString::to_string),
+            package_manager: profile.buildroot.package_manager.clone(),
+            build_uid: profile.buildroot.build_uid,
             repo_snapshot_id: repo_snapshot_id.into(),
             repos,
             sorted_base_packages: normalize_deps(&profile.buildroot.base_packages),
@@ -156,10 +166,15 @@ mod tests {
                 bootstrap_image: Some("docker.io/library/alpine:3.24".into()),
                 base_image_digests: BTreeMap::new(),
                 base_packages: vec!["sudo".into(), "abuild".into(), "alpine-base".into()],
+                package_manager: None,
+                bootstrap_cmd: None,
+                install_deps_cmd: None,
+                inventory_cmd: None,
+                build_uid: 1000,
             },
             repositories: vec![RepositoryDef {
                 name: "main".into(),
-                url_template: "https://mirrors.tuna.tsinghua.edu.cn/alpine/v{version}/main".into(),
+                url_template: "https://repo.example.com/alpine/v{version}/main".into(),
                 enabled: true,
                 mutability: RepoMutability::Mutable,
                 sync_policy: Some(RepoSyncPolicy::Tracking),
@@ -167,6 +182,8 @@ mod tests {
             source: SourceConfig {
                 recipe_file: "APKBUILD".into(),
                 dep_extract_cmd: "echo python3".into(),
+                prep_cmd: None,
+                recipe_subdir: None,
             },
             build: BuildConfig {
                 user: "builder".into(),

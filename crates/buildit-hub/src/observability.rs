@@ -51,7 +51,11 @@ pub async fn render_prometheus_metrics(state: &AppState) -> String {
     let br_count = envs.iter().filter(|e| e.layer_kind == EnvLayerKind::Buildroot).count();
     let total_env_bytes: u64 = envs.iter().map(|e| e.size_bytes).sum();
     let now = Utc::now();
-    let online_workers = workers.iter().filter(|w| w.is_online_at(now)).count();
+    let stale_after = state.cfg.worker_stale_after_secs;
+    let online_workers = workers
+        .iter()
+        .filter(|w| w.is_online_at(now, stale_after))
+        .count();
     let queued_tasks = tasks.iter().filter(|t| t.state == "queued").count();
     let leased_tasks = tasks.iter().filter(|t| t.state == "leased").count();
     let active_builds = builds.iter().filter(|b| !b.state.is_terminal()).count();
@@ -150,12 +154,16 @@ mod tests {
                     ..Default::default()
                 },
                 runtime: buildit_core::RuntimeConfig::default(),
-                internal_repo_base_url: "http://host.docker.internal:8080".into(),
+                public_base_url: None,
+                internal_repo_base_url: "http://127.0.0.1:8080".into(),
+                task_lease_secs: 1800,
+                worker_stale_after_secs: 90,
                 auth_required: false,
                 real_workers: true,
                 s3: None,
                 oidc: None,
                 sso_user_header: None,
+                sso_groups_header: "x-remote-groups".into(),
                 proxy: buildit_core::ProxyConfig::default(),
             },
             "bi_test".into(),

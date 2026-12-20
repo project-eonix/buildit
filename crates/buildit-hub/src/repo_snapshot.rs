@@ -209,7 +209,7 @@ pub async fn resolve_or_refresh_snapshot(
     let client = crate::state::build_outbound_http_client(
         &state.cfg.proxy,
         Duration::from_secs(15),
-        "buildit-hub/0.1",
+        concat!("buildit-hub/", env!("CARGO_PKG_VERSION")),
     );
 
     let mut external_repos = Vec::new();

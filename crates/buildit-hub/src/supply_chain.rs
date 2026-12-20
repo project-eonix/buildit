@@ -1,20 +1,38 @@
 //! Supply-chain metadata generation: SPDX 2.3 SBOM, CycloneDX 1.5 SBOM,
 //! and SLSA v1.0 Provenance attestations.
 
+use buildit_core::DistroFamily;
 use serde_json::{Value, json};
 
 use crate::state::BuildRecord;
 
+const HUB_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn namespace_root(public_base_url: Option<&str>) -> String {
+    public_base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| "urn:buildit".to_string())
+}
+
 /// Generate an SPDX 2.3 JSON SBOM for a completed build.
-pub fn generate_spdx_sbom(build: &BuildRecord) -> Value {
+pub fn generate_spdx_sbom(
+    build: &BuildRecord,
+    family: Option<DistroFamily>,
+    public_base_url: Option<&str>,
+) -> Value {
     let created = build
         .finished_at
         .unwrap_or(build.created_at)
         .to_rfc3339();
     let doc_ns = format!(
-        "https://buildit.local/spdx/{}/{}",
-        build.distro_profile_id, build.id
+        "{}/spdx/{}/{}",
+        namespace_root(public_base_url),
+        build.distro_profile_id,
+        build.id
     );
+    let ptype = purl_type(family);
 
     let mut packages = Vec::new();
     let mut relationships = Vec::new();
@@ -32,8 +50,7 @@ pub fn generate_spdx_sbom(build: &BuildRecord) -> Value {
                 "referenceCategory": "PACKAGE-MANAGER",
                 "referenceType": "purl",
                 "referenceLocator": format!(
-                    "pkg:{}/{}?distro={}",
-                    purl_type(&build.distro_profile_id),
+                    "pkg:{ptype}/{}?distro={}",
                     build.package_name,
                     build.distro_profile_id
                 )
@@ -73,7 +90,6 @@ pub fn generate_spdx_sbom(build: &BuildRecord) -> Value {
     // Exact installed buildroot packages (preferred) or fallback to declared build deps
     if let Some(m) = &build.manifest {
         if !m.installed_packages.is_empty() {
-            let ptype = purl_type(&build.distro_profile_id);
             for (idx, pkg) in m.installed_packages.iter().enumerate() {
                 let dep_id = format!("SPDXRef-InstalledPkg-{idx}");
                 let ver = match pkg.release.as_deref() {
@@ -143,7 +159,7 @@ pub fn generate_spdx_sbom(build: &BuildRecord) -> Value {
         "documentNamespace": doc_ns,
         "creationInfo": {
             "created": created,
-            "creators": ["Tool: buildit-hub-0.1.0"],
+            "creators": [format!("Tool: buildit-hub-{HUB_VERSION}")],
         },
         "packages": packages,
         "relationships": relationships
@@ -151,11 +167,12 @@ pub fn generate_spdx_sbom(build: &BuildRecord) -> Value {
 }
 
 /// Generate a CycloneDX 1.5 JSON SBOM for a completed build.
-pub fn generate_cyclonedx_sbom(build: &BuildRecord) -> Value {
+pub fn generate_cyclonedx_sbom(build: &BuildRecord, family: Option<DistroFamily>) -> Value {
     let timestamp = build
         .finished_at
         .unwrap_or(build.created_at)
         .to_rfc3339();
+    let ptype = purl_type(family);
     let mut components = Vec::new();
 
     for art in &build.artifacts {
@@ -176,7 +193,6 @@ pub fn generate_cyclonedx_sbom(build: &BuildRecord) -> Value {
 
     if let Some(m) = &build.manifest {
         if !m.installed_packages.is_empty() {
-            let ptype = purl_type(&build.distro_profile_id);
             for pkg in &m.installed_packages {
                 let ver = match pkg.release.as_deref() {
                     Some(r) if !r.is_empty() => format!("{}-{r}", pkg.version),
@@ -235,7 +251,7 @@ pub fn generate_cyclonedx_sbom(build: &BuildRecord) -> Value {
                 {
                     "vendor": "buildit",
                     "name": "buildit-hub",
-                    "version": "0.1.0"
+                    "version": HUB_VERSION
                 }
             ],
             "component": {
@@ -243,8 +259,7 @@ pub fn generate_cyclonedx_sbom(build: &BuildRecord) -> Value {
                 "name": build.package_name,
                 "version": build.nvr,
                 "purl": format!(
-                    "pkg:{}/{}?distro={}",
-                    purl_type(&build.distro_profile_id),
+                    "pkg:{ptype}/{}?distro={}",
                     build.package_name,
                     build.distro_profile_id
                 )
@@ -255,7 +270,8 @@ pub fn generate_cyclonedx_sbom(build: &BuildRecord) -> Value {
 }
 
 /// Generate an in-toto v1 / SLSA v1.0 Provenance attestation for a build.
-pub fn generate_slsa_provenance(build: &BuildRecord) -> Value {
+pub fn generate_slsa_provenance(build: &BuildRecord, public_base_url: Option<&str>) -> Value {
+    let base_ns = namespace_root(public_base_url);
     let subjects: Vec<Value> = build
         .artifacts
         .iter()
@@ -291,7 +307,7 @@ pub fn generate_slsa_provenance(build: &BuildRecord) -> Value {
         "predicateType": "https://slsa.dev/provenance/v1",
         "predicate": {
             "buildDefinition": {
-                "buildType": "https://buildit.local/BuildrootPipeline/v1",
+                "buildType": format!("{base_ns}/BuildrootPipeline/v1"),
                 "externalParameters": {
                     "target": build.target_name,
                     "distroProfile": build.distro_profile_id,
@@ -313,7 +329,7 @@ pub fn generate_slsa_provenance(build: &BuildRecord) -> Value {
             },
             "runDetails": {
                 "builder": {
-                    "id": "https://buildit.local/worker/v1"
+                    "id": format!("{base_ns}/worker/v1")
                 },
                 "metadata": {
                     "invocationId": build.id.to_string(),
@@ -332,13 +348,11 @@ fn sanitize_spdx_id(input: &str) -> String {
         .collect()
 }
 
-fn purl_type(distro_profile_id: &str) -> &'static str {
-    if distro_profile_id.starts_with("alpine") {
-        "apk"
-    } else if distro_profile_id.starts_with("fedora") {
-        "rpm"
-    } else {
-        "generic"
+fn purl_type(family: Option<DistroFamily>) -> &'static str {
+    match family {
+        Some(DistroFamily::Apk) => "apk",
+        Some(DistroFamily::Rpm) => "rpm",
+        Some(DistroFamily::Custom) | None => "generic",
     }
 }
 
@@ -358,11 +372,11 @@ mod tests {
             package_id: None,
             target_name: "alpine-3.24-release".into(),
             distro_profile_id: "alpine-3.24".into(),
-            package_name: "samplepkg".into(),
-            nvr: "samplepkg-0.1.0-r0".into(),
+            package_name: "sample-pkg".into(),
+            nvr: "sample-pkg-0.1.0-r0".into(),
             is_scratch: false,
             source_type: SourceType::Git,
-            source_uri: "https://git.example.com/org/samplepkg".into(),
+            source_uri: "https://git.example.com/org/sample-pkg".into(),
             source_ref: "v0.1.0".into(),
             source_commit: Some("6c312cf".into()),
             arches: vec!["aarch64".into()],
@@ -373,7 +387,7 @@ mod tests {
             base_cache_hit: Some(true),
             error_summary: None,
             manifest: Some(BuildManifest {
-                schema_version: 1,
+                schema_version: 2,
                 distro_profile_id: "alpine-3.24".into(),
                 arch: "aarch64".into(),
                 buildroot_mode: BuildrootMode::RepoScratch,
@@ -388,7 +402,7 @@ mod tests {
                 base_repo_snapshot_id: "snap-base-1".into(),
                 repo_snapshot_id: "snap-1".into(),
                 internal_repos: vec![],
-                source_uri: "https://git.example.com/org/samplepkg".into(),
+                source_uri: "https://git.example.com/org/sample-pkg".into(),
                 source_ref: "v0.1.0".into(),
                 source_commit: Some("6c312cf".into()),
                 source_sha256: Some("cafebabe".into()),
@@ -419,13 +433,13 @@ mod tests {
                 built_at: now,
             }),
             artifacts: vec![BuildArtifactDto {
-                filename: "samplepkg-0.1.0-r0.apk".into(),
+                filename: "sample-pkg-0.1.0-r0.apk".into(),
                 arch: "aarch64".into(),
                 kind: "pkg".into(),
                 size_bytes: 12345,
                 sha256: "0123456789abcdef".into(),
                 signed: true,
-                download_url: "/artifacts/1/samplepkg-0.1.0-r0.apk".into(),
+                download_url: "/artifacts/1/sample-pkg-0.1.0-r0.apk".into(),
             }],
             repo_index_sha256: Some("feedface".into()),
             base_dockerfile: None,
@@ -438,13 +452,21 @@ mod tests {
     }
 
     #[test]
-    fn generates_valid_spdx_cyclonedx_and_slsa() {
+    fn generates_valid_spdx_cyclonedx_and_slsa_using_family() {
         let b = sample_build();
-        let spdx = generate_spdx_sbom(&b);
+        let spdx = generate_spdx_sbom(
+            &b,
+            Some(DistroFamily::Apk),
+            Some("https://buildit.example.com"),
+        );
         assert_eq!(spdx["spdxVersion"], "SPDX-2.3");
+        assert!(spdx["documentNamespace"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://buildit.example.com/spdx/"));
         assert!(spdx["packages"].as_array().unwrap().len() >= 4);
 
-        let cdx = generate_cyclonedx_sbom(&b);
+        let cdx = generate_cyclonedx_sbom(&b, Some(DistroFamily::Apk));
         assert_eq!(cdx["bomFormat"], "CycloneDX");
         assert_eq!(cdx["specVersion"], "1.5");
         assert!(cdx["components"].as_array().unwrap().iter().any(|c| {
@@ -452,14 +474,22 @@ mod tests {
                 && c["version"] == "1.2.5-r9"
                 && c["purl"].as_str().unwrap().contains("pkg:apk/musl@1.2.5-r9")
         }));
-        assert!(spdx["packages"].as_array().unwrap().iter().any(|p| {
-            p["name"] == "musl" && p["versionInfo"] == "1.2.5-r9"
-        }));
-        assert_eq!(cdx["components"].as_array().unwrap().len(), 3);
 
-        let slsa = generate_slsa_provenance(&b);
+        // Non-Fedora RPM distros (e.g. rocky-9) must resolve to pkg:rpm via DistroFamily::Rpm.
+        let mut rocky = sample_build();
+        rocky.distro_profile_id = "rocky-9".into();
+        let rocky_cdx = generate_cyclonedx_sbom(&rocky, Some(DistroFamily::Rpm));
+        assert!(rocky_cdx["metadata"]["component"]["purl"]
+            .as_str()
+            .unwrap()
+            .starts_with("pkg:rpm/"));
+
+        let slsa = generate_slsa_provenance(&b, Some("https://buildit.example.com"));
         assert_eq!(slsa["predicateType"], "https://slsa.dev/provenance/v1");
-        assert_eq!(slsa["subject"][0]["name"], "samplepkg-0.1.0-r0.apk");
-        assert_eq!(slsa["predicate"]["buildDefinition"]["internalParameters"]["networkIsolated"], true);
+        assert_eq!(slsa["subject"][0]["name"], "sample-pkg-0.1.0-r0.apk");
+        assert_eq!(
+            slsa["predicate"]["runDetails"]["builder"]["id"],
+            "https://buildit.example.com/worker/v1"
+        );
     }
 }

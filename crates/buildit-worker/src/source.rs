@@ -1,14 +1,20 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use buildit_core::{
-    BindMount, ContainerRuntime, ContainerStep, DistroFamily, DistroProfile, ProxyConfig,
-    RunOptions, RuntimeLogLine,
+    BindMount, ContainerRuntime, ContainerStep, DistroProfile, ProxyConfig, RepoBuilditManifest,
+    RunOptions, RuntimeLogLine, SourcePrepOverride, WorkerLimitsConfig,
 };
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
 use tokio::sync::mpsc;
+
+#[derive(Debug, Clone)]
+pub struct ClonedSource {
+    pub repo_dir: PathBuf,
+    pub commit_sha: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct PreparedSource {
@@ -19,30 +25,15 @@ pub struct PreparedSource {
     pub extracted_deps: Vec<String>,
 }
 
-/// Clone a Git repository (locking the exact commit SHA) and normalize its recipe directory.
-/// Supports both:
-/// - Standard top-level `APKBUILD` / `*.spec`
-/// - `dist/Makefile` packaging layouts (such as `https://git.example.com/org/samplepkg`!)
-pub async fn clone_and_prepare_git_source(
+/// Clone a Git repository (locking the exact commit SHA) without executing any
+/// repository build scripts or Makefiles on the worker host.
+pub async fn clone_git_source_with_proxy(
     source_uri: &str,
     source_ref: &str,
-    profile: &DistroProfile,
-    work_dir: &Path,
-) -> Result<PreparedSource> {
-    clone_and_prepare_git_source_with_proxy(source_uri, source_ref, profile, work_dir, None, &[])
-        .await
-}
-
-/// Clone a Git repository using an optional outbound proxy configuration and
-/// normalize its recipe directory.
-pub async fn clone_and_prepare_git_source_with_proxy(
-    source_uri: &str,
-    source_ref: &str,
-    profile: &DistroProfile,
     work_dir: &Path,
     proxy: Option<&ProxyConfig>,
     extra_no_proxy: &[&str],
-) -> Result<PreparedSource> {
+) -> Result<ClonedSource> {
     let repo_dir = work_dir.join("git-repo");
     let _ = tokio::fs::remove_dir_all(&repo_dir).await;
     tokio::fs::create_dir_all(work_dir).await?;
@@ -63,7 +54,7 @@ pub async fn clone_and_prepare_git_source_with_proxy(
     clone.arg(source_uri).arg(&repo_dir);
     let out = clone.output().await.context("failed to run git clone")?;
     if !out.status.success() {
-        // Retry with full fetch+checkout for bare commit SHAs
+        // Retry with full fetch+checkout for bare commit SHAs.
         let _ = tokio::fs::remove_dir_all(&repo_dir).await;
         let mut full_clone = Command::new("git");
         full_clone.env("GIT_TERMINAL_PROMPT", "0");
@@ -104,105 +95,200 @@ pub async fn clone_and_prepare_git_source_with_proxy(
         .success()
         .then(|| String::from_utf8_lossy(&rev.stdout).trim().to_string());
 
-    let recipe_dir = prepare_recipe_layout(&repo_dir, profile, &proxy_envs).await?;
-    let source_sha256 = hash_dir_contents(&recipe_dir)?;
-
-    Ok(PreparedSource {
+    Ok(ClonedSource {
         repo_dir,
-        recipe_dir,
         commit_sha,
+    })
+}
+
+/// Resolve effective Stage 0 source preparation settings with precedence:
+/// 1. `task_override` (from package metadata or build submission)
+/// 2. `.buildit.yaml` in the cloned repository root
+/// 3. `profile.source.{prep_cmd, recipe_subdir}`
+pub fn resolve_source_prep(
+    repo_dir: &Path,
+    profile: &DistroProfile,
+    task_override: Option<&SourcePrepOverride>,
+) -> Result<SourcePrepOverride> {
+    let mut out = SourcePrepOverride {
+        prep_cmd: profile.source.prep_cmd.clone(),
+        recipe_subdir: profile.source.recipe_subdir.clone(),
+    };
+
+    let manifest_path = repo_dir.join(".buildit.yaml");
+    if manifest_path.is_file() {
+        let raw = std::fs::read_to_string(&manifest_path)
+            .with_context(|| format!("failed reading {}", manifest_path.display()))?;
+        let manifest: RepoBuilditManifest = serde_yaml::from_str(&raw)
+            .with_context(|| format!("invalid .buildit.yaml at {}", manifest_path.display()))?;
+        let resolved = manifest.resolve_for(&profile.profile_key(), profile.family);
+        if resolved.prep_cmd.is_some() {
+            out.prep_cmd = resolved.prep_cmd;
+        }
+        if resolved.recipe_subdir.is_some() {
+            out.recipe_subdir = resolved.recipe_subdir;
+        }
+    }
+
+    if let Some(ov) = task_override {
+        if ov.prep_cmd.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            out.prep_cmd = ov.prep_cmd.clone();
+        }
+        if ov
+            .recipe_subdir
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            out.recipe_subdir = ov.recipe_subdir.clone();
+        }
+    }
+
+    Ok(out)
+}
+
+fn validate_safe_subdir(subdir: &str) -> Result<PathBuf> {
+    let rel = Path::new(subdir.trim());
+    if rel.is_absolute() {
+        bail!("recipe_subdir must be relative, got '{subdir}'");
+    }
+    let mut clean = PathBuf::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => clean.push(s),
+            Component::CurDir => {}
+            _ => bail!("unsafe path component in recipe_subdir '{subdir}'"),
+        }
+    }
+    Ok(clean)
+}
+
+/// Prepare a cloned source tree into a recipe directory strictly inside an
+/// offline sandboxed container whenever `prep_cmd` is configured.
+pub async fn prepare_source_sandboxed(
+    runtime: &dyn ContainerRuntime,
+    sandbox_image: &str,
+    cloned: &ClonedSource,
+    work_dir: &Path,
+    profile: &DistroProfile,
+    task_override: Option<&SourcePrepOverride>,
+    limits: &WorkerLimitsConfig,
+) -> Result<PreparedSource> {
+    let prep = resolve_source_prep(&cloned.repo_dir, profile, task_override)?;
+    let prep_cmd = prep
+        .prep_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let base_dir = if let Some(cmd) = prep_cmd {
+        let prepared_dir = work_dir.join("prepared");
+        let _ = tokio::fs::remove_dir_all(&prepared_dir).await;
+        tokio::fs::create_dir_all(&prepared_dir).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&prepared_dir, std::fs::Permissions::from_mode(0o777));
+        }
+
+        let script = format!(
+            "set -eu; cp -a /workspace/repo/. /workspace/prepared/; cd /workspace/prepared; {cmd}"
+        );
+        let mut env = BTreeMap::new();
+        env.insert("HOME".into(), "/tmp".into());
+        env.insert("GIT_CONFIG_COUNT".into(), "1".into());
+        env.insert("GIT_CONFIG_KEY_0".into(), "safe.directory".into());
+        env.insert("GIT_CONFIG_VALUE_0".into(), "*".into());
+
+        runtime
+            .run_step(
+                RunOptions {
+                    image: sandbox_image.to_string(),
+                    step: ContainerStep {
+                        name: "stage0-prep".into(),
+                        workdir: "/workspace/prepared".into(),
+                        user: Some(format!(
+                            "{}:{}",
+                            profile.buildroot.build_uid, profile.buildroot.build_uid
+                        )),
+                        user_uid: Some(profile.buildroot.build_uid),
+                        command: vec!["sh".into(), "-c".into(), script],
+                        env,
+                        network_enabled: false,
+                    },
+                    mounts: vec![
+                        BindMount {
+                            host_path: cloned.repo_dir.clone(),
+                            container_path: "/workspace/repo".into(),
+                            read_only: true,
+                        },
+                        BindMount {
+                            host_path: prepared_dir.clone(),
+                            container_path: "/workspace/prepared".into(),
+                            read_only: false,
+                        },
+                    ],
+                    secret_mounts: Vec::new(),
+                    memory_limit_mb: limits.prep_memory_mb,
+                    cpus: None,
+                    timeout_secs: limits.prep_timeout_secs,
+                    platform: None,
+                },
+                None,
+            )
+            .await
+            .context("stage 0 sandboxed source prep failed")?;
+
+        prepared_dir
+    } else {
+        cloned.repo_dir.clone()
+    };
+
+    let recipe_dir = if let Some(sub) = prep
+        .recipe_subdir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let clean = validate_safe_subdir(sub)?;
+        let candidate = base_dir.join(clean);
+        if !candidate.exists() {
+            bail!(
+                "configured recipe_subdir '{sub}' does not exist in prepared source ({})",
+                candidate.display()
+            );
+        }
+        candidate
+    } else {
+        base_dir
+    };
+
+    let source_sha256 = hash_dir_contents(&recipe_dir)?;
+    Ok(PreparedSource {
+        repo_dir: cloned.repo_dir.clone(),
+        recipe_dir,
+        commit_sha: cloned.commit_sha.clone(),
         source_sha256,
         extracted_deps: Vec::new(),
     })
 }
 
-async fn prepare_recipe_layout(
-    repo_dir: &Path,
-    profile: &DistroProfile,
-    proxy_envs: &[(&'static str, String)],
-) -> Result<PathBuf> {
-    match profile.family {
-        DistroFamily::Apk => {
-            if repo_dir.join("APKBUILD").exists() {
-                return Ok(repo_dir.to_path_buf());
-            }
-            if repo_dir.join("dist/Makefile").exists() {
-                let mut cmd = Command::new("make");
-                for (k, v) in proxy_envs {
-                    cmd.env(k, v);
-                }
-                let out = cmd
-                    .args(["-C", &repo_dir.join("dist").to_string_lossy(), "alpine-prep"])
-                    .output()
-                    .await?;
-                if !out.status.success() {
-                    bail!(
-                        "make alpine-prep failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
-                return Ok(repo_dir.join("dist/build/alpine"));
-            }
-            Ok(repo_dir.to_path_buf())
-        }
-        DistroFamily::Rpm => {
-            if has_spec_file(repo_dir) {
-                return Ok(repo_dir.to_path_buf());
-            }
-            if repo_dir.join("dist/Makefile").exists() {
-                let mut cmd = Command::new("make");
-                for (k, v) in proxy_envs {
-                    cmd.env(k, v);
-                }
-                let out = cmd
-                    .args(["-C", &repo_dir.join("dist").to_string_lossy(), "fedora-prep"])
-                    .output()
-                    .await?;
-                if !out.status.success() {
-                    bail!(
-                        "make fedora-prep failed: {}",
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    );
-                }
-                return Ok(repo_dir.join("dist/build/rpmbuild"));
-            }
-            Ok(repo_dir.to_path_buf())
-        }
-        DistroFamily::Custom => Ok(repo_dir.to_path_buf()),
-    }
-}
-
-fn has_spec_file(dir: &Path) -> bool {
-    std::fs::read_dir(dir)
-        .ok()
-        .is_some_and(|entries| {
-            entries
-                .flatten()
-                .any(|e| e.path().extension().and_then(|s| s.to_str()) == Some("spec"))
-        })
-}
-
 /// Extract build dependencies strictly inside a sandboxed offline container/Pod
-/// via `ContainerRuntime`. Never executes `.spec` `%()` macros or `APKBUILD`
-/// shell code on the Hub host!
+/// via `ContainerRuntime` using the profile's declarative `source.dep_extract_cmd`.
+/// Never executes `.spec` `%()` macros or `APKBUILD` shell code on the Hub host!
 pub async fn extract_deps_sandboxed(
     runtime: &dyn ContainerRuntime,
     sandbox_image: &str,
     recipe_dir: &Path,
     profile: &DistroProfile,
+    limits: &WorkerLimitsConfig,
 ) -> Result<Vec<String>> {
     let driver = buildit_distro::driver_for_family(profile.family);
-    let inner_script = match profile.family {
-        DistroFamily::Rpm => {
-            "if [ -d /specs/SPECS ]; then rpmspec -q --buildrequires --srpm /specs/SPECS/*.spec; else rpmspec -q --buildrequires --srpm /specs/*.spec; fi"
-        }
-        DistroFamily::Apk => {
-            "if [ -f /specs/APKBUILD ]; then sh -c '. /specs/APKBUILD && printf \"%s\\n\" ${makedepends:-} ${checkdepends:-}'; fi"
-        }
-        DistroFamily::Custom => "true",
-    };
+    let inner_cmd = profile.source.dep_extract_cmd.trim();
+    if inner_cmd.is_empty() {
+        return Ok(Vec::new());
+    }
     let script = format!(
-        "set -eu; echo __BUILDIT_DEPS_BEGIN__; {inner_script}; echo __BUILDIT_DEPS_END__"
+        "set -eu; cd /workspace/src; echo __BUILDIT_DEPS_BEGIN__; {inner_cmd}; echo __BUILDIT_DEPS_END__"
     );
 
     let (tx, mut rx) = mpsc::channel::<RuntimeLogLine>(256);
@@ -235,21 +321,22 @@ pub async fn extract_deps_sandboxed(
                 image: sandbox_image.to_string(),
                 step: ContainerStep {
                     name: "stage0-deps".into(),
-                    workdir: "/specs".into(),
+                    workdir: "/workspace/src".into(),
                     user: Some("65534:65534".into()),
+                    user_uid: Some(65534),
                     command: vec!["sh".into(), "-c".into(), script],
                     env: BTreeMap::new(),
                     network_enabled: false,
                 },
                 mounts: vec![BindMount {
                     host_path: recipe_dir.to_path_buf(),
-                    container_path: "/specs".into(),
+                    container_path: "/workspace/src".into(),
                     read_only: true,
                 }],
                 secret_mounts: Vec::new(),
-                memory_limit_mb: Some(512),
+                memory_limit_mb: limits.prep_memory_mb,
                 cpus: None,
-                timeout_secs: 180,
+                timeout_secs: limits.prep_timeout_secs,
                 platform: None,
             },
             Some(tx),
@@ -286,45 +373,108 @@ pub fn classify_artifact_kind(filename: &str) -> &'static str {
     }
 }
 
-/// Recursively collect built package, debuginfo, and source archive files.
-pub fn collect_package_artifacts(out_dir: &Path, profile: &DistroProfile) -> Vec<PathBuf> {
-    let exts: &[&str] = match profile.family {
-        DistroFamily::Apk => &["apk", "gz", "xz", "zst"],
-        DistroFamily::Rpm => &["rpm", "gz", "xz", "zst"],
-        DistroFamily::Custom => &[],
-    };
-    let mut found = Vec::new();
-    walk_collect(out_dir, exts, &mut found);
-    found.retain(|p| {
-        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        if name == "APKINDEX.tar.gz" {
+/// Match a relative POSIX path against a glob pattern supporting `**`, `*`, and `?`.
+pub fn glob_matches(pattern: &str, rel_path: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern
+        .trim_start_matches("./")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    let path_segs: Vec<&str> = rel_path
+        .trim_start_matches("./")
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    match_segments(&pat_segs, &path_segs)
+}
+
+fn match_segments(pat: &[&str], path: &[&str]) -> bool {
+    match (pat.first(), path.first()) {
+        (None, None) => true,
+        (Some(&"**"), _) => {
+            match_segments(&pat[1..], path)
+                || (!path.is_empty() && match_segments(pat, &path[1..]))
+        }
+        (Some(p), Some(s)) => match_single_segment(p, s) && match_segments(&pat[1..], &path[1..]),
+        _ => false,
+    }
+}
+
+fn match_single_segment(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
             return false;
         }
-        if name.ends_with(".gz") || name.ends_with(".xz") || name.ends_with(".zst") {
-            return name.ends_with(".tar.gz")
-                || name.ends_with(".tar.xz")
-                || name.ends_with(".tar.zst");
-        }
-        true
-    });
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// Recursively collect built artifacts from `out_dir` using the profile's
+/// declarative `build.artifact_globs` (always excluding build metadata/index files).
+pub fn collect_package_artifacts(out_dir: &Path, profile: &DistroProfile) -> Vec<PathBuf> {
+    let mut all_files = Vec::new();
+    walk_collect(out_dir, &mut all_files);
+
+    let globs: Vec<&str> = profile
+        .build
+        .artifact_globs
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut found: Vec<PathBuf> = all_files
+        .into_iter()
+        .filter(|p| {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name == "APKINDEX.tar.gz" || name == "buildit-manifest.json" {
+                return false;
+            }
+            if globs.is_empty() {
+                return true;
+            }
+            let rel = p
+                .strip_prefix(out_dir)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            globs.iter().any(|g| glob_matches(g, &rel))
+        })
+        .collect();
     found.sort();
     found
 }
 
-fn walk_collect(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
+fn walk_collect(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            walk_collect(&path, exts, out);
-        } else if exts.is_empty()
-            || path
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| exts.contains(&e))
-        {
+            walk_collect(&path, out);
+        } else {
             out.push(path);
         }
     }
@@ -332,7 +482,7 @@ fn walk_collect(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
 
 fn hash_dir_contents(dir: &Path) -> Result<String> {
     let mut files = Vec::new();
-    walk_collect(dir, &[], &mut files);
+    walk_collect(dir, &mut files);
     files.sort();
     let mut hasher = Sha256::new();
     for path in files {
@@ -350,4 +500,205 @@ fn hash_dir_contents(dir: &Path) -> Result<String> {
 pub fn sha256_file(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path)?;
     Ok(hex::encode(Sha256::digest(&bytes)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use buildit_core::{
+        BuildConfig, BuildrootConfig, BuildrootMode, DistroFamily, ImageBuildSpec, RepoConfig,
+        RepositoryDef, RuntimeError, SignAlgo, SourceConfig,
+    };
+
+    use super::*;
+
+    fn sample_profile(family: DistroFamily, globs: Vec<&str>, dep_cmd: &str) -> DistroProfile {
+        DistroProfile {
+            id: "testos".into(),
+            version: "1".into(),
+            family,
+            display_name: "TestOS 1".into(),
+            arches: vec!["x86_64".into()],
+            buildroot: BuildrootConfig {
+                mode: BuildrootMode::RepoScratch,
+                bootstrap_image: Some("example.com/testos:1".into()),
+                base_image_digests: BTreeMap::new(),
+                base_packages: vec!["base".into()],
+                package_manager: None,
+                bootstrap_cmd: None,
+                install_deps_cmd: None,
+                inventory_cmd: None,
+                build_uid: 1000,
+            },
+            repositories: vec![RepositoryDef {
+                name: "main".into(),
+                url_template: "https://repo.example.com/{version}/{arch}".into(),
+                enabled: true,
+                mutability: Default::default(),
+                sync_policy: None,
+            }],
+            source: SourceConfig {
+                recipe_file: "BUILD.sh".into(),
+                dep_extract_cmd: dep_cmd.into(),
+                prep_cmd: Some("echo profile-prep".into()),
+                recipe_subdir: Some("profile-dir".into()),
+            },
+            build: BuildConfig {
+                user: "builder".into(),
+                cmd: "true".into(),
+                artifact_globs: globs.into_iter().map(ToString::to_string).collect(),
+                env: BTreeMap::new(),
+            },
+            repo: RepoConfig {
+                index_cmd: "true".into(),
+                sign_algo: SignAlgo::None,
+            },
+        }
+    }
+
+    #[test]
+    fn glob_matcher_handles_nested_and_top_level_patterns() {
+        assert!(glob_matches("**/*.apk", "aarch64/foo-1.0-r0.apk"));
+        assert!(glob_matches("**/*.apk", "foo-1.0-r0.apk"));
+        assert!(glob_matches("RPMS/**/*.rpm", "RPMS/x86_64/foo-1.0-1.x86_64.rpm"));
+        assert!(!glob_matches("RPMS/**/*.rpm", "SRPMS/foo-1.0-1.src.rpm"));
+        assert!(glob_matches("out/**/*", "out/bin/pkg.tar.zst"));
+        assert!(glob_matches("*.deb", "pkg_1.0_amd64.deb"));
+    }
+
+    #[test]
+    fn collect_package_artifacts_honors_profile_globs() {
+        let dir = std::env::temp_dir().join(format!("buildit-glob-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("RPMS/x86_64")).unwrap();
+        std::fs::create_dir_all(dir.join("SRPMS")).unwrap();
+        std::fs::create_dir_all(dir.join("misc")).unwrap();
+        std::fs::write(dir.join("RPMS/x86_64/app-1.0-1.x86_64.rpm"), b"rpm").unwrap();
+        std::fs::write(dir.join("SRPMS/app-1.0-1.src.rpm"), b"srpm").unwrap();
+        std::fs::write(dir.join("misc/ignored.txt"), b"txt").unwrap();
+        std::fs::write(dir.join("buildit-manifest.json"), b"{}").unwrap();
+
+        let profile = sample_profile(DistroFamily::Rpm, vec!["RPMS/**/*.rpm", "SRPMS/**/*.rpm"], "true");
+        let found = collect_package_artifacts(&dir, &profile);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|p| p.extension().and_then(|e| e.to_str()) == Some("rpm")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_source_prep_applies_task_then_manifest_then_profile_precedence() {
+        let dir = std::env::temp_dir().join(format!("buildit-prep-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(".buildit.yaml"),
+            r#"
+prep_cmd: "echo repo-default"
+recipe_subdir: "repo-sub"
+distros:
+  rpm:
+    prep_cmd: "echo repo-rpm"
+    recipe_subdir: "dist/rpm"
+"#,
+        )
+        .unwrap();
+
+        let profile = sample_profile(DistroFamily::Rpm, vec![], "true");
+        let from_manifest = resolve_source_prep(&dir, &profile, None).unwrap();
+        assert_eq!(from_manifest.prep_cmd.as_deref(), Some("echo repo-rpm"));
+        assert_eq!(from_manifest.recipe_subdir.as_deref(), Some("dist/rpm"));
+
+        let task_ov = SourcePrepOverride {
+            prep_cmd: Some("echo task-override".into()),
+            recipe_subdir: None,
+        };
+        let merged = resolve_source_prep(&dir, &profile, Some(&task_ov)).unwrap();
+        assert_eq!(merged.prep_cmd.as_deref(), Some("echo task-override"));
+        assert_eq!(merged.recipe_subdir.as_deref(), Some("dist/rpm"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct CaptureRuntime {
+        commands: Arc<Mutex<Vec<String>>>,
+        stdout_lines: Vec<String>,
+    }
+
+    #[async_trait]
+    impl ContainerRuntime for CaptureRuntime {
+        fn kind(&self) -> &'static str {
+            "capture"
+        }
+        async fn image_exists_local(&self, _: &str) -> Result<bool, RuntimeError> {
+            Ok(true)
+        }
+        async fn build_image(
+            &self,
+            _: ImageBuildSpec,
+            _: Option<mpsc::Sender<RuntimeLogLine>>,
+        ) -> Result<String, RuntimeError> {
+            Ok("sha256:mock".into())
+        }
+        async fn run_step(
+            &self,
+            opts: RunOptions,
+            log_tx: Option<mpsc::Sender<RuntimeLogLine>>,
+        ) -> Result<(), RuntimeError> {
+            assert!(!opts.step.network_enabled);
+            self.commands
+                .lock()
+                .unwrap()
+                .push(opts.step.command.join(" "));
+            if let Some(tx) = log_tx {
+                for line in &self.stdout_lines {
+                    let _ = tx
+                        .send(RuntimeLogLine {
+                            stream: "stdout".into(),
+                            line: line.clone(),
+                        })
+                        .await;
+                }
+            }
+            Ok(())
+        }
+        async fn pull_image(&self, _: &str) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        async fn push_image(&self, _: &str) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        async fn tag_image(&self, _: &str, _: &str) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        async fn remove_image(&self, _: &str) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn extract_deps_sandboxed_runs_profile_dep_extract_cmd_for_custom_family() {
+        let rt = CaptureRuntime {
+            commands: Arc::new(Mutex::new(Vec::new())),
+            stdout_lines: vec![
+                "__BUILDIT_DEPS_BEGIN__".into(),
+                "libfoo-dev".into(),
+                "cmake".into(),
+                "__BUILDIT_DEPS_END__".into(),
+            ],
+        };
+        let profile = sample_profile(DistroFamily::Custom, vec![], "cat BUILD.deps");
+        let deps = extract_deps_sandboxed(
+            &rt,
+            "example.com/custom:1",
+            Path::new("/tmp"),
+            &profile,
+            &WorkerLimitsConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(deps, vec!["cmake", "libfoo-dev"]);
+        let cmds = rt.commands.lock().unwrap();
+        assert!(cmds[0].contains("cat BUILD.deps"));
+    }
 }

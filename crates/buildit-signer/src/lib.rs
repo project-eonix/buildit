@@ -2,12 +2,12 @@
 
 pub mod apk;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use buildit_core::{
     BindMount, ContainerRuntime, ContainerStep, DistroDriver, DistroProfile, RepoIndexRequest,
-    RunOptions, SecretMount, SignAlgo, SignRequest,
+    RunOptions, SecretMount, SignAlgo, SignRequest, SignerFileConfig,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -47,45 +47,169 @@ pub struct SignedRepoResult {
     pub signed_files: Vec<String>,
 }
 
-/// Load ONLY public keys from `public_keys_dir` for safe display and client verification.
-pub fn discover_dev_public_keys(public_keys_dir: &Path) -> Vec<PublicKeyMeta> {
+/// Runtime parameters for isolated signer / repository indexer containers.
+#[derive(Debug, Clone)]
+pub struct SignerRunConfig {
+    pub abuild_key_name: Option<String>,
+    pub gpg_passphrase_env: Option<String>,
+    pub memory_limit_mb: Option<u64>,
+    pub timeout_secs: u64,
+    pub run_as_user: String,
+}
+
+impl Default for SignerRunConfig {
+    fn default() -> Self {
+        Self {
+            abuild_key_name: None,
+            gpg_passphrase_env: None,
+            memory_limit_mb: Some(1024),
+            timeout_secs: 300,
+            run_as_user: "1000:1000".into(),
+        }
+    }
+}
+
+impl From<&SignerFileConfig> for SignerRunConfig {
+    fn from(cfg: &SignerFileConfig) -> Self {
+        Self {
+            abuild_key_name: cfg.abuild_key_name.clone(),
+            gpg_passphrase_env: cfg.gpg_passphrase_env.clone(),
+            memory_limit_mb: cfg.memory_limit_mb,
+            timeout_secs: cfg.timeout_secs,
+            run_as_user: cfg.run_as_user.clone(),
+        }
+    }
+}
+
+fn sanitize_key_id(stem: &str) -> String {
+    let clean: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = clean.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    if trimmed.is_empty() {
+        "signing-key".into()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn collect_key_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 2 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_key_files(&path, depth + 1, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// Dynamically discover ONLY public keys from `public_keys_dir` (flat or under
+/// `abuild/` / `gpg/` subdirectories) for safe API/UI display and verification.
+/// Never reads or exposes private key files (`*.rsa`, `*.sec.asc`, `*.key`).
+pub fn discover_public_keys(public_keys_dir: &Path) -> Vec<PublicKeyMeta> {
+    let mut files = Vec::new();
+    collect_key_files(public_keys_dir, 0, &mut files);
+    files.sort();
+
+    let mut seen_ids = BTreeSet::new();
     let mut keys = Vec::new();
-    let abuild_pub_candidates = [
-        public_keys_dir.join("abuild/buildit-dev.rsa.pub"),
-        public_keys_dir.join("buildit-dev.rsa.pub"),
-    ];
-    if let Some(pem) = abuild_pub_candidates
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
-    {
+
+    for path in files {
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = fname.to_ascii_lowercase();
+        // Explicitly never touch private key files.
+        if lower.ends_with(".sec.asc") || lower.ends_with(".key") || lower.ends_with(".rsa") {
+            continue;
+        }
+        let in_abuild_dir = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .is_some_and(|d| d.eq_ignore_ascii_case("abuild"));
+        let in_gpg_dir = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .is_some_and(|d| d.eq_ignore_ascii_case("gpg"));
+
+        let parsed = if lower.ends_with(".rsa.pub") || (in_abuild_dir && lower.ends_with(".pub")) {
+            let stem = fname
+                .strip_suffix(".rsa.pub")
+                .or_else(|| fname.strip_suffix(".pub"))
+                .unwrap_or(fname);
+            let priv_name = fname.strip_suffix(".pub").unwrap_or(fname);
+            Some((
+                SignAlgo::AbuildRsa,
+                sanitize_key_id(stem),
+                format!("{stem} (abuild RSA)"),
+                format!("signer-secret://abuild/{priv_name}"),
+            ))
+        } else if lower.ends_with(".pub.asc")
+            || lower.ends_with(".gpg.pub")
+            || lower.ends_with(".gpg.asc")
+            || (in_gpg_dir && (lower.ends_with(".asc") || lower.ends_with(".pub")))
+        {
+            let stem = fname
+                .strip_suffix(".pub.asc")
+                .or_else(|| fname.strip_suffix(".gpg.pub"))
+                .or_else(|| fname.strip_suffix(".gpg.asc"))
+                .or_else(|| fname.strip_suffix(".asc"))
+                .or_else(|| fname.strip_suffix(".pub"))
+                .unwrap_or(fname);
+            Some((
+                SignAlgo::GpgRpm,
+                sanitize_key_id(stem),
+                format!("{stem} (RPM GPG)"),
+                "signer-secret://gpg".to_string(),
+            ))
+        } else {
+            None
+        };
+
+        let Some((algo, base_id, name, key_ref)) = parsed else {
+            continue;
+        };
+        let Ok(pem) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if pem.contains("PRIVATE KEY") {
+            continue;
+        }
+        let id = if seen_ids.insert(base_id.clone()) {
+            base_id
+        } else {
+            let suffixed = format!("{base_id}-{}", algo.as_str());
+            seen_ids.insert(suffixed.clone());
+            suffixed
+        };
         let fp = hex::encode(Sha256::digest(pem.as_bytes()));
         keys.push(PublicKeyMeta {
-            id: "dev-abuild-rsa".into(),
-            name: "buildit Alpine RSA".into(),
-            algo: SignAlgo::AbuildRsa,
+            id,
+            name,
+            algo,
             fingerprint: fp[..32].to_string(),
             public_key_pem: pem,
-            key_ref: "signer-secret://abuild/buildit-dev.rsa".into(),
+            key_ref,
         });
     }
-    let gpg_pub_candidates = [
-        public_keys_dir.join("gpg/buildit-dev.pub.asc"),
-        public_keys_dir.join("buildit-dev.pub.asc"),
-    ];
-    if let Some(pem) = gpg_pub_candidates
-        .iter()
-        .find_map(|p| std::fs::read_to_string(p).ok())
-    {
-        let fp = hex::encode(Sha256::digest(pem.as_bytes()));
-        keys.push(PublicKeyMeta {
-            id: "dev-gpg-rpm".into(),
-            name: "buildit Fedora GPG".into(),
-            algo: SignAlgo::GpgRpm,
-            fingerprint: fp[..32].to_string(),
-            public_key_pem: pem,
-            key_ref: "signer-secret://gpg".into(),
-        });
-    }
+
+    keys.sort_by(|a, b| (a.algo.as_str(), &a.id).cmp(&(b.algo.as_str(), &b.id)));
     keys
 }
 
@@ -138,12 +262,17 @@ fn ensure_world_writable(path: &Path) {
 #[cfg(not(unix))]
 fn ensure_world_writable(_path: &Path) {}
 
-/// Isolated containerized Alpine APK re-signing & strict indexing via `ContainerRuntime`.
+fn shell_escape(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\"'\"'"))
+}
+
+/// Isolated containerized APK re-signing & strict indexing via `ContainerRuntime`.
 ///
 /// 1. Uses pure-Rust `split_apk_for_resign` to strip ephemeral build `.SIGN.*` headers
 ///    and separate `control.tar.gz` from `data.tar.gz`.
-/// 2. Runs `abuild-sign -t RSA256` ONLY on `control.tar.gz` inside an offline,
-///    non-root container/Pod with the isolated release private key mounted read-only.
+/// 2. Auto-discovers the signing RSA key pair inside `/keys` (or uses
+///    `run_cfg.abuild_key_name`), and runs `abuild-sign -t RSA256` ONLY on
+///    `control.tar.gz` inside an offline, non-root container/Pod.
 /// 3. Reassembles `.apk`, populates both `<arch>/` and `noarch/`, runs strict
 ///    `apk index --keys-dir /tmp/apk-keys` (NO `--allow-untrusted`), and signs `APKINDEX.tar.gz`.
 pub async fn sign_and_index_apk_repo(
@@ -153,6 +282,7 @@ pub async fn sign_and_index_apk_repo(
     apk_files: &[PathBuf],
     repo_root: &Path,
     arch: &str,
+    run_cfg: &SignerRunConfig,
 ) -> Result<SignedRepoResult, SignerError> {
     let stage_dir = repo_root.join(".buildit-apk-split");
     let arch_dir = repo_root.join(arch);
@@ -187,14 +317,39 @@ pub async fn sign_and_index_apk_repo(
         signed_files.push(fname.to_string());
     }
 
+    let key_resolve_snippet = match run_cfg
+        .abuild_key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(name) => format!(
+            "PRIVKEY=\"/keys/{}\"\nPUBKEY=\"${{PRIVKEY}}.pub\"",
+            name.trim_start_matches('/')
+        ),
+        None => r#"PRIVKEY=$(find /keys -maxdepth 1 -type f -name '*.rsa' | sort | head -n1)
+if [ -z "$PRIVKEY" ]; then
+  echo "no *.rsa private key found in /keys" >&2
+  exit 1
+fi
+PUBKEY="${PRIVKEY}.pub""#
+            .to_string(),
+    };
+
     let script = format!(
         r#"set -eu
+{key_resolve_snippet}
+if [ ! -f "$PUBKEY" ]; then
+  echo "matching public key not found: $PUBKEY" >&2
+  exit 1
+fi
+PUBNAME=$(basename "$PUBKEY")
 mkdir -p /tmp/apk-keys
-cp /keys/buildit-dev.rsa.pub /tmp/apk-keys/buildit-dev.rsa.pub
+cp "$PUBKEY" "/tmp/apk-keys/$PUBNAME"
 for ctrl in /split/*.control.tar.gz; do
   [ -e "$ctrl" ] || continue
   apkname=$(basename "$ctrl" .control.tar.gz)
-  abuild-sign -k /keys/buildit-dev.rsa -p buildit-dev.rsa.pub -t RSA256 "$ctrl"
+  abuild-sign -k "$PRIVKEY" -p "$PUBNAME" -t RSA256 "$ctrl"
   cat "$ctrl" "/split/${{apkname}}.data.tar.gz" > "/repo/{arch}/${{apkname}}"
   cp -f "/repo/{arch}/${{apkname}}" "/repo/noarch/${{apkname}}"
 done
@@ -202,7 +357,7 @@ for d in "/repo/{arch}" "/repo/noarch"; do
   cd "$d"
   if ls *.apk >/dev/null 2>&1; then
     apk index --keys-dir /tmp/apk-keys -o APKINDEX.tar.gz *.apk
-    abuild-sign -k /keys/buildit-dev.rsa -p buildit-dev.rsa.pub -t RSA256 APKINDEX.tar.gz
+    abuild-sign -k "$PRIVKEY" -p "$PUBNAME" -t RSA256 APKINDEX.tar.gz
   fi
 done
 "#
@@ -217,7 +372,8 @@ done
                 step: ContainerStep {
                     name: format!("sign-apk-{arch}"),
                     workdir: "/repo".into(),
-                    user: Some("1000:1000".into()),
+                    user: Some(run_cfg.run_as_user.clone()),
+                    user_uid: None,
                     command: vec!["sh".into(), "-c".into(), script],
                     env: BTreeMap::new(),
                     network_enabled: false,
@@ -235,9 +391,9 @@ done
                     },
                 ],
                 secret_mounts: vec![key_mount],
-                memory_limit_mb: Some(1024),
+                memory_limit_mb: run_cfg.memory_limit_mb,
                 cpus: None,
-                timeout_secs: 300,
+                timeout_secs: run_cfg.timeout_secs,
                 platform: None,
             },
             None,
@@ -258,13 +414,15 @@ done
     })
 }
 
-/// Isolated containerized Fedora/RPM GPG signing & `createrepo_c` indexing via `ContainerRuntime`.
+/// Isolated containerized RPM GPG signing & repository indexing via `ContainerRuntime`.
 pub async fn sign_and_index_rpm_repo(
     runtime: &dyn ContainerRuntime,
     signer_image: &str,
     mut key_mount: SecretMount,
     rpm_files: &[PathBuf],
     repo_root: &Path,
+    index_cmd: &str,
+    run_cfg: &SignerRunConfig,
 ) -> Result<SignedRepoResult, SignerError> {
     let noarch_dir = repo_root.join("noarch");
     let srpms_dir = repo_root.join("SRPMS");
@@ -300,7 +458,30 @@ pub async fn sign_and_index_rpm_repo(
         signed_files.push(fname.to_string());
     }
 
-    let script = r#"set -eu
+    let mut env = BTreeMap::new();
+    let pass_args = match run_cfg
+        .gpg_passphrase_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(var_name) => {
+            if let Ok(val) = std::env::var(var_name) {
+                env.insert("BUILDIT_GPG_PASSPHRASE".into(), val);
+            }
+            "--pinentry-mode loopback --passphrase \"$BUILDIT_GPG_PASSPHRASE\""
+        }
+        None => "--pinentry-mode loopback --passphrase \"\"",
+    };
+
+    let effective_index_cmd = if index_cmd.trim().is_empty() {
+        "createrepo_c ."
+    } else {
+        index_cmd.trim()
+    };
+
+    let script = format!(
+        r#"set -eu
 mkdir -p /tmp/gpghome && chmod 700 /tmp/gpghome
 cp -a /gpgkeys/. /tmp/gpghome/
 chmod -R u+rwX,go-rwx /tmp/gpghome
@@ -310,10 +491,14 @@ if ! gpg --list-secret-keys --with-colons | grep -q '^sec:'; then
     [ -f "$sec" ] && gpg --batch --import "$sec" >/dev/null 2>&1 || true
   done
 fi
-KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{print $10; exit}')
-find /repo -name '*.rpm' -exec rpmsign --define "_gpg_name $KEY_ID" --define '_gpg_sign_cmd_extra_args --pinentry-mode loopback --passphrase ""' --addsign {} +
-createrepo_c /repo
-"#;
+KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{{print $10; exit}}')
+find /repo -name '*.rpm' -exec rpmsign --define "_gpg_name $KEY_ID" --define '_gpg_sign_cmd_extra_args {pass_args}' --addsign {{}} +
+cd /repo
+{effective_index_cmd}
+"#,
+        pass_args = pass_args.replace('\'', "'\"'\"'"),
+        effective_index_cmd = effective_index_cmd,
+    );
 
     key_mount.container_path = "/gpgkeys".into();
 
@@ -324,9 +509,10 @@ createrepo_c /repo
                 step: ContainerStep {
                     name: "sign-rpm".into(),
                     workdir: "/signing".into(),
-                    user: Some("1000:1000".into()),
-                    command: vec!["bash".into(), "-lc".into(), script.into()],
-                    env: BTreeMap::new(),
+                    user: Some(run_cfg.run_as_user.clone()),
+                    user_uid: None,
+                    command: vec!["bash".into(), "-lc".into(), script],
+                    env,
                     network_enabled: false,
                 },
                 mounts: vec![BindMount {
@@ -335,9 +521,9 @@ createrepo_c /repo
                     read_only: false,
                 }],
                 secret_mounts: vec![key_mount],
-                memory_limit_mb: Some(1024),
+                memory_limit_mb: run_cfg.memory_limit_mb,
                 cpus: None,
-                timeout_secs: 300,
+                timeout_secs: run_cfg.timeout_secs,
                 platform: None,
             },
             None,
@@ -356,21 +542,121 @@ createrepo_c /repo
     })
 }
 
+/// Isolated offline repository indexing for `DistroFamily::Custom` profiles
+/// (e.g. `sign_algo: none`) using the profile's declarative `repo.index_cmd`.
+pub async fn index_custom_repo(
+    runtime: &dyn ContainerRuntime,
+    indexer_image: &str,
+    artifact_files: &[PathBuf],
+    repo_root: &Path,
+    index_cmd: &str,
+    run_cfg: &SignerRunConfig,
+) -> Result<SignedRepoResult, SignerError> {
+    tokio::fs::create_dir_all(repo_root).await?;
+    ensure_world_writable(repo_root);
+
+    let mut copied_files = Vec::new();
+    for src in artifact_files {
+        let fname = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| SignerError::IndexFailed("invalid artifact filename".into()))?;
+        let dest = repo_root.join(fname);
+        let _ = tokio::fs::remove_file(&dest).await;
+        tokio::fs::copy(src, &dest).await?;
+        copied_files.push(fname.to_string());
+    }
+
+    let cmd = if index_cmd.trim().is_empty() {
+        "sha256sum * > SHA256SUMS".to_string()
+    } else {
+        index_cmd.trim().to_string()
+    };
+
+    runtime
+        .run_step(
+            RunOptions {
+                image: indexer_image.to_string(),
+                step: ContainerStep {
+                    name: "index-custom".into(),
+                    workdir: "/repo".into(),
+                    user: Some(run_cfg.run_as_user.clone()),
+                    user_uid: None,
+                    command: vec![
+                        "sh".into(),
+                        "-c".into(),
+                        format!("set -eu; cd /repo && {}", cmd),
+                    ],
+                    env: BTreeMap::new(),
+                    network_enabled: false,
+                },
+                mounts: vec![BindMount {
+                    host_path: repo_root.to_path_buf(),
+                    container_path: "/repo".into(),
+                    read_only: false,
+                }],
+                secret_mounts: Vec::new(),
+                memory_limit_mb: run_cfg.memory_limit_mb,
+                cpus: None,
+                timeout_secs: run_cfg.timeout_secs,
+                platform: None,
+            },
+            None,
+        )
+        .await
+        .map_err(|e| SignerError::IndexFailed(e.to_string()))?;
+
+    let index_path = repo_root.join("SHA256SUMS");
+    let index_sha256 = if let Ok(bytes) = tokio::fs::read(&index_path).await {
+        hex::encode(Sha256::digest(&bytes))
+    } else {
+        let mut hasher = Sha256::new();
+        for f in &copied_files {
+            hasher.update(f.as_bytes());
+            hasher.update(b"\n");
+        }
+        hex::encode(hasher.finalize())
+    };
+
+    Ok(SignedRepoResult {
+        index_path,
+        index_sha256,
+        signed_files: copied_files,
+    })
+}
+
+/// Keep `shell_escape` used across unix/non-unix builds.
+#[allow(dead_code)]
+fn _keep_shell_escape(s: &str) -> String {
+    shell_escape(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn discover_dev_keys_never_exposes_private_key_content() {
+    fn discover_public_keys_finds_arbitrary_key_names_and_never_exposes_private_keys() {
         let dir = std::env::temp_dir().join(format!("buildit-signer-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("abuild")).unwrap();
-        std::fs::write(dir.join("abuild/buildit-dev.rsa"), "PRIVATE SECRET").unwrap();
-        std::fs::write(dir.join("abuild/buildit-dev.rsa.pub"), "PUBLIC KEY DATA").unwrap();
+        std::fs::create_dir_all(dir.join("gpg")).unwrap();
+        std::fs::write(dir.join("abuild/org-release.rsa"), "PRIVATE SECRET").unwrap();
+        std::fs::write(dir.join("abuild/org-release.rsa.pub"), "PUBLIC RSA KEY").unwrap();
+        std::fs::write(dir.join("gpg/corp-rpm.sec.asc"), "PRIVATE GPG").unwrap();
+        std::fs::write(dir.join("gpg/corp-rpm.pub.asc"), "PUBLIC GPG KEY").unwrap();
 
-        let keys = discover_dev_public_keys(&dir);
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].public_key_pem, "PUBLIC KEY DATA");
-        assert!(!keys[0].public_key_pem.contains("PRIVATE"));
+        let keys = discover_public_keys(&dir);
+        assert_eq!(keys.len(), 2);
+        let apk_key = keys.iter().find(|k| k.algo == SignAlgo::AbuildRsa).unwrap();
+        assert_eq!(apk_key.id, "org-release");
+        assert_eq!(apk_key.public_key_pem, "PUBLIC RSA KEY");
+        assert_eq!(apk_key.key_ref, "signer-secret://abuild/org-release.rsa");
+
+        let gpg_key = keys.iter().find(|k| k.algo == SignAlgo::GpgRpm).unwrap();
+        assert_eq!(gpg_key.id, "corp-rpm");
+        assert_eq!(gpg_key.public_key_pem, "PUBLIC GPG KEY");
+        assert!(keys.iter().all(|k| !k.public_key_pem.contains("PRIVATE")));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

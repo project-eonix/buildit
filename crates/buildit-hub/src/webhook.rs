@@ -5,6 +5,8 @@ use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
+const HUB_USER_AGENT: &str = concat!("buildit-hub/", env!("CARGO_PKG_VERSION"));
+
 /// Verify GitHub (`X-Hub-Signature-256: sha256=...`) or Gitea HMAC-SHA256 webhook signature.
 pub fn verify_hmac_sha256(secret: &str, payload: &[u8], signature_header: &str) -> bool {
     let sig_hex = signature_header
@@ -35,11 +37,33 @@ pub struct CommitStatusRequest {
     pub payload: Value,
 }
 
+fn parse_repo_origin_and_path(repo_url: &str) -> Option<(String, String, String, String)> {
+    let parsed = reqwest::Url::parse(repo_url).ok()?;
+    let host = parsed.host_str()?;
+    let origin = match parsed.port() {
+        Some(p) => format!("{}://{host}:{p}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    };
+    let clean_path = parsed
+        .path()
+        .trim_matches('/')
+        .trim_end_matches(".git");
+    let parts: Vec<&str> = clean_path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let repo = parts[parts.len() - 1].to_string();
+    let owner = parts[..parts.len() - 1].join("/");
+    Some((origin, host.to_ascii_lowercase(), owner, repo))
+}
+
 /// Build the HTTP request spec for writing back a commit/PR status check to
-/// GitHub, GitLab, or Gitea.
+/// GitHub (including GitHub Enterprise), GitLab (including self-hosted), or Gitea.
+#[allow(clippy::too_many_arguments)]
 pub fn build_commit_status_request(
     provider: &str,
     repo_url: &str,
+    api_base_url: Option<&str>,
     commit_sha: &str,
     token: &str,
     succeeded: bool,
@@ -47,32 +71,38 @@ pub fn build_commit_status_request(
     description: &str,
     target_url: &str,
 ) -> Option<CommitStatusRequest> {
-    let trimmed = repo_url.trim_end_matches('/').trim_end_matches(".git");
-    let parts: Vec<&str> = trimmed.split('/').collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    let repo = parts[parts.len() - 1];
-    let owner = parts[parts.len() - 2];
+    let (origin, host, owner, repo) = parse_repo_origin_and_path(repo_url)?;
+    let explicit_api = api_base_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string());
 
     match provider {
-        "github" => Some(CommitStatusRequest {
-            url: format!("https://api.github.com/repos/{owner}/{repo}/statuses/{commit_sha}"),
-            auth_header_name: "Authorization".into(),
-            auth_header_value: format!("Bearer {token}"),
-            payload: json!({
-                "state": if succeeded { "success" } else { "failure" },
-                "context": context,
-                "description": description,
-                "target_url": target_url,
-            }),
-        }),
-        "gitlab" => {
-            let encoded_project = format!("{owner}%2F{repo}");
+        "github" => {
+            let api_base = explicit_api.unwrap_or_else(|| {
+                if host == "github.com" {
+                    "https://api.github.com".to_string()
+                } else {
+                    format!("{origin}/api/v3")
+                }
+            });
             Some(CommitStatusRequest {
-                url: format!(
-                    "https://gitlab.com/api/v4/projects/{encoded_project}/statuses/{commit_sha}"
-                ),
+                url: format!("{api_base}/repos/{owner}/{repo}/statuses/{commit_sha}"),
+                auth_header_name: "Authorization".into(),
+                auth_header_value: format!("Bearer {token}"),
+                payload: json!({
+                    "state": if succeeded { "success" } else { "failure" },
+                    "context": context,
+                    "description": description,
+                    "target_url": target_url,
+                }),
+            })
+        }
+        "gitlab" => {
+            let api_base = explicit_api.unwrap_or_else(|| format!("{origin}/api/v4"));
+            let encoded_project = format!("{owner}/{repo}").replace('/', "%2F");
+            Some(CommitStatusRequest {
+                url: format!("{api_base}/projects/{encoded_project}/statuses/{commit_sha}"),
                 auth_header_name: "PRIVATE-TOKEN".into(),
                 auth_header_value: token.to_string(),
                 payload: json!({
@@ -84,11 +114,9 @@ pub fn build_commit_status_request(
             })
         }
         "gitea" => {
-            let base = trimmed
-                .strip_suffix(&format!("/{owner}/{repo}"))
-                .unwrap_or("https://gitea.local");
+            let api_base = explicit_api.unwrap_or_else(|| format!("{origin}/api/v1"));
             Some(CommitStatusRequest {
-                url: format!("{base}/api/v1/repos/{owner}/{repo}/statuses/{commit_sha}"),
+                url: format!("{api_base}/repos/{owner}/{repo}/statuses/{commit_sha}"),
                 auth_header_name: "Authorization".into(),
                 auth_header_value: format!("token {token}"),
                 payload: json!({
@@ -111,11 +139,11 @@ pub async fn send_commit_status(
     let client = crate::state::build_outbound_http_client(
         proxy,
         std::time::Duration::from_secs(15),
-        "buildit-hub/0.1.0",
+        HUB_USER_AGENT,
     );
     let resp = client
         .post(&req.url)
-        .header("User-Agent", "buildit-hub/0.1.0")
+        .header("User-Agent", HUB_USER_AGENT)
         .header(&req.auth_header_name, &req.auth_header_value)
         .json(&req.payload)
         .send()
@@ -145,47 +173,67 @@ mod tests {
     }
 
     #[test]
-    fn builds_commit_status_requests_for_github_gitlab_and_gitea() {
+    fn builds_commit_status_requests_for_public_and_self_hosted_vcs() {
         let gh = build_commit_status_request(
             "github",
-            "https://git.example.com/org/samplepkg.git",
+            "https://github.com/org/pkg.git",
+            None,
             "6c312cf",
             "ghp_test",
             true,
             "buildit/alpine-3.24",
             "Build succeeded",
-            "http://localhost:8080/builds/1",
+            "https://buildit.example.com/builds/1",
+        )
+        .unwrap();
+        assert_eq!(gh.url, "https://api.github.com/repos/org/pkg/statuses/6c312cf");
+        assert_eq!(gh.payload["state"], "success");
+
+        let ghe = build_commit_status_request(
+            "github",
+            "https://github.corp.example/team/pkg.git",
+            None,
+            "1122334",
+            "ghp_ent",
+            true,
+            "buildit/rocky-9",
+            "OK",
+            "https://buildit.example.com/builds/2",
         )
         .unwrap();
         assert_eq!(
-            gh.url,
-            "https://api.github.com/repos/org/samplepkg/statuses/6c312cf"
+            ghe.url,
+            "https://github.corp.example/api/v3/repos/team/pkg/statuses/1122334"
         );
-        assert_eq!(gh.payload["state"], "success");
 
         let gl = build_commit_status_request(
             "gitlab",
-            "https://gitlab.com/org/pkg",
+            "https://gitlab.corp.example/group/sub/pkg.git",
+            None,
             "deadbeef",
             "glpat_test",
             false,
             "buildit/fedora-44",
             "Build failed",
-            "http://localhost:8080/builds/2",
+            "https://buildit.example.com/builds/3",
         )
         .unwrap();
-        assert!(gl.url.contains("org%2Fpkg/statuses/deadbeef"));
+        assert_eq!(
+            gl.url,
+            "https://gitlab.corp.example/api/v4/projects/group%2Fsub%2Fpkg/statuses/deadbeef"
+        );
         assert_eq!(gl.payload["state"], "failed");
 
         let gt = build_commit_status_request(
             "gitea",
             "https://git.example.com/team/app.git",
+            None,
             "abcdef1",
             "gt_test",
             true,
             "buildit/fedora-44",
             "OK",
-            "http://localhost:8080/builds/3",
+            "https://buildit.example.com/builds/4",
         )
         .unwrap();
         assert_eq!(

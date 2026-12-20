@@ -6,7 +6,7 @@ use buildit_core::{
     BaseEnvCacheSpec, BindMount, BuildContext, BuildManifest, CompileCacheConfig,
     CompileCacheMode, ContainerRuntime, ContainerStep, DistroDriver, DistroProfile,
     ENV_KEY_SCHEMA_VERSION, EnvCacheSpec, ImageBuildSpec, InstalledPackage, InternalRepoDef,
-    RunOptions, RuntimeLogLine, format_oci_ref,
+    RunOptions, RuntimeLogLine, WorkerLimitsConfig, format_oci_ref,
 };
 use buildit_distro::driver_for_family;
 use buildit_storage::OciRegistryClient;
@@ -122,6 +122,7 @@ pub struct PipelineExecutionRequest {
     pub platform: Option<String>,
     pub push_to_registry: bool,
     pub compile_cache: Option<CompileCacheConfig>,
+    pub limits: WorkerLimitsConfig,
 }
 
 /// Execute the reproducible two-stage buildroot + offline package build pipeline.
@@ -256,6 +257,7 @@ pub async fn run_build_pipeline(
                         context_dir: base_ctx,
                         dockerfile_content: plan.base_dockerfile.clone(),
                         platform: req.platform.clone(),
+                        timeout_secs: req.limits.env_build_timeout_secs,
                     },
                     log_tx.clone(),
                 )
@@ -269,6 +271,7 @@ pub async fn run_build_pipeline(
                 driver.as_ref(),
                 &req.profile,
                 req.platform.as_deref(),
+                &req.limits,
             )
             .await;
             emit(
@@ -299,6 +302,7 @@ pub async fn run_build_pipeline(
                     context_dir: buildroot_ctx,
                     dockerfile_content: plan.buildroot_dockerfile.clone(),
                     platform: req.platform.clone(),
+                    timeout_secs: req.limits.env_build_timeout_secs,
                 },
                 log_tx.clone(),
             )
@@ -313,6 +317,7 @@ pub async fn run_build_pipeline(
             driver.as_ref(),
             &req.profile,
             req.platform.as_deref(),
+            &req.limits,
         )
         .await;
         emit(
@@ -411,9 +416,9 @@ pub async fn run_build_pipeline(
                 step,
                 mounts,
                 secret_mounts: Vec::new(),
-                memory_limit_mb: Some(4096),
-                cpus: None,
-                timeout_secs: 3600,
+                memory_limit_mb: req.limits.build_memory_mb,
+                cpus: req.limits.build_cpus,
+                timeout_secs: req.limits.build_timeout_secs,
                 platform: req.platform.clone(),
             },
             log_tx.clone(),
@@ -471,6 +476,7 @@ pub async fn collect_installed_packages(
     driver: &dyn DistroDriver,
     profile: &DistroProfile,
     platform: Option<&str>,
+    limits: &WorkerLimitsConfig,
 ) -> Vec<InstalledPackage> {
     let Some(cmd) = driver.installed_packages_command(profile) else {
         return Vec::new();
@@ -496,14 +502,15 @@ pub async fn collect_installed_packages(
                     command: cmd,
                     workdir: "/".into(),
                     user: Some("65534:65534".into()),
+                    user_uid: Some(65534),
                     env: BTreeMap::new(),
                     network_enabled: false,
                 },
                 mounts: Vec::new(),
                 secret_mounts: Vec::new(),
-                memory_limit_mb: Some(512),
+                memory_limit_mb: limits.inventory_memory_mb,
                 cpus: None,
-                timeout_secs: 60,
+                timeout_secs: limits.inventory_timeout_secs,
                 platform: platform.map(ToString::to_string),
             },
             Some(tx),
@@ -617,14 +624,14 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("buildit-pipe-test-{}", std::process::id()));
         let req = PipelineExecutionRequest {
             build_id: "b1".into(),
-            package_name: "samplepkg".into(),
+            package_name: "sample-pkg".into(),
             profile,
             arch: "x86_64".into(),
             base_repo_snapshot_id: "base-snap-1".into(),
             repo_snapshot_id: "snap-1".into(),
             internal_repos: vec![],
             registry: "127.0.0.1:1".into(), // unreachable -> falls back to local mock
-            source_uri: "https://git.example.com/org/samplepkg".into(),
+            source_uri: "https://git.example.com/org/sample-pkg".into(),
             source_ref: "v0.1.0".into(),
             source_commit: Some("6c312cf".into()),
             source_sha256: None,
@@ -635,6 +642,7 @@ mod tests {
             platform: None,
             push_to_registry: false,
             compile_cache: None,
+            limits: WorkerLimitsConfig::default(),
         };
         let rt = MockRuntime::default();
         let oci = OciRegistryClient::new(true);

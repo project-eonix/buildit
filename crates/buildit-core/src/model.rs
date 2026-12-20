@@ -348,6 +348,10 @@ impl InstalledPackage {
     }
 }
 
+fn default_build_uid() -> u32 {
+    1000
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildrootConfig {
     pub mode: BuildrootMode,
@@ -357,12 +361,80 @@ pub struct BuildrootConfig {
     pub base_image_digests: BTreeMap<String, String>,
     #[serde(default)]
     pub base_packages: Vec<String>,
+    /// Optional package manager binary for RPM-family distros (e.g. `dnf5`, `dnf`, `yum`).
+    #[serde(default)]
+    pub package_manager: Option<String>,
+    /// Optional custom bootstrap command template for `custom` family in `repo-scratch` mode.
+    #[serde(default)]
+    pub bootstrap_cmd: Option<String>,
+    /// Optional dependency install command template for `custom` family (supports `{deps}`).
+    #[serde(default)]
+    pub install_deps_cmd: Option<String>,
+    /// Optional installed package inventory query command for `custom` family.
+    #[serde(default)]
+    pub inventory_cmd: Option<Vec<String>>,
+    /// Numeric UID for the unprivileged build user inside base/buildroot images and K8s Pods.
+    #[serde(default = "default_build_uid")]
+    pub build_uid: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourcePrepOverride {
+    /// Optional command run inside the sandboxed Stage 0 container before dep extraction.
+    #[serde(default)]
+    pub prep_cmd: Option<String>,
+    /// Optional relative subdirectory inside the prepared workspace where the recipe lives.
+    #[serde(default)]
+    pub recipe_subdir: Option<String>,
+}
+
+/// Optional repository-level `.buildit.yaml` manifest for custom packaging layouts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoBuilditManifest {
+    #[serde(default)]
+    pub prep_cmd: Option<String>,
+    #[serde(default)]
+    pub recipe_subdir: Option<String>,
+    /// Optional per-distro or per-family overrides keyed by `distro_profile_id`
+    /// (e.g. `fedora-44`) or `family` (e.g. `rpm`, `apk`, `custom`).
+    #[serde(default)]
+    pub distros: BTreeMap<String, SourcePrepOverride>,
+}
+
+impl RepoBuilditManifest {
+    pub fn resolve_for(&self, profile_id: &str, family: DistroFamily) -> SourcePrepOverride {
+        let mut out = SourcePrepOverride {
+            prep_cmd: self.prep_cmd.clone(),
+            recipe_subdir: self.recipe_subdir.clone(),
+        };
+        if let Some(fam) = self.distros.get(family.as_str()) {
+            if fam.prep_cmd.is_some() {
+                out.prep_cmd = fam.prep_cmd.clone();
+            }
+            if fam.recipe_subdir.is_some() {
+                out.recipe_subdir = fam.recipe_subdir.clone();
+            }
+        }
+        if let Some(specific) = self.distros.get(profile_id) {
+            if specific.prep_cmd.is_some() {
+                out.prep_cmd = specific.prep_cmd.clone();
+            }
+            if specific.recipe_subdir.is_some() {
+                out.recipe_subdir = specific.recipe_subdir.clone();
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SourceConfig {
     pub recipe_file: String,
     pub dep_extract_cmd: String,
+    #[serde(default)]
+    pub prep_cmd: Option<String>,
+    #[serde(default)]
+    pub recipe_subdir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

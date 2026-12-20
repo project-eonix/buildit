@@ -11,7 +11,8 @@ pub use auth::{AuthError, AuthProvider, Principal, Role};
 pub use config::{
     ConfigError, DockerMountMode, DockerRuntimeConfig, HubFileConfig, KubernetesRuntimeConfig,
     OidcFileConfig, ProxyConfig, PvcAccessMode, RuntimeConfig, RuntimeKind, S3FileConfig,
-    SignerFileConfig, WorkerCompileCacheConfig, WorkerFileConfig, expand_pod_template,
+    SignerFileConfig, WorkerCompileCacheConfig, WorkerFileConfig, WorkerLimitsConfig,
+    default_worker_arch, expand_pod_template,
 };
 pub use driver::{
     BuildContext, ContainerStep, DistroDriver, DriverError, RenderedCommand, RepoIndexRequest,
@@ -24,8 +25,8 @@ pub use model::{
     ArtifactRecord, BuildConfig, BuildManifest, BuildState, BuildrootConfig, BuildrootMode,
     CompileCacheConfig, CompileCacheMode, DistroFamily, DistroProfile, EnvImageRecord,
     EnvLayerKind, ExternalRepoDigest, InstalledPackage, InstalledPackageSource, InternalRepoDef,
-    LogEntry, RepoConfig, RepoMutability, RepoSnapshotRecord, RepoSyncPolicy, RepositoryDef,
-    SignAlgo, SourceConfig, SourceType, TaskKind, TaskState,
+    LogEntry, RepoBuilditManifest, RepoConfig, RepoMutability, RepoSnapshotRecord, RepoSyncPolicy,
+    RepositoryDef, SignAlgo, SourceConfig, SourcePrepOverride, SourceType, TaskKind, TaskState,
 };
 pub use runtime::{
     BindMount, ContainerRuntime, ImageBuildSpec, RunOptions, RuntimeError, RuntimeLogLine,

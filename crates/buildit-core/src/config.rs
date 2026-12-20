@@ -204,12 +204,36 @@ fn default_roles_claim() -> String {
     "roles".into()
 }
 
-fn default_rpm_signer_image() -> String {
-    "buildit-signer:dev".into()
-}
-
 fn default_public_keys_dir() -> PathBuf {
     PathBuf::from(".dev-secrets")
+}
+
+fn default_web_dist_dir() -> PathBuf {
+    PathBuf::from("web/dist")
+}
+
+fn default_sso_groups_header() -> String {
+    "x-remote-groups".into()
+}
+
+fn default_task_lease_secs() -> u64 {
+    1800
+}
+
+fn default_worker_stale_after_secs() -> i64 {
+    90
+}
+
+fn default_signer_memory_mb() -> Option<u64> {
+    Some(1024)
+}
+
+fn default_signer_timeout_secs() -> u64 {
+    300
+}
+
+fn default_signer_run_as_user() -> String {
+    "1000:1000".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -232,8 +256,10 @@ pub struct OidcFileConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignerFileConfig {
-    #[serde(default = "default_rpm_signer_image")]
-    pub rpm_image: String,
+    /// OCI image containing GPG/rpmsign/createrepo tooling for RPM signing.
+    #[serde(default)]
+    pub rpm_image: Option<String>,
+    /// Optional OCI image containing abuild-sign/apk tooling for APK signing.
     #[serde(default)]
     pub apk_image: Option<String>,
     /// Directory containing ONLY public keys for hub API/UI discovery.
@@ -251,17 +277,35 @@ pub struct SignerFileConfig {
     /// mounted ONLY into ephemeral offline Signer Pods.
     #[serde(default)]
     pub abuild_secret_name: Option<String>,
+    /// Optional abuild private key filename inside `/keys` (e.g. `release.rsa`).
+    /// When omitted, the signer auto-discovers the `*.rsa` key pair in `/keys`.
+    #[serde(default)]
+    pub abuild_key_name: Option<String>,
+    /// Optional environment variable name providing the GPG signing passphrase.
+    #[serde(default)]
+    pub gpg_passphrase_env: Option<String>,
+    #[serde(default = "default_signer_memory_mb")]
+    pub memory_limit_mb: Option<u64>,
+    #[serde(default = "default_signer_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_signer_run_as_user")]
+    pub run_as_user: String,
 }
 
 impl Default for SignerFileConfig {
     fn default() -> Self {
         Self {
-            rpm_image: default_rpm_signer_image(),
+            rpm_image: None,
             apk_image: None,
             public_keys_dir: default_public_keys_dir(),
-            secrets_dir: Some(PathBuf::from(".dev-secrets")),
+            secrets_dir: None,
             gpg_secret_name: None,
             abuild_secret_name: None,
+            abuild_key_name: None,
+            gpg_passphrase_env: None,
+            memory_limit_mb: default_signer_memory_mb(),
+            timeout_secs: default_signer_timeout_secs(),
+            run_as_user: default_signer_run_as_user(),
         }
     }
 }
@@ -416,12 +460,23 @@ pub struct HubFileConfig {
     pub profiles_dir: PathBuf,
     #[serde(default = "default_data_dir")]
     pub data_dir: PathBuf,
+    #[serde(default = "default_web_dist_dir")]
+    pub web_dist_dir: PathBuf,
     #[serde(default = "default_registry")]
     pub registry: String,
+    /// Externally reachable base URL of buildit-hub (used for mirrorlists,
+    /// webhook commit status links, and SBOM/SLSA URIs).
+    #[serde(default)]
+    pub public_base_url: Option<String>,
+    /// Base URL reachable by Stage 1 buildroot containers for internal tag repos.
     #[serde(default)]
     pub internal_repo_base_url: Option<String>,
     #[serde(default = "default_repo_probe_interval_secs")]
     pub repo_probe_interval_secs: u64,
+    #[serde(default = "default_task_lease_secs")]
+    pub task_lease_secs: u64,
+    #[serde(default = "default_worker_stale_after_secs")]
+    pub worker_stale_after_secs: i64,
     #[serde(default)]
     pub auth_required: bool,
     #[serde(default = "default_true")]
@@ -430,6 +485,8 @@ pub struct HubFileConfig {
     pub otel_endpoint: Option<String>,
     #[serde(default)]
     pub sso_user_header: Option<String>,
+    #[serde(default = "default_sso_groups_header")]
+    pub sso_groups_header: String,
     #[serde(default)]
     pub s3: Option<S3FileConfig>,
     #[serde(default)]
@@ -448,13 +505,18 @@ impl Default for HubFileConfig {
             bind: default_bind(),
             profiles_dir: default_profiles_dir(),
             data_dir: default_data_dir(),
+            web_dist_dir: default_web_dist_dir(),
             registry: default_registry(),
+            public_base_url: None,
             internal_repo_base_url: None,
             repo_probe_interval_secs: default_repo_probe_interval_secs(),
+            task_lease_secs: default_task_lease_secs(),
+            worker_stale_after_secs: default_worker_stale_after_secs(),
             auth_required: false,
             real_workers: true,
             otel_endpoint: None,
             sso_user_header: None,
+            sso_groups_header: default_sso_groups_header(),
             s3: None,
             oidc: None,
             signer: SignerFileConfig::default(),
@@ -502,11 +564,8 @@ fn default_worker_name() -> String {
     "worker-local".into()
 }
 
-fn default_worker_arch() -> String {
-    match std::env::consts::ARCH {
-        "aarch64" => "aarch64".into(),
-        _ => "x86_64".into(),
-    }
+pub fn default_worker_arch() -> String {
+    std::env::consts::ARCH.to_string()
 }
 
 fn default_worker_work_dir() -> PathBuf {
@@ -519,6 +578,69 @@ fn default_concurrency() -> u32 {
 
 fn default_compile_cache_tool() -> String {
     "sccache".into()
+}
+
+fn default_prep_memory_mb() -> Option<u64> {
+    Some(512)
+}
+
+fn default_prep_timeout_secs() -> u64 {
+    180
+}
+
+fn default_env_build_timeout_secs() -> u64 {
+    1800
+}
+
+fn default_build_memory_mb() -> Option<u64> {
+    Some(4096)
+}
+
+fn default_build_timeout_secs() -> u64 {
+    3600
+}
+
+fn default_inventory_memory_mb() -> Option<u64> {
+    Some(512)
+}
+
+fn default_inventory_timeout_secs() -> u64 {
+    60
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkerLimitsConfig {
+    #[serde(default = "default_prep_memory_mb")]
+    pub prep_memory_mb: Option<u64>,
+    #[serde(default = "default_prep_timeout_secs")]
+    pub prep_timeout_secs: u64,
+    #[serde(default = "default_env_build_timeout_secs")]
+    pub env_build_timeout_secs: u64,
+    #[serde(default = "default_build_memory_mb")]
+    pub build_memory_mb: Option<u64>,
+    #[serde(default)]
+    pub build_cpus: Option<f32>,
+    #[serde(default = "default_build_timeout_secs")]
+    pub build_timeout_secs: u64,
+    #[serde(default = "default_inventory_memory_mb")]
+    pub inventory_memory_mb: Option<u64>,
+    #[serde(default = "default_inventory_timeout_secs")]
+    pub inventory_timeout_secs: u64,
+}
+
+impl Default for WorkerLimitsConfig {
+    fn default() -> Self {
+        Self {
+            prep_memory_mb: default_prep_memory_mb(),
+            prep_timeout_secs: default_prep_timeout_secs(),
+            env_build_timeout_secs: default_env_build_timeout_secs(),
+            build_memory_mb: default_build_memory_mb(),
+            build_cpus: None,
+            build_timeout_secs: default_build_timeout_secs(),
+            inventory_memory_mb: default_inventory_memory_mb(),
+            inventory_timeout_secs: default_inventory_timeout_secs(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -552,10 +674,19 @@ pub struct WorkerFileConfig {
     pub arch: String,
     #[serde(default = "default_registry")]
     pub registry: String,
+    /// Allow plain HTTP or self-signed TLS when probing the OCI registry cache.
+    #[serde(default)]
+    pub registry_insecure: bool,
+    /// Optional fallback sandbox image when a profile defines neither
+    /// `bootstrap_image` nor a matching `base_image_digests` entry.
+    #[serde(default)]
+    pub default_sandbox_image: Option<String>,
     #[serde(default = "default_worker_work_dir")]
     pub work_dir: PathBuf,
     #[serde(default = "default_concurrency")]
     pub concurrency: u32,
+    #[serde(default)]
+    pub limits: WorkerLimitsConfig,
     #[serde(default)]
     pub compile_cache: WorkerCompileCacheConfig,
     #[serde(default)]
@@ -571,8 +702,11 @@ impl Default for WorkerFileConfig {
             name: default_worker_name(),
             arch: default_worker_arch(),
             registry: default_registry(),
+            registry_insecure: false,
+            default_sandbox_image: None,
             work_dir: default_worker_work_dir(),
             concurrency: default_concurrency(),
+            limits: WorkerLimitsConfig::default(),
             compile_cache: WorkerCompileCacheConfig::default(),
             runtime: RuntimeConfig::default(),
             proxy: ProxyConfig::default(),
@@ -702,7 +836,7 @@ signer:
 hub_url: http://buildit-hub.buildit.svc.cluster.local
 proxy:
   all_proxy: socks5://proxy.example.internal:10801
-  no_proxy: .example.internal,mirrors.tuna.tsinghua.edu.cn
+  no_proxy: .example.internal,mirror.example.com
 "#;
         let cfg: WorkerFileConfig = serde_yaml::from_str(yaml).unwrap();
         assert!(cfg.proxy.is_configured());

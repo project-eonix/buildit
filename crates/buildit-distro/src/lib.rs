@@ -1,4 +1,4 @@
-//! Distribution drivers and declarative YAML profiles (Fedora 44, Alpine 3.24, custom).
+//! Generic distribution family drivers (RPM, APK, custom YAML) and profile loader.
 
 pub mod alpine;
 pub mod custom;
@@ -9,15 +9,15 @@ use std::sync::Arc;
 
 use buildit_core::{DistroDriver, DistroFamily};
 
-pub use alpine::AlpineDriver;
+pub use alpine::{AlpineDriver, ApkDriver};
 pub use custom::CustomYamlDriver;
-pub use fedora::FedoraDriver;
+pub use fedora::{FedoraDriver, RpmDriver};
 pub use loader::{load_profile_file, load_profiles_dir, parse_and_validate_profile, validate_profile};
 
 pub fn driver_for_family(family: DistroFamily) -> Arc<dyn DistroDriver> {
     match family {
-        DistroFamily::Rpm => Arc::new(FedoraDriver),
-        DistroFamily::Apk => Arc::new(AlpineDriver),
+        DistroFamily::Rpm => Arc::new(RpmDriver),
+        DistroFamily::Apk => Arc::new(ApkDriver),
         DistroFamily::Custom => Arc::new(CustomYamlDriver),
     }
 }
@@ -48,19 +48,19 @@ mod tests {
     }
 
     #[test]
-    fn fedora_44_renders_repo_scratch_with_tuna_mirror() {
-        let profile = load_profile_file(profiles_dir().join("fedora-44.yaml")).unwrap();
+    fn rpm_driver_respects_package_manager_and_renders_repo_scratch() {
+        let mut profile = load_profile_file(profiles_dir().join("fedora-44.yaml")).unwrap();
+        profile.buildroot.package_manager = Some("dnf5".into());
         let driver = driver_for_family(profile.family);
         let base = BaseEnvCacheSpec::from_profile(
             &profile,
             "x86_64",
-            "snap-f44-001",
+            "snap-rpm-001",
             driver.driver_version(),
         );
         let base_df = driver.render_base_dockerfile(&base, &profile).unwrap();
         assert!(base_df.contains("FROM scratch"));
         assert!(base_df.contains("dnf5 --installroot=/rootfs"));
-        assert!(base_df.contains("mirrors.tuna.tsinghua.edu.cn/fedora/releases/44/Everything/x86_64/os/"));
 
         let env = EnvCacheSpec::from_base_and_deps(
             &base,
@@ -73,19 +73,32 @@ mod tests {
         assert!(buildroot_df.contains("dnf5 --setopt=install_weak_deps=False"));
         assert!(buildroot_df.contains("'python3'"));
 
+        // Switching package_manager to `dnf` renders `dnf` (e.g. RHEL/Rocky/Alma).
+        profile.buildroot.package_manager = Some("dnf".into());
+        let base_dnf = BaseEnvCacheSpec::from_profile(
+            &profile,
+            "x86_64",
+            "snap-rpm-001",
+            driver.driver_version(),
+        );
+        assert_ne!(base.compute_key(), base_dnf.compute_key());
+        let base_df_dnf = driver.render_base_dockerfile(&base_dnf, &profile).unwrap();
+        assert!(base_df_dnf.contains("dnf --installroot=/rootfs"));
+        assert!(!base_df_dnf.contains("dnf5 --installroot=/rootfs"));
+
         let ctx = BuildContext {
             build_id: "b1".into(),
             arch: "x86_64".into(),
-            package_name: "samplepkg".into(),
+            package_name: "sample-pkg".into(),
             source_dir: "/tmp/src".into(),
             output_dir: "/tmp/out".into(),
-            repo_snapshot_id: "snap-f44-001".into(),
+            repo_snapshot_id: "snap-rpm-001".into(),
         };
         assert!(!driver.build_package_plan(&ctx, &profile).network_enabled);
     }
 
     #[test]
-    fn alpine_3_24_renders_repo_scratch_with_tuna_mirror() {
+    fn apk_driver_renders_repo_scratch_and_parses_deps() {
         let profile = load_profile_file(profiles_dir().join("alpine-3.24.yaml")).unwrap();
         let driver = driver_for_family(profile.family);
         let base = BaseEnvCacheSpec::from_profile(
@@ -97,9 +110,22 @@ mod tests {
         let base_df = driver.render_base_dockerfile(&base, &profile).unwrap();
         assert!(base_df.contains("FROM scratch"));
         assert!(base_df.contains("apk --root /rootfs --initdb"));
-        assert!(base_df.contains("mirrors.tuna.tsinghua.edu.cn/alpine/v3.24/main"));
         let deps = driver.parse_dep_output("python3  iproute2\npython3\n");
         assert_eq!(deps, vec!["iproute2", "python3"]);
+    }
+
+    #[test]
+    fn custom_driver_renders_declarative_install_deps_cmd() {
+        let mut profile = load_profile_file(profiles_dir().join("example-custom.yaml")).unwrap();
+        profile.buildroot.install_deps_cmd = Some("my-pkg install -y {deps}".into());
+        let driver = driver_for_family(profile.family);
+        let base = BaseEnvCacheSpec::from_profile(&profile, "x86_64", "snap-c1", driver.driver_version());
+        let base_df = driver.render_base_dockerfile(&base, &profile).unwrap();
+        assert!(base_df.contains("RUN my-pkg install -y 'build-base'"));
+
+        let env = EnvCacheSpec::from_base_and_deps(&base, &["gcc".into(), "make".into()], BTreeMap::new());
+        let br_df = driver.render_buildroot_dockerfile("reg/base:1", &env, &profile).unwrap();
+        assert!(br_df.contains("RUN my-pkg install -y 'gcc' 'make'"));
     }
 
     #[test]
@@ -178,9 +204,9 @@ repo:
             &["libbar-dev".into()],
             vec![InternalRepoDef {
                 tag: "alpine-3.24-build".into(),
-                url: "http://host.docker.internal:8080/repo/alpine-3.24/alpine-3.24-build".into(),
+                url: "http://hub.example.internal:8080/repo/alpine-3.24/alpine-3.24-build".into(),
                 index_digest: "sha256:ef01".into(),
-                public_key_url: Some("http://host.docker.internal:8080/keys/dev-abuild-rsa.pub".into()),
+                public_key_url: Some("http://hub.example.internal:8080/keys/org-release.pub".into()),
                 priority: 10,
             }],
             BTreeMap::new(),
@@ -188,7 +214,7 @@ repo:
         let a_df = a_driver
             .render_buildroot_dockerfile("reg/base:2", &a_env, alpine)
             .unwrap();
-        assert!(a_df.contains("buildit-dev.rsa.pub"));
+        assert!(a_df.contains("org-release.rsa.pub"));
         assert!(a_df.contains("/etc/apk/repositories"));
 
         let apk_pkgs = a_driver.parse_installed_packages(

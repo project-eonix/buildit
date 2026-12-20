@@ -1,15 +1,15 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use buildit_core::{
     AuthProvider, BuildManifest, BuildState, CompileCacheMode, ContainerRuntime, DistroProfile,
     EnvImageRecord, LogEntry, ProxyConfig, RepoSnapshotRecord, Role, RuntimeConfig,
-    SignerFileConfig, SourceType,
+    SignerFileConfig, SourcePrepOverride, SourceType,
 };
 use buildit_distro::load_profiles_dir;
 use buildit_runtime::{DockerBuildKitRuntime, build_runtime};
-use buildit_signer::{PublicKeyMeta, discover_dev_public_keys};
+use buildit_signer::{PublicKeyMeta, discover_public_keys};
 use buildit_storage::{ArtifactStore, LocalArtifactStore, S3ArtifactStore};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -65,9 +65,6 @@ pub struct TargetRecord {
     pub enabled_arches: Vec<String>,
 }
 
-/// Workers whose last heartbeat is older than this threshold are reported as offline.
-pub const WORKER_STALE_AFTER_SECS: i64 = 90;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerRecord {
     pub id: Uuid,
@@ -81,14 +78,14 @@ pub struct WorkerRecord {
 }
 
 impl WorkerRecord {
-    pub fn is_online_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_online_at(&self, now: DateTime<Utc>, stale_after_secs: i64) -> bool {
         self.status == "online"
-            && (now - self.last_heartbeat_at).num_seconds() <= WORKER_STALE_AFTER_SECS
+            && (now - self.last_heartbeat_at).num_seconds() <= stale_after_secs
     }
 
-    pub fn with_effective_status(&self, now: DateTime<Utc>) -> Self {
+    pub fn with_effective_status(&self, now: DateTime<Utc>, stale_after_secs: i64) -> Self {
         let mut copy = self.clone();
-        if copy.status == "online" && !self.is_online_at(now) {
+        if copy.status == "online" && !self.is_online_at(now, stale_after_secs) {
             copy.status = "offline".into();
         }
         copy
@@ -122,6 +119,8 @@ pub struct BuildTaskRecord {
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub extra_deps: Vec<String>,
+    #[serde(default)]
+    pub source_prep: Option<SourcePrepOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +131,10 @@ pub struct PackageRecord {
     pub upstream_repo_url: String,
     pub default_ref: String,
     pub owner: String,
+    /// Optional declarative Stage 0 source prep overrides keyed by `distro_profile_id`,
+    /// `family` (`rpm`/`apk`/`custom`), or `"default"`.
+    #[serde(default)]
+    pub source_prep: BTreeMap<String, SourcePrepOverride>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -182,6 +185,9 @@ pub struct WebhookRecord {
     pub name: String,
     pub provider: String,
     pub repo_url: String,
+    /// Optional explicit VCS API base URL for self-hosted GitHub Enterprise / GitLab / Gitea.
+    #[serde(default)]
+    pub api_base_url: Option<String>,
     pub branch_pattern: String,
     pub target_name: String,
     #[serde(skip_serializing)]
@@ -248,13 +254,17 @@ pub struct HubConfig {
     pub data_dir: PathBuf,
     pub signer: SignerFileConfig,
     pub runtime: RuntimeConfig,
+    pub public_base_url: Option<String>,
     pub internal_repo_base_url: String,
+    pub task_lease_secs: u64,
+    pub worker_stale_after_secs: i64,
     pub auth_required: bool,
     /// When true, submitted builds stay queued for real `buildit-worker` agents.
     pub real_workers: bool,
     pub s3: Option<S3StoreSettings>,
     pub oidc: Option<OidcConfig>,
     pub sso_user_header: Option<String>,
+    pub sso_groups_header: String,
     pub proxy: ProxyConfig,
 }
 
@@ -346,42 +356,16 @@ impl AppState {
         }
     }
 
-    /// Seed default profiles/tags/targets/packages into PostgreSQL and hydrate
-    /// persisted state so restarting `buildit-hub` preserves all entities.
+    /// Sync loaded YAML profiles into PostgreSQL and hydrate all persisted state
+    /// so restarting `buildit-hub` preserves entities without hardwired seed data.
     pub async fn hydrate_from_db(&self) {
         let Some(db) = &self.db else {
             return;
         };
 
-        // 1. Seed bundled defaults if DB does not have them yet.
+        // 1. Sync declarative profiles loaded from `profiles_dir`.
         for p in self.profiles.read().await.iter() {
             let _ = db.upsert_profile(&p.id, &p.profile, &p.raw_yaml).await;
-        }
-        // Upsert tags in two passes so parent_tags foreign keys resolve cleanly.
-        let default_tags = self.tags.read().await.clone();
-        for t in &default_tags {
-            let _ = db.upsert_tag(t).await;
-        }
-        for t in &default_tags {
-            let _ = db.upsert_tag(t).await;
-        }
-        for tg in self.targets.read().await.iter() {
-            let _ = db.upsert_target(tg).await;
-        }
-        for pkg in self.packages.read().await.iter() {
-            let _ = db
-                .upsert_package(
-                    pkg.id,
-                    &pkg.name,
-                    &pkg.description,
-                    &pkg.upstream_repo_url,
-                    &pkg.default_ref,
-                    &pkg.owner,
-                )
-                .await;
-        }
-        for tp in self.tag_packages.read().await.iter() {
-            let _ = db.upsert_tag_package(tp).await;
         }
 
         // 2. Hydrate in-memory state from PostgreSQL.
@@ -390,24 +374,16 @@ impl AppState {
         {
             *self.profiles.write().await = rows;
         }
-        if let Ok(rows) = db.load_tags().await
-            && !rows.is_empty()
-        {
+        if let Ok(rows) = db.load_tags().await {
             *self.tags.write().await = rows;
         }
-        if let Ok(rows) = db.load_targets().await
-            && !rows.is_empty()
-        {
+        if let Ok(rows) = db.load_targets().await {
             *self.targets.write().await = rows;
         }
-        if let Ok(rows) = db.load_packages().await
-            && !rows.is_empty()
-        {
+        if let Ok(rows) = db.load_packages().await {
             *self.packages.write().await = rows;
         }
-        if let Ok(rows) = db.load_tag_packages().await
-            && !rows.is_empty()
-        {
+        if let Ok(rows) = db.load_tag_packages().await {
             *self.tag_packages.write().await = rows;
         }
         if let Ok(mut rows) = db.load_env_images().await {
@@ -488,134 +464,12 @@ impl AppState {
         if let Some(user_hdr) = &cfg.sso_user_header {
             providers.push(Arc::new(TrustedHeaderAuthProvider {
                 user_header: user_hdr.clone(),
-                groups_header: "x-remote-groups".into(),
+                groups_header: cfg.sso_groups_header.clone(),
             }));
         }
         let auth = Arc::new(AuthChain::new(providers));
 
-        let tags = vec![
-            TagRecord {
-                id: Uuid::new_v4(),
-                name: "f44-stable".into(),
-                distro_profile_id: "fedora-44".into(),
-                parent_tags: vec![],
-                locked: false,
-                description: "Fedora 44 正式发布源".into(),
-                is_side_tag: false,
-                base_tag: None,
-                merged_at: None,
-                archived: false,
-            },
-            TagRecord {
-                id: Uuid::new_v4(),
-                name: "f44-candidate".into(),
-                distro_profile_id: "fedora-44".into(),
-                parent_tags: vec!["f44-stable".into()],
-                locked: false,
-                description: "Fedora 44 候选验证源".into(),
-                is_side_tag: false,
-                base_tag: None,
-                merged_at: None,
-                archived: false,
-            },
-            TagRecord {
-                id: Uuid::new_v4(),
-                name: "f44-build".into(),
-                distro_profile_id: "fedora-44".into(),
-                parent_tags: vec!["f44-stable".into()],
-                locked: true,
-                description: "Fedora 44 buildroot 依赖标签".into(),
-                is_side_tag: false,
-                base_tag: None,
-                merged_at: None,
-                archived: false,
-            },
-            TagRecord {
-                id: Uuid::new_v4(),
-                name: "alpine-3.24-stable".into(),
-                distro_profile_id: "alpine-3.24".into(),
-                parent_tags: vec![],
-                locked: false,
-                description: "Alpine 3.24 正式发布源".into(),
-                is_side_tag: false,
-                base_tag: None,
-                merged_at: None,
-                archived: false,
-            },
-            TagRecord {
-                id: Uuid::new_v4(),
-                name: "alpine-3.24-candidate".into(),
-                distro_profile_id: "alpine-3.24".into(),
-                parent_tags: vec!["alpine-3.24-stable".into()],
-                locked: false,
-                description: "Alpine 3.24 候选验证源".into(),
-                is_side_tag: false,
-                base_tag: None,
-                merged_at: None,
-                archived: false,
-            },
-            TagRecord {
-                id: Uuid::new_v4(),
-                name: "alpine-3.24-build".into(),
-                distro_profile_id: "alpine-3.24".into(),
-                parent_tags: vec!["alpine-3.24-stable".into()],
-                locked: true,
-                description: "Alpine 3.24 buildroot 依赖标签".into(),
-                is_side_tag: false,
-                base_tag: None,
-                merged_at: None,
-                archived: false,
-            },
-        ];
-
-        let targets = vec![
-            TargetRecord {
-                id: Uuid::new_v4(),
-                name: "f44-release".into(),
-                distro_profile_id: "fedora-44".into(),
-                build_tag: "f44-build".into(),
-                dest_tag: "f44-candidate".into(),
-                enabled_arches: vec!["aarch64".into(), "x86_64".into()],
-            },
-            TargetRecord {
-                id: Uuid::new_v4(),
-                name: "alpine-3.24-release".into(),
-                distro_profile_id: "alpine-3.24".into(),
-                build_tag: "alpine-3.24-build".into(),
-                dest_tag: "alpine-3.24-candidate".into(),
-                enabled_arches: vec!["aarch64".into(), "x86_64".into()],
-            },
-        ];
-
-        let now = Utc::now();
-        let samplepkg_pkg = PackageRecord {
-            id: Uuid::new_v4(),
-            name: "samplepkg".into(),
-            description: "Simple declarative tunnel and network interface configurator".into(),
-            upstream_repo_url: "https://git.example.com/org/samplepkg.git".into(),
-            default_ref: "v0.1.0".into(),
-            owner: "admin".into(),
-            created_at: now,
-        };
-        let tag_packages = [
-            "f44-build",
-            "f44-candidate",
-            "f44-stable",
-            "alpine-3.24-build",
-            "alpine-3.24-candidate",
-            "alpine-3.24-stable",
-        ]
-        .into_iter()
-        .map(|tag| TagPackageRecord {
-            tag_name: tag.into(),
-            package_name: "samplepkg".into(),
-            owner: "admin".into(),
-            blocked: false,
-            added_at: now,
-        })
-        .collect();
-
-        let keys = discover_dev_public_keys(&cfg.signer.public_keys_dir);
+        let keys = discover_public_keys(&cfg.signer.public_keys_dir);
         let store: Arc<dyn ArtifactStore> = Self::build_artifact_store(&cfg);
         let runtime: Arc<dyn ContainerRuntime> = match build_runtime(&cfg.runtime) {
             Ok(rt) => Arc::from(rt),
@@ -630,10 +484,10 @@ impl AppState {
             store,
             tokens,
             profiles: Arc::new(RwLock::new(profile_dtos)),
-            tags: Arc::new(RwLock::new(tags)),
-            targets: Arc::new(RwLock::new(targets)),
-            packages: Arc::new(RwLock::new(vec![samplepkg_pkg])),
-            tag_packages: Arc::new(RwLock::new(tag_packages)),
+            tags: Arc::new(RwLock::new(vec![])),
+            targets: Arc::new(RwLock::new(vec![])),
+            packages: Arc::new(RwLock::new(vec![])),
+            tag_packages: Arc::new(RwLock::new(vec![])),
             builds: Arc::new(RwLock::new(vec![])),
             tasks: Arc::new(RwLock::new(vec![])),
             env_images: Arc::new(RwLock::new(vec![])),

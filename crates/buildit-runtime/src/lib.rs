@@ -35,6 +35,7 @@ mod tests {
                 name: "stage2-build".into(),
                 workdir: "/workspace/src".into(),
                 user: Some("mockbuild".into()),
+                user_uid: Some(1000),
                 command: vec!["bash".into(), "-lc".into(), "rpmbuild -ba foo.spec".into()],
                 env: BTreeMap::from([("SOURCE_DATE_EPOCH".into(), "1700000000".into())]),
                 network_enabled: false,

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::path::{Path as StdPath, PathBuf};
 use std::time::Duration;
@@ -11,10 +12,12 @@ use axum::{Json, Router};
 use buildit_core::{
     BaseEnvCacheSpec, BuildManifest, BuildState, CompileCacheMode, DistroFamily,
     ENV_KEY_SCHEMA_VERSION, EnvCacheSpec, EnvImageRecord, EnvLayerKind, Principal, Role,
-    SecretMount, SourceType, format_oci_ref,
+    SecretMount, SignAlgo, SourcePrepOverride, SourceType, format_oci_ref,
 };
 use buildit_distro::{driver_for_family, parse_and_validate_profile};
-use buildit_signer::{sign_and_index_apk_repo, sign_and_index_rpm_repo};
+use buildit_signer::{
+    SignerRunConfig, index_custom_repo, sign_and_index_apk_repo, sign_and_index_rpm_repo,
+};
 use chrono::Utc;
 use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
@@ -270,9 +273,14 @@ async fn overview(State(state): State<AppState>) -> Json<serde_json::Value> {
     };
     let total_env_bytes: u64 = envs.iter().map(|e| e.size_bytes).sum();
     let now = Utc::now();
-    let online_workers = workers.iter().filter(|w| w.is_online_at(now)).count();
+    let stale_after = state.cfg.worker_stale_after_secs;
+    let online_workers = workers
+        .iter()
+        .filter(|w| w.is_online_at(now, stale_after))
+        .count();
 
     Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "total_builds": total_builds,
         "succeeded_builds": succeeded,
         "active_builds": active,
@@ -358,6 +366,7 @@ async fn list_packages(State(state): State<AppState>) -> Json<Vec<serde_json::Va
                 "upstream_repo_url": p.upstream_repo_url,
                 "default_ref": p.default_ref,
                 "owner": p.owner,
+                "source_prep": p.source_prep,
                 "created_at": p.created_at,
                 "allowed_tags": allowed_tags,
                 "build_count": build_count,
@@ -380,6 +389,8 @@ struct CreatePackageReq {
     default_ref: String,
     #[serde(default = "default_owner")]
     owner: String,
+    #[serde(default)]
+    source_prep: BTreeMap<String, SourcePrepOverride>,
 }
 fn default_main() -> String {
     "main".into()
@@ -407,6 +418,9 @@ async fn create_package(
             existing.upstream_repo_url = req.upstream_repo_url;
             existing.default_ref = req.default_ref;
             existing.owner = req.owner;
+            if !req.source_prep.is_empty() {
+                existing.source_prep = req.source_prep;
+            }
             existing.clone()
         } else {
             let r = PackageRecord {
@@ -416,6 +430,7 @@ async fn create_package(
                 upstream_repo_url: req.upstream_repo_url,
                 default_ref: req.default_ref,
                 owner: req.owner,
+                source_prep: req.source_prep,
                 created_at: Utc::now(),
             };
             pkgs.push(r.clone());
@@ -431,6 +446,7 @@ async fn create_package(
                 &rec.upstream_repo_url,
                 &rec.default_ref,
                 &rec.owner,
+                &rec.source_prep,
             )
             .await;
     }
@@ -557,30 +573,67 @@ struct CreateTagReq {
     #[serde(default)]
     parent_tags: Vec<String>,
     #[serde(default)]
+    locked: bool,
+    #[serde(default)]
     description: String,
 }
 
 async fn create_tag(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<CreateTagReq>,
-) -> Json<TagRecord> {
-    let tag = TagRecord {
-        id: Uuid::new_v4(),
-        name: req.name,
-        distro_profile_id: req.distro_profile_id,
-        parent_tags: req.parent_tags,
-        locked: false,
-        description: req.description,
-        is_side_tag: false,
-        base_tag: None,
-        merged_at: None,
-        archived: false,
+) -> Result<(StatusCode, Json<TagRecord>), (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    if req.name.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "tag name is required" })),
+        ));
+    }
+    if !state
+        .profiles
+        .read()
+        .await
+        .iter()
+        .any(|pr| pr.id == req.distro_profile_id)
+    {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("distro profile '{}' not found", req.distro_profile_id) })),
+        ));
+    }
+    let tag = {
+        let mut tags = state.tags.write().await;
+        if let Some(existing) = tags.iter_mut().find(|t| t.name == req.name) {
+            existing.distro_profile_id = req.distro_profile_id;
+            existing.parent_tags = req.parent_tags;
+            existing.locked = req.locked;
+            existing.description = req.description;
+            existing.clone()
+        } else {
+            let t = TagRecord {
+                id: Uuid::new_v4(),
+                name: req.name,
+                distro_profile_id: req.distro_profile_id,
+                parent_tags: req.parent_tags,
+                locked: req.locked,
+                description: req.description,
+                is_side_tag: false,
+                base_tag: None,
+                merged_at: None,
+                archived: false,
+            };
+            tags.push(t.clone());
+            t
+        }
     };
-    state.tags.write().await.push(tag.clone());
     if let Some(db) = &state.db {
         let _ = db.upsert_tag(&tag).await;
     }
-    Json(tag)
+    state
+        .record_audit(&p.subject, "upsert_tag", "tag", &tag.name)
+        .await;
+    Ok((StatusCode::CREATED, Json(tag)))
 }
 
 #[derive(Deserialize)]
@@ -644,11 +697,18 @@ async fn promote_build(
                 .join("repo")
                 .join(&snapshot.distro_profile_id)
                 .join(&dest_tag);
-            let arch = snapshot
+            let Some(arch) = snapshot
                 .arches
                 .first()
                 .map(String::as_str)
-                .unwrap_or("aarch64");
+                .or_else(|| snapshot.artifacts.first().map(|a| a.arch.as_str()))
+                .or_else(|| profile_dto.arches.first().map(String::as_str))
+            else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "cannot determine target architecture for promotion" })),
+                ));
+            };
             match sign_and_index_for_profile(&state, &profile_dto, &paths, &repo_root, arch).await {
                 Ok(res) => {
                     let prefix = format!("repo/{}/{dest_tag}", snapshot.distro_profile_id);
@@ -708,7 +768,7 @@ async fn stage_artifacts_for_signing(
 ) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for a in artifacts {
-        if !(a.filename.ends_with(".rpm") || a.filename.ends_with(".apk")) {
+        if !matches!(a.kind.as_str(), "pkg" | "debug" | "src") {
             continue;
         }
         let key = format!("build-artifacts/{build_id}/{}", a.filename);
@@ -769,6 +829,7 @@ async fn sign_and_index_for_profile(
     repo_root: &StdPath,
     arch: &str,
 ) -> Result<buildit_signer::SignedRepoResult, buildit_signer::SignerError> {
+    let run_cfg = SignerRunConfig::from(&state.cfg.signer);
     match profile_dto.profile.family {
         DistroFamily::Apk => {
             let apk_image = match state
@@ -783,7 +844,8 @@ async fn sign_and_index_for_profile(
                 None => {
                     let registry_prefix = format!("{}/", state.cfg.registry.trim_end_matches('/'));
                     let imgs = state.env_images.read().await;
-                    imgs.iter()
+                    let cached = imgs
+                        .iter()
                         .filter(|i| {
                             i.distro_profile_id == profile_dto.id
                                 && i.arch == arch
@@ -807,13 +869,20 @@ async fn sign_and_index_for_profile(
                                     )
                                 })
                         })
-                        .map(|i| i.oci_ref.clone())
-                        .unwrap_or_else(|| {
-                            format!(
-                                "{}/buildit-env/{}/{}:base-test",
-                                state.cfg.registry, profile_dto.id, arch
-                            )
+                        .map(|i| i.oci_ref.clone());
+                    cached
+                        .or_else(|| profile_dto.profile.buildroot.bootstrap_image.clone())
+                        .or_else(|| {
+                            profile_dto
+                                .profile
+                                .base_image_digest_for(arch)
+                                .map(ToString::to_string)
                         })
+                        .ok_or_else(|| {
+                            buildit_signer::SignerError::SignFailed(
+                                "no APK signer image configured (set signer.apk_image or profile buildroot image)".into(),
+                            )
+                        })?
                 }
             };
             let key_mount = SecretMount {
@@ -838,10 +907,24 @@ async fn sign_and_index_for_profile(
                 files,
                 repo_root,
                 arch,
+                &run_cfg,
             )
             .await
         }
         DistroFamily::Rpm => {
+            let rpm_image = state
+                .cfg
+                .signer
+                .rpm_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    buildit_signer::SignerError::SignFailed(
+                        "signer.rpm_image must be configured in hub YAML to sign RPM repositories"
+                            .into(),
+                    )
+                })?;
             let key_mount = SecretMount {
                 k8s_secret_name: state
                     .cfg
@@ -859,16 +942,48 @@ async fn sign_and_index_for_profile(
             };
             sign_and_index_rpm_repo(
                 state.runtime.as_ref(),
-                &state.cfg.signer.rpm_image,
+                rpm_image,
                 key_mount,
                 files,
                 repo_root,
+                &profile_dto.profile.repo.index_cmd,
+                &run_cfg,
             )
             .await
         }
-        DistroFamily::Custom => Err(buildit_signer::SignerError::SignFailed(
-            "custom distro signing not configured".into(),
-        )),
+        DistroFamily::Custom => {
+            if profile_dto.profile.repo.sign_algo != SignAlgo::None {
+                return Err(buildit_signer::SignerError::SignFailed(
+                    "custom distro signing algorithm is not implemented; set repo.sign_algo: none"
+                        .into(),
+                ));
+            }
+            let indexer_image = profile_dto
+                .profile
+                .buildroot
+                .bootstrap_image
+                .clone()
+                .or_else(|| {
+                    profile_dto
+                        .profile
+                        .base_image_digest_for(arch)
+                        .map(ToString::to_string)
+                })
+                .ok_or_else(|| {
+                    buildit_signer::SignerError::IndexFailed(
+                        "custom distro indexing requires buildroot.bootstrap_image or base_image_digests".into(),
+                    )
+                })?;
+            index_custom_repo(
+                state.runtime.as_ref(),
+                &indexer_image,
+                files,
+                repo_root,
+                &profile_dto.profile.repo.index_cmd,
+                &run_cfg,
+            )
+            .await
+        }
     }
 }
 
@@ -887,21 +1002,62 @@ struct CreateTargetReq {
 
 async fn create_target(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<CreateTargetReq>,
-) -> Json<TargetRecord> {
-    let target = TargetRecord {
-        id: Uuid::new_v4(),
-        name: req.name,
-        distro_profile_id: req.distro_profile_id,
-        build_tag: req.build_tag,
-        dest_tag: req.dest_tag,
-        enabled_arches: req.enabled_arches,
+) -> Result<(StatusCode, Json<TargetRecord>), (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    if req.name.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "target name is required" })),
+        ));
+    }
+    let profile = state
+        .profiles
+        .read()
+        .await
+        .iter()
+        .find(|pr| pr.id == req.distro_profile_id)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("distro profile '{}' not found", req.distro_profile_id) })),
+            )
+        })?;
+    let enabled_arches = if req.enabled_arches.is_empty() {
+        profile.arches
+    } else {
+        req.enabled_arches
     };
-    state.targets.write().await.push(target.clone());
+    let target = {
+        let mut targets = state.targets.write().await;
+        if let Some(existing) = targets.iter_mut().find(|t| t.name == req.name) {
+            existing.distro_profile_id = req.distro_profile_id;
+            existing.build_tag = req.build_tag;
+            existing.dest_tag = req.dest_tag;
+            existing.enabled_arches = enabled_arches;
+            existing.clone()
+        } else {
+            let tg = TargetRecord {
+                id: Uuid::new_v4(),
+                name: req.name,
+                distro_profile_id: req.distro_profile_id,
+                build_tag: req.build_tag,
+                dest_tag: req.dest_tag,
+                enabled_arches,
+            };
+            targets.push(tg.clone());
+            tg
+        }
+    };
     if let Some(db) = &state.db {
         let _ = db.upsert_target(&target).await;
     }
-    Json(target)
+    state
+        .record_audit(&p.subject, "upsert_target", "target", &target.name)
+        .await;
+    Ok((StatusCode::CREATED, Json(target)))
 }
 
 #[derive(Deserialize, Default)]
@@ -945,6 +1101,8 @@ struct SubmitBuildReq {
     is_scratch: bool,
     #[serde(default)]
     compile_cache_mode: CompileCacheMode,
+    #[serde(default)]
+    source_prep: Option<SourcePrepOverride>,
 }
 
 struct EnqueueBuildParams {
@@ -958,6 +1116,7 @@ struct EnqueueBuildParams {
     build_deps: Vec<String>,
     is_scratch: bool,
     compile_cache_mode: CompileCacheMode,
+    source_prep: Option<SourcePrepOverride>,
     actor: String,
 }
 
@@ -976,6 +1135,7 @@ async fn enqueue_build(
         build_deps,
         is_scratch,
         compile_cache_mode,
+        source_prep,
         actor,
     } = params;
 
@@ -1026,13 +1186,23 @@ async fn enqueue_build(
         })?;
 
     let chosen_arches = if arches.is_empty() {
-        vec![
-            target
-                .enabled_arches
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "aarch64".into()),
-        ]
+        let default_arch = target
+            .enabled_arches
+            .first()
+            .or_else(|| profile_dto.arches.first())
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": format!(
+                            "no architectures configured for target '{}' or profile '{}'",
+                            target.name, profile_dto.id
+                        )
+                    })),
+                )
+            })?;
+        vec![default_arch]
     } else {
         arches
     };
@@ -1070,6 +1240,7 @@ async fn enqueue_build(
                     source_ref.clone()
                 },
                 owner: actor.clone(),
+                source_prep: BTreeMap::new(),
                 created_at: Utc::now(),
             };
             let id = new_pkg.id;
@@ -1085,6 +1256,7 @@ async fn enqueue_build(
                         &to_save.upstream_repo_url,
                         &to_save.default_ref,
                         &to_save.owner,
+                        &to_save.source_prep,
                     )
                     .await;
             }
@@ -1145,6 +1317,7 @@ async fn enqueue_build(
         error_message: None,
         created_at: Utc::now(),
         extra_deps: build_deps.clone(),
+        source_prep,
     };
     state.tasks.write().await.push(task.clone());
     if let Some(db) = &state.db {
@@ -1251,6 +1424,7 @@ async fn submit_build(
             build_deps: req.build_deps,
             is_scratch: req.is_scratch,
             compile_cache_mode: req.compile_cache_mode,
+            source_prep: req.source_prep,
             actor: p.subject,
         },
     )
@@ -1330,6 +1504,7 @@ async fn upload_build(
             build_deps: vec![],
             is_scratch,
             compile_cache_mode: CompileCacheMode::Strict,
+            source_prep: None,
             actor: p.subject,
         },
     )
@@ -1416,6 +1591,7 @@ async fn rebuild_build(
             build_deps: deps,
             is_scratch: true,
             compile_cache_mode: CompileCacheMode::Strict,
+            source_prep: None,
             actor: p.subject,
         },
     )
@@ -1514,11 +1690,19 @@ async fn get_build_sbom(
         .find(|b| b.id == id)
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
+    let family = state
+        .profiles
+        .read()
+        .await
+        .iter()
+        .find(|p| p.id == build.distro_profile_id)
+        .map(|p| p.family);
+    let public_base = state.cfg.public_base_url.as_deref();
     let fmt = q.format.as_deref().unwrap_or("spdx");
     let doc = if fmt.eq_ignore_ascii_case("cyclonedx") || fmt.eq_ignore_ascii_case("cdx") {
-        generate_cyclonedx_sbom(&build)
+        generate_cyclonedx_sbom(&build, family)
     } else {
-        generate_spdx_sbom(&build)
+        generate_spdx_sbom(&build, family, public_base)
     };
     Ok(Json(doc))
 }
@@ -1535,7 +1719,10 @@ async fn get_build_provenance(
         .find(|b| b.id == id)
         .cloned()
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(generate_slsa_provenance(&build)))
+    Ok(Json(generate_slsa_provenance(
+        &build,
+        state.cfg.public_base_url.as_deref(),
+    )))
 }
 
 #[derive(Deserialize, Default)]
@@ -1600,6 +1787,7 @@ async fn verify_build_repro(
             build_deps: deps,
             is_scratch: true,
             compile_cache_mode: CompileCacheMode::Strict,
+            source_prep: None,
             actor: p.subject,
         },
     )
@@ -1846,12 +2034,13 @@ async fn list_audit_logs(State(state): State<AppState>) -> Json<Vec<crate::state
 
 async fn list_workers(State(state): State<AppState>) -> Json<Vec<WorkerRecord>> {
     let now = Utc::now();
+    let stale_after = state.cfg.worker_stale_after_secs;
     let mut workers: Vec<WorkerRecord> = state
         .workers
         .read()
         .await
         .iter()
-        .map(|w| w.with_effective_status(now))
+        .map(|w| w.with_effective_status(now, stale_after))
         .collect();
     workers.sort_by(|a, b| {
         let a_online = a.status == "online";
@@ -1981,7 +2170,8 @@ async fn lease_task(
         };
         task.state = "leased".into();
         task.worker_id = Some(worker_id);
-        task.lease_expires_at = Some(now + chrono::Duration::minutes(30));
+        task.lease_expires_at =
+            Some(now + chrono::Duration::seconds(state.cfg.task_lease_secs as i64));
         task.clone()
     };
 
@@ -2044,6 +2234,40 @@ async fn lease_task(
         .map(|s| s.internal_repos.clone())
         .unwrap_or_default();
 
+    let mut effective_source_prep: Option<SourcePrepOverride> = None;
+    if let Some(pkg) = state
+        .packages
+        .read()
+        .await
+        .iter()
+        .find(|p| p.name == build.package_name)
+    {
+        let family_key = pdto.as_ref().map(|p| p.family.as_str());
+        for key in [Some("default"), family_key, Some(build.distro_profile_id.as_str())]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(ov) = pkg.source_prep.get(key) {
+                let entry = effective_source_prep.get_or_insert_with(Default::default);
+                if ov.prep_cmd.is_some() {
+                    entry.prep_cmd = ov.prep_cmd.clone();
+                }
+                if ov.recipe_subdir.is_some() {
+                    entry.recipe_subdir = ov.recipe_subdir.clone();
+                }
+            }
+        }
+    }
+    if let Some(task_ov) = &leased.source_prep {
+        let entry = effective_source_prep.get_or_insert_with(Default::default);
+        if task_ov.prep_cmd.is_some() {
+            entry.prep_cmd = task_ov.prep_cmd.clone();
+        }
+        if task_ov.recipe_subdir.is_some() {
+            entry.recipe_subdir = task_ov.recipe_subdir.clone();
+        }
+    }
+
     let mut workers = state.workers.write().await;
     if let Some(w) = workers.iter_mut().find(|w| w.id == worker_id) {
         w.active_tasks = 1;
@@ -2063,6 +2287,7 @@ async fn lease_task(
         "profile_yaml": profile_yaml,
         "extra_deps": leased.extra_deps,
         "compile_cache_mode": build.compile_cache_mode,
+        "source_prep": effective_source_prep,
     }))
     .into_response()
 }
@@ -2120,16 +2345,16 @@ async fn upload_task_artifact(
     Path(task_id): Path<Uuid>,
     mut multipart: Multipart,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
-    let build_id = state
+    let (build_id, task_arch) = state
         .tasks
         .read()
         .await
         .iter()
         .find(|t| t.id == task_id)
-        .map(|t| t.build_id)
+        .map(|t| (t.build_id, t.arch.clone()))
         .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?;
 
-    let mut arch = "aarch64".to_string();
+    let mut arch = task_arch;
     let mut filename = String::new();
     let mut kind = String::new();
     let mut claimed_sha = None;
@@ -2524,19 +2749,27 @@ async fn complete_task(
             tracing::warn!(build_id = %fb.id, error = %e, "failed to upsert completed build");
         }
         // Persist SPDX SBOM, CycloneDX SBOM, and SLSA v1.0 Provenance attestations.
-        if let Ok(bytes) = serde_json::to_vec_pretty(&generate_spdx_sbom(fb)) {
+        let family = state
+            .profiles
+            .read()
+            .await
+            .iter()
+            .find(|p| p.id == fb.distro_profile_id)
+            .map(|p| p.family);
+        let public_base = state.cfg.public_base_url.as_deref();
+        if let Ok(bytes) = serde_json::to_vec_pretty(&generate_spdx_sbom(fb, family, public_base)) {
             let _ = state
                 .store
                 .put_bytes(&format!("build-artifacts/{build_id}/sbom.spdx.json"), &bytes)
                 .await;
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&generate_cyclonedx_sbom(fb)) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&generate_cyclonedx_sbom(fb, family)) {
             let _ = state
                 .store
                 .put_bytes(&format!("build-artifacts/{build_id}/sbom.cdx.json"), &bytes)
                 .await;
         }
-        if let Ok(bytes) = serde_json::to_vec_pretty(&generate_slsa_provenance(fb)) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&generate_slsa_provenance(fb, public_base)) {
             let _ = state
                 .store
                 .put_bytes(
@@ -2633,6 +2866,8 @@ struct CreateWebhookReq {
     secret: String,
     #[serde(default)]
     status_token: Option<String>,
+    #[serde(default)]
+    api_base_url: Option<String>,
     #[serde(default = "default_true_bool")]
     scratch_on_pr: bool,
 }
@@ -2653,6 +2888,7 @@ async fn create_webhook(
         target_name: req.target_name,
         secret: req.secret,
         status_token: req.status_token,
+        api_base_url: req.api_base_url,
         scratch_on_pr: req.scratch_on_pr,
         enabled: true,
         created_at: Utc::now(),
@@ -2730,6 +2966,7 @@ async fn receive_webhook(
             build_deps: vec![],
             is_scratch: hook.scratch_on_pr,
             compile_cache_mode: CompileCacheMode::Strict,
+            source_prep: None,
             actor: format!("webhook:{provider}"),
         },
     )
@@ -2904,6 +3141,7 @@ async fn sync_mirror(
 
 async fn serve_mirrorlist(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path((distro, tag)): Path<(String, String)>,
 ) -> Response {
     let mirrors = state.mirrors.read().await;
@@ -2913,7 +3151,18 @@ async fn serve_mirrorlist(
         .map(|m| format!("{}/repo/{distro}/{tag}", m.base_url.trim_end_matches('/')))
         .collect();
     if lines.is_empty() {
-        lines.push(format!("http://127.0.0.1:8080/repo/{distro}/{tag}"));
+        let base = if let Some(pub_url) = state.cfg.public_base_url.as_deref() {
+            pub_url.trim_end_matches('/').to_string()
+        } else if let Some(host) = headers.get(http::header::HOST).and_then(|v| v.to_str().ok()) {
+            let scheme = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("http");
+            format!("{scheme}://{host}")
+        } else {
+            state.cfg.internal_repo_base_url.trim_end_matches('/').to_string()
+        };
+        lines.push(format!("{base}/repo/{distro}/{tag}"));
     }
     (
         StatusCode::OK,
@@ -3018,7 +3267,14 @@ async fn create_side_tag(
         .iter()
         .find(|pr| pr.id == base.distro_profile_id)
         .map(|pr| pr.arches.clone())
-        .unwrap_or_else(|| vec!["aarch64".into(), "x86_64".into()]);
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": format!("distro profile '{}' not found", base.distro_profile_id)
+                })),
+            )
+        })?;
     let side_target = TargetRecord {
         id: Uuid::new_v4(),
         name: side_name.clone(),
@@ -3116,7 +3372,14 @@ async fn merge_side_tag(
                 .arches
                 .first()
                 .map(String::as_str)
-                .unwrap_or("aarch64");
+                .or_else(|| to_merge[0].artifacts.first().map(|a| a.arch.as_str()))
+                .or_else(|| profile_dto.arches.first().map(String::as_str))
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "error": "cannot determine target arch for side-tag merge" })),
+                    )
+                })?;
             if let Ok(res) =
                 sign_and_index_for_profile(&state, &profile_dto, &all_paths, &repo_root, arch).await
             {
@@ -3299,6 +3562,7 @@ async fn create_chain(
                     build_deps: node.build_deps.clone(),
                     is_scratch: false,
                     compile_cache_mode: CompileCacheMode::Strict,
+                    source_prep: None,
                     actor: p.subject.clone(),
                 },
             )
@@ -3404,6 +3668,27 @@ fn default_rebuild_suffix() -> String {
     "mass1".into()
 }
 
+fn derive_mass_rebuild_nvr(
+    builds: &[BuildRecord],
+    pkg_name: &str,
+    distro_profile_id: &str,
+    suffix: &str,
+) -> String {
+    if let Some(latest) = builds
+        .iter()
+        .filter(|b| {
+            b.package_name == pkg_name
+                && b.distro_profile_id == distro_profile_id
+                && b.state == BuildState::Succeeded
+        })
+        .max_by_key(|b| b.created_at)
+    {
+        format!("{}.{suffix}", latest.nvr)
+    } else {
+        format!("{pkg_name}-0.0.0-{suffix}")
+    }
+}
+
 async fn create_mass_rebuild(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3443,6 +3728,32 @@ async fn create_mass_rebuild(
         return Err((
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "no packages found for mass rebuild" })),
+        ));
+    }
+
+    // Validate all selected packages have registered upstream source URIs before mutating state.
+    let all_pkgs = state.packages.read().await.clone();
+    let missing_uri: Vec<String> = pkg_names
+        .iter()
+        .filter(|name| {
+            all_pkgs
+                .iter()
+                .find(|x| &x.name == *name)
+                .map(|x| x.upstream_repo_url.trim().is_empty())
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    if !missing_uri.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "packages missing registered upstream_repo_url: {}",
+                    missing_uri.join(", ")
+                ),
+                "missing_packages": missing_uri,
+            })),
         ));
     }
 
@@ -3493,25 +3804,38 @@ async fn create_mass_rebuild(
     }
 
     // Enqueue Wave 0 immediately.
+    let existing_builds = state.builds.read().await.clone();
     if let Some(first_wave) = waves.first_mut() {
         first_wave.state = "running".into();
-        let all_pkgs = state.packages.read().await.clone();
         for pkg_name in &first_wave.packages {
             let pkg_meta = all_pkgs.iter().find(|x| &x.name == pkg_name);
             let source_uri = pkg_meta
                 .map(|x| x.upstream_repo_url.clone())
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| format!("https://git.example.com/org/{pkg_name}.git"));
+                .filter(|u| !u.trim().is_empty())
+                .ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": format!("package '{pkg_name}' has no registered upstream_repo_url")
+                        })),
+                    )
+                })?;
             let source_ref = pkg_meta
                 .map(|x| x.default_ref.clone())
                 .filter(|r| !r.is_empty())
                 .unwrap_or_else(|| "main".into());
+            let nvr = derive_mass_rebuild_nvr(
+                &existing_builds,
+                pkg_name,
+                &target.distro_profile_id,
+                &req.nvr_suffix,
+            );
             let rec = enqueue_build(
                 state.clone(),
                 EnqueueBuildParams {
                     target_name: effective_target.clone(),
                     package_name: pkg_name.clone(),
-                    nvr: format!("{pkg_name}-0.1.0-{}", req.nvr_suffix),
+                    nvr,
                     source_type: SourceType::Rebuild,
                     source_uri,
                     source_ref,
@@ -3519,6 +3843,7 @@ async fn create_mass_rebuild(
                     build_deps: vec![],
                     is_scratch: true,
                     compile_cache_mode: CompileCacheMode::Strict,
+                    source_prep: None,
                     actor: p.subject.clone(),
                 },
             )
@@ -3612,15 +3937,22 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                         build.error_summary.as_deref().unwrap_or("see logs")
                     )
                 };
+                let base_url = state
+                    .cfg
+                    .public_base_url
+                    .as_deref()
+                    .unwrap_or(&state.cfg.internal_repo_base_url)
+                    .trim_end_matches('/');
                 if let Some(req) = build_commit_status_request(
                     &hook.provider,
                     &hook.repo_url,
+                    hook.api_base_url.as_deref(),
                     commit_sha,
                     tok,
                     succeeded,
                     &context,
                     &desc,
-                    &format!("http://127.0.0.1:8080/builds/{build_id}"),
+                    &format!("{base_url}/builds/{build_id}"),
                 ) {
                     let proxy = state.cfg.proxy.clone();
                     tokio::spawn(async move {
@@ -3664,6 +3996,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                 build_deps: node.build_deps,
                 is_scratch: false,
                 compile_cache_mode: CompileCacheMode::Strict,
+                source_prep: None,
                 actor,
             },
         )
@@ -3750,23 +4083,43 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
 
     for (mr_id, wave_idx, target_name, pkgs, actor) in next_wave_jobs {
         let all_pkgs = state.packages.read().await.clone();
+        let all_builds = state.builds.read().await.clone();
+        let distro_id = state
+            .targets
+            .read()
+            .await
+            .iter()
+            .find(|t| t.name == target_name)
+            .map(|t| t.distro_profile_id.clone())
+            .unwrap_or_default();
         let mut new_ids = Vec::new();
+        let mut skipped_missing = 0usize;
         for pkg_name in pkgs {
             let pkg_meta = all_pkgs.iter().find(|x| x.name == pkg_name);
-            let source_uri = pkg_meta
+            let Some(source_uri) = pkg_meta
                 .map(|x| x.upstream_repo_url.clone())
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| format!("https://git.example.com/org/{pkg_name}.git"));
+                .filter(|u| !u.trim().is_empty())
+            else {
+                tracing::warn!(
+                    mass_rebuild_id = %mr_id,
+                    package = %pkg_name,
+                    "skipping mass rebuild package with no registered upstream_repo_url"
+                );
+                skipped_missing += 1;
+                continue;
+            };
             let source_ref = pkg_meta
                 .map(|x| x.default_ref.clone())
                 .filter(|r| !r.is_empty())
                 .unwrap_or_else(|| "main".into());
+            let suffix = format!("mass-w{wave_idx}");
+            let nvr = derive_mass_rebuild_nvr(&all_builds, &pkg_name, &distro_id, &suffix);
             if let Ok(rec) = enqueue_build(
                 state.clone(),
                 EnqueueBuildParams {
                     target_name: target_name.clone(),
                     package_name: pkg_name.clone(),
-                    nvr: format!("{pkg_name}-0.1.0-mass-w{wave_idx}"),
+                    nvr,
                     source_type: SourceType::Rebuild,
                     source_uri,
                     source_ref,
@@ -3774,6 +4127,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                     build_deps: vec![],
                     is_scratch: true,
                     compile_cache_mode: CompileCacheMode::Strict,
+                    source_prep: None,
                     actor: actor.clone(),
                 },
             )
@@ -3784,6 +4138,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
         }
         let mut mrs = state.mass_rebuilds.write().await;
         if let Some(m) = mrs.iter_mut().find(|m| m.id == mr_id) {
+            m.failed_packages += skipped_missing;
             m.waves[wave_idx].build_ids = new_ids;
         }
     }
@@ -4068,12 +4423,16 @@ mod tests {
                     ..Default::default()
                 },
                 runtime: buildit_core::RuntimeConfig::default(),
-                internal_repo_base_url: "http://host.docker.internal:8080".into(),
+                internal_repo_base_url: "http://hub.internal.example:8080".into(),
+                public_base_url: Some("https://buildit.example.com".into()),
                 auth_required,
                 real_workers: true,
                 s3: None,
                 oidc: None,
                 sso_user_header: None,
+                sso_groups_header: "x-forwarded-groups".into(),
+                task_lease_secs: 1800,
+                worker_stale_after_secs: 120,
                 proxy: buildit_core::ProxyConfig::default(),
             },
             "bi_test_admin".into(),
@@ -4084,6 +4443,57 @@ mod tests {
     #[test]
     fn router_builds_without_route_syntax_panics() {
         let _router = build_router(test_state(false));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_starts_clean_without_hardcoded_seed_data() {
+        let state = test_state(false);
+        assert!(state.tags.read().await.is_empty());
+        assert!(state.targets.read().await.is_empty());
+        assert!(state.packages.read().await.is_empty());
+        assert!(state.tag_packages.read().await.is_empty());
+        assert!(!state.profiles.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mass_rebuild_rejects_packages_missing_upstream_repo_url() {
+        let state = test_state(false);
+        state.tags.write().await.push(TagRecord {
+            id: Uuid::new_v4(),
+            name: "demo-build".into(),
+            distro_profile_id: "fedora-44".into(),
+            parent_tags: vec![],
+            locked: false,
+            description: String::new(),
+            is_side_tag: false,
+            base_tag: None,
+            merged_at: None,
+            archived: false,
+        });
+        state.targets.write().await.push(TargetRecord {
+            id: Uuid::new_v4(),
+            name: "demo-target".into(),
+            distro_profile_id: "fedora-44".into(),
+            build_tag: "demo-build".into(),
+            dest_tag: "demo-build".into(),
+            enabled_arches: vec!["x86_64".into()],
+        });
+
+        let err = create_mass_rebuild(
+            State(state),
+            HeaderMap::new(),
+            Json(CreateMassRebuildReq {
+                name: "test-mass".into(),
+                target_name: "demo-target".into(),
+                packages: vec!["unregistered-pkg".into()],
+                wave_size: 2,
+                use_side_tag: false,
+                nvr_suffix: "mass1".into(),
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
@@ -4135,18 +4545,18 @@ mod tests {
         });
         state.builds.write().await.push(BuildRecord {
             id: build_id,
-            target_name: "f44-release".into(),
+            target_name: "demo-release".into(),
             distro_profile_id: "fedora-44".into(),
             package_id: None,
-            package_name: "samplepkg".into(),
-            nvr: "samplepkg-0.1.0-1.fc44".into(),
+            package_name: "sample-pkg".into(),
+            nvr: "sample-pkg-0.1.0-1.fc44".into(),
             is_scratch: false,
             source_type: SourceType::Git,
-            source_uri: "https://git.example.com/org/samplepkg".into(),
+            source_uri: "https://git.example.com/org/sample-pkg.git".into(),
             source_ref: "main".into(),
             source_commit: None,
             arches: vec!["x86_64".into()],
-            tags: vec!["f44-candidate".into()],
+            tags: vec!["demo-candidate".into()],
             state: BuildState::Succeeded,
             env_key: Some("br-key-1".into()),
             env_cache_hit: Some(false),
@@ -4168,7 +4578,7 @@ mod tests {
                 base_repo_snapshot_id: "base-snap-1".into(),
                 repo_snapshot_id: "snap-1".into(),
                 internal_repos: vec![],
-                source_uri: "https://git.example.com/org/samplepkg".into(),
+                source_uri: "https://git.example.com/org/sample-pkg.git".into(),
                 source_ref: "main".into(),
                 source_commit: None,
                 source_sha256: None,
@@ -4201,7 +4611,7 @@ mod tests {
         )
         .await;
         assert_eq!(resp["count"], 1);
-        assert_eq!(resp["impacted_builds"][0]["nvr"], "samplepkg-0.1.0-1.fc44");
+        assert_eq!(resp["impacted_builds"][0]["nvr"], "sample-pkg-0.1.0-1.fc44");
 
         let Json(wrong_distro) = list_impacted_builds(
             State(state.clone()),

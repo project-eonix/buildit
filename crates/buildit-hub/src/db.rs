@@ -2,10 +2,12 @@
 //! `0002_packages.sql`, and `0003_p1_p2.sql`.
 //! Activated when `BUILDIT_DATABASE_URL` is configured.
 
+use std::collections::BTreeMap;
+
 use buildit_core::{
     BuildManifest, BuildState, BuildrootMode, CompileCacheMode, DistroProfile, EnvImageRecord,
     EnvLayerKind, ExternalRepoDigest, InstalledPackage, InternalRepoDef, LogEntry,
-    RepoSnapshotRecord, SourceType,
+    RepoSnapshotRecord, SourcePrepOverride, SourceType,
 };
 use buildit_distro::parse_and_validate_profile;
 use chrono::{DateTime, Utc};
@@ -32,6 +34,8 @@ const MIGRATION_0004: &str =
     include_str!("../../../migrations/0004_repo_snapshots_and_inventory.sql");
 const MIGRATION_0005: &str =
     include_str!("../../../migrations/0005_build_logs_and_worker_cleanup.sql");
+const MIGRATION_0006: &str =
+    include_str!("../../../migrations/0006_generic_source_prep_and_webhooks.sql");
 
 #[derive(Clone)]
 pub struct Db {
@@ -57,6 +61,7 @@ impl Db {
             ("0003_p1_p2.sql", MIGRATION_0003),
             ("0004_repo_snapshots_and_inventory.sql", MIGRATION_0004),
             ("0005_build_logs_and_worker_cleanup.sql", MIGRATION_0005),
+            ("0006_generic_source_prep_and_webhooks.sql", MIGRATION_0006),
         ] {
             if let Err(e) = sqlx::raw_sql(sql).execute(&self.pool).await {
                 warn!(migration = name, error = %e, "migration execution returned error");
@@ -318,6 +323,7 @@ impl Db {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn upsert_package(
         &self,
         id: Uuid,
@@ -326,16 +332,21 @@ impl Db {
         upstream_repo_url: &str,
         default_ref: &str,
         owner: &str,
+        source_prep: &BTreeMap<String, SourcePrepOverride>,
     ) -> Result<(), sqlx::Error> {
+        let source_prep_json = serde_json::to_value(source_prep).unwrap_or_else(|_| serde_json::json!({}));
         sqlx::query(
             r#"
-            INSERT INTO packages (id, name, description, upstream_repo_url, default_ref, owner)
-            VALUES ($1, $2, $3, $4, $5, $6)
+            INSERT INTO packages (
+                id, name, description, upstream_repo_url, default_ref, owner, source_prep_json
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
             ON CONFLICT (name) DO UPDATE SET
                 description = EXCLUDED.description,
                 upstream_repo_url = EXCLUDED.upstream_repo_url,
                 default_ref = EXCLUDED.default_ref,
-                owner = EXCLUDED.owner
+                owner = EXCLUDED.owner,
+                source_prep_json = EXCLUDED.source_prep_json
             "#,
         )
         .bind(id)
@@ -344,6 +355,7 @@ impl Db {
         .bind(upstream_repo_url)
         .bind(default_ref)
         .bind(owner)
+        .bind(source_prep_json)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -624,18 +636,20 @@ impl Db {
     }
 
     pub async fn upsert_task(&self, t: &BuildTaskRecord) -> Result<(), sqlx::Error> {
+        let payload_json = serde_json::json!({ "source_prep": t.source_prep });
         sqlx::query(
             r#"
             INSERT INTO tasks (
                 id, build_id, kind, arch, state, assigned_worker_id,
-                lease_expires_at, error_message, extra_deps, created_at, updated_at
+                lease_expires_at, error_message, extra_deps, payload_json, created_at, updated_at
             )
-            VALUES ($1, $2, 'build', $3, $4, $5, $6, $7, $8, $9, now())
+            VALUES ($1, $2, 'build', $3, $4, $5, $6, $7, $8, $9, $10, now())
             ON CONFLICT (id) DO UPDATE SET
                 state = EXCLUDED.state,
                 assigned_worker_id = EXCLUDED.assigned_worker_id,
                 lease_expires_at = EXCLUDED.lease_expires_at,
                 error_message = EXCLUDED.error_message,
+                payload_json = EXCLUDED.payload_json,
                 updated_at = now()
             "#,
         )
@@ -647,6 +661,7 @@ impl Db {
         .bind(t.lease_expires_at)
         .bind(&t.error_message)
         .bind(&t.extra_deps)
+        .bind(payload_json)
         .bind(t.created_at)
         .execute(&self.pool)
         .await?;
@@ -665,12 +680,13 @@ impl Db {
         sqlx::query(
             r#"
             INSERT INTO webhooks (
-                id, name, provider, repo_url, branch_pattern, target_id, target_name,
+                id, name, provider, repo_url, api_base_url, branch_pattern, target_id, target_name,
                 secret_hash, secret_plain, status_token, scratch_on_pr, enabled, created_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
             ON CONFLICT (id) DO UPDATE SET
                 name = EXCLUDED.name,
+                api_base_url = EXCLUDED.api_base_url,
                 branch_pattern = EXCLUDED.branch_pattern,
                 status_token = EXCLUDED.status_token,
                 scratch_on_pr = EXCLUDED.scratch_on_pr,
@@ -681,6 +697,7 @@ impl Db {
         .bind(&w.name)
         .bind(&w.provider)
         .bind(&w.repo_url)
+        .bind(&w.api_base_url)
         .bind(&w.branch_pattern)
         .bind(target_id)
         .bind(&w.target_name)
@@ -776,20 +793,25 @@ impl Db {
 
     pub async fn load_packages(&self) -> Result<Vec<PackageRecord>, sqlx::Error> {
         let rows = sqlx::query(
-            "SELECT id, name, description, upstream_repo_url, default_ref, owner, created_at FROM packages ORDER BY name ASC",
+            "SELECT id, name, description, upstream_repo_url, default_ref, owner, source_prep_json, created_at FROM packages ORDER BY name ASC",
         )
         .fetch_all(&self.pool)
         .await?;
         Ok(rows
             .into_iter()
-            .map(|r| PackageRecord {
-                id: r.get("id"),
-                name: r.get("name"),
-                description: r.get("description"),
-                upstream_repo_url: r.get("upstream_repo_url"),
-                default_ref: r.get("default_ref"),
-                owner: r.get("owner"),
-                created_at: r.get("created_at"),
+            .map(|r| {
+                let sp_val: serde_json::Value = r.get("source_prep_json");
+                let source_prep = serde_json::from_value(sp_val).unwrap_or_default();
+                PackageRecord {
+                    id: r.get("id"),
+                    name: r.get("name"),
+                    description: r.get("description"),
+                    upstream_repo_url: r.get("upstream_repo_url"),
+                    default_ref: r.get("default_ref"),
+                    owner: r.get("owner"),
+                    source_prep,
+                    created_at: r.get("created_at"),
+                }
             })
             .collect())
     }
@@ -937,7 +959,7 @@ impl Db {
         let rows = sqlx::query(
             r#"
             SELECT id, build_id, arch, state, assigned_worker_id, lease_expires_at,
-                   error_message, extra_deps, created_at
+                   error_message, extra_deps, payload_json, created_at
             FROM tasks
             ORDER BY created_at ASC
             "#,
@@ -946,16 +968,24 @@ impl Db {
         .await?;
         Ok(rows
             .into_iter()
-            .map(|r| BuildTaskRecord {
-                id: r.get("id"),
-                build_id: r.get("build_id"),
-                arch: r.get("arch"),
-                state: r.get("state"),
-                worker_id: r.get("assigned_worker_id"),
-                lease_expires_at: r.get("lease_expires_at"),
-                error_message: r.get("error_message"),
-                created_at: r.get("created_at"),
-                extra_deps: r.get("extra_deps"),
+            .map(|r| {
+                let payload: serde_json::Value = r.get("payload_json");
+                let source_prep = payload
+                    .get("source_prep")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok());
+                BuildTaskRecord {
+                    id: r.get("id"),
+                    build_id: r.get("build_id"),
+                    arch: r.get("arch"),
+                    state: r.get("state"),
+                    worker_id: r.get("assigned_worker_id"),
+                    lease_expires_at: r.get("lease_expires_at"),
+                    error_message: r.get("error_message"),
+                    created_at: r.get("created_at"),
+                    extra_deps: r.get("extra_deps"),
+                    source_prep,
+                }
             })
             .collect())
     }
@@ -984,7 +1014,7 @@ impl Db {
     pub async fn load_webhooks(&self) -> Result<Vec<WebhookRecord>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
-            SELECT w.id, w.name, w.provider, w.repo_url, w.branch_pattern,
+            SELECT w.id, w.name, w.provider, w.repo_url, w.api_base_url, w.branch_pattern,
                    COALESCE(NULLIF(w.target_name, ''), tg.name) AS target_name,
                    w.secret_plain, w.status_token, w.scratch_on_pr, w.enabled, w.created_at
             FROM webhooks w
@@ -1001,6 +1031,7 @@ impl Db {
                 name: r.get("name"),
                 provider: r.get("provider"),
                 repo_url: r.get("repo_url"),
+                api_base_url: r.get("api_base_url"),
                 branch_pattern: r.get("branch_pattern"),
                 target_name: r.get("target_name"),
                 secret: r.get("secret_plain"),
@@ -1296,22 +1327,25 @@ mod tests {
                 ..Default::default()
             },
             runtime: buildit_core::RuntimeConfig::default(),
-            internal_repo_base_url: "http://host.docker.internal:8080".into(),
+            public_base_url: None,
+            internal_repo_base_url: "http://127.0.0.1:8080".into(),
+            task_lease_secs: 1800,
+            worker_stale_after_secs: 90,
             auth_required: false,
             real_workers: true,
             s3: None,
             oidc: None,
             sso_user_header: None,
+            sso_groups_header: "x-remote-groups".into(),
             proxy: buildit_core::ProxyConfig::default(),
         };
         let state = AppState::bootstrap(PathBuf::from("../../profiles"), cfg, "bi_test".into(), Some(db.clone()));
+        assert!(state.tags.read().await.is_empty());
+        assert!(state.targets.read().await.is_empty());
+        assert!(state.packages.read().await.is_empty());
         state.hydrate_from_db().await;
 
-        let tags = db.load_tags().await.unwrap();
-        assert!(tags.iter().any(|t| t.name == "f44-stable"));
-        let targets = db.load_targets().await.unwrap();
-        assert!(targets.iter().any(|t| t.name == "f44-release"));
-        let pkgs = db.load_packages().await.unwrap();
-        assert!(pkgs.iter().any(|p| p.name == "samplepkg"));
+        let profiles = db.load_profiles().await.unwrap();
+        assert!(!profiles.is_empty());
     }
 }

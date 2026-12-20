@@ -24,6 +24,10 @@ pub struct ContainerStep {
     pub command: Vec<String>,
     pub workdir: String,
     pub user: Option<String>,
+    /// Optional numeric UID hint for runtimes that require numeric `runAsUser`
+    /// (such as Kubernetes `securityContext`).
+    #[serde(default)]
+    pub user_uid: Option<u32>,
     pub env: BTreeMap<String, String>,
     /// Stage 2 builds MUST keep this false (`--network=none`).
     pub network_enabled: bool,

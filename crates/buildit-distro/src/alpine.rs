@@ -6,9 +6,12 @@ use buildit_core::{
     RenderedCommand, RepoIndexRequest, SignAlgo, SignRequest, normalize_deps,
 };
 
-pub struct AlpineDriver;
+pub struct ApkDriver;
 
-impl AlpineDriver {
+/// Backwards-compatible alias for `ApkDriver`.
+pub type AlpineDriver = ApkDriver;
+
+impl ApkDriver {
     fn render_repositories(repos: &[(String, String)]) -> String {
         repos
             .iter()
@@ -16,18 +19,41 @@ impl AlpineDriver {
             .collect::<String>()
     }
 
+    fn key_filename_from_url(url: &str) -> String {
+        let raw = url
+            .split('?')
+            .next()
+            .unwrap_or(url)
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        let clean: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .collect();
+        if clean.is_empty() {
+            "buildit-internal.rsa.pub".into()
+        } else if clean.ends_with(".rsa.pub") {
+            clean
+        } else if let Some(stem) = clean.strip_suffix(".pub") {
+            format!("{stem}.rsa.pub")
+        } else {
+            format!("{clean}.rsa.pub")
+        }
+    }
+
     fn shell_escape(s: &str) -> String {
         format!("'{}'", s.replace('\'', "'\"'\"'"))
     }
 }
 
-impl DistroDriver for AlpineDriver {
+impl DistroDriver for ApkDriver {
     fn family(&self) -> DistroFamily {
         DistroFamily::Apk
     }
 
     fn driver_version(&self) -> &'static str {
-        "alpine-apk-1"
+        "apk-1"
     }
 
     fn prepare_source_plan(&self, ctx: &BuildContext, profile: &DistroProfile) -> ContainerStep {
@@ -40,6 +66,7 @@ impl DistroDriver for AlpineDriver {
             command: vec!["sh".into(), "-c".into(), cmd],
             workdir: "/workspace/src".into(),
             user: Some("65534:65534".into()),
+            user_uid: Some(65534),
             env: BTreeMap::new(),
             network_enabled: false,
         }
@@ -59,6 +86,7 @@ impl DistroDriver for AlpineDriver {
         let repos_text = Self::render_repositories(&spec.repos).replace('\n', "\\n");
         let pkgs = spec.sorted_base_packages.join(" ");
         let build_user = &profile.build.user;
+        let build_uid = profile.buildroot.build_uid;
 
         match spec.buildroot_mode {
             BuildrootMode::RepoScratch => {
@@ -73,7 +101,7 @@ RUN mkdir -p /rootfs/etc/apk/keys \
     && cp -a /etc/apk/keys/* /rootfs/etc/apk/keys/ 2>/dev/null || true \
     && printf '{repos_escaped}' > /rootfs/etc/apk/repositories \
     && apk --root /rootfs --initdb --no-cache --repositories-file /rootfs/etc/apk/repositories add {pkgs} \
-    && (chroot /rootfs id -u {build_user} >/dev/null 2>&1 || chroot /rootfs adduser -D -u 1000 -G abuild {build_user}) \
+    && (chroot /rootfs id -u {build_user} >/dev/null 2>&1 || chroot /rootfs adduser -D -u {build_uid} -G abuild {build_user}) \
     && mkdir -p /rootfs/home/{build_user}/.abuild /rootfs/var/cache/distfiles \
     && chroot /rootfs chown -R {build_user}:abuild /home/{build_user} /var/cache/distfiles
 
@@ -91,6 +119,7 @@ LABEL org.buildit.layer="base" \
                     repos_escaped = repos_text,
                     pkgs = pkgs,
                     build_user = build_user,
+                    build_uid = build_uid,
                     snap = spec.repo_snapshot_id,
                 ))
             }
@@ -103,7 +132,7 @@ LABEL org.buildit.layer="base" \
 FROM {base_digest}
 RUN printf '{repos_escaped}' > /etc/apk/repositories \
     && apk add --no-cache {pkgs} \
-    && (id -u {build_user} >/dev/null 2>&1 || adduser -D -u 1000 -G abuild {build_user}) \
+    && (id -u {build_user} >/dev/null 2>&1 || adduser -D -u {build_uid} -G abuild {build_user}) \
     && mkdir -p /home/{build_user}/.abuild /var/cache/distfiles \
     && chown -R {build_user}:abuild /home/{build_user} /var/cache/distfiles
 ENV LC_ALL=C.UTF-8 HOME=/home/{build_user}
@@ -118,6 +147,7 @@ LABEL org.buildit.layer="base" \
                     repos_escaped = repos_text,
                     pkgs = pkgs,
                     build_user = build_user,
+                    build_uid = build_uid,
                     snap = spec.repo_snapshot_id,
                 ))
             }
@@ -144,8 +174,9 @@ LABEL org.buildit.layer="base" \
                 .iter()
                 .find_map(|r| r.public_key_url.as_deref())
                 .map(|pk| {
+                    let key_name = Self::key_filename_from_url(pk);
                     format!(
-                        "mkdir -p /etc/apk/keys && (wget -q -O /etc/apk/keys/buildit-dev.rsa.pub {} || true) && ",
+                        "mkdir -p /etc/apk/keys && (wget -q -O /etc/apk/keys/{key_name} {} || true) && ",
                         Self::shell_escape(pk)
                     )
                 })
@@ -202,6 +233,7 @@ LABEL org.buildit.layer="base" \
             command: vec!["sh".into(), "-c".into(), cmd],
             workdir: "/workspace/src".into(),
             user: Some(profile.build.user.clone()),
+            user_uid: Some(profile.buildroot.build_uid),
             env,
             network_enabled: false,
         }
@@ -298,14 +330,15 @@ LABEL org.buildit.layer="base" \
         })
     }
 
-    fn index_command(&self, req: &RepoIndexRequest, _profile: &DistroProfile) -> RenderedCommand {
+    fn index_command(&self, req: &RepoIndexRequest, profile: &DistroProfile) -> RenderedCommand {
         RenderedCommand {
             program: "sh".into(),
             args: vec![
                 "-c".into(),
                 format!(
-                    "cd {} && apk index -o APKINDEX.tar.gz *.apk",
-                    Self::shell_escape(&req.repo_dir.to_string_lossy())
+                    "cd {} && {}",
+                    Self::shell_escape(&req.repo_dir.to_string_lossy()),
+                    profile.repo.index_cmd
                 ),
             ],
             env: BTreeMap::new(),

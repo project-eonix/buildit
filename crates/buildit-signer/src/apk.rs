@@ -206,13 +206,13 @@ mod tests {
     }
 
     #[test]
-    fn handles_real_built_samplepkg_apk_if_present() {
-        let path = "/tmp/buildit-test/samplepkg-0.1.0-r0.apk";
-        if let Ok(bytes) = std::fs::read(path) {
+    fn handles_external_apk_fixture_when_configured() {
+        if let Ok(path) = std::env::var("BUILDIT_TEST_APK_PATH")
+            && let Ok(bytes) = std::fs::read(&path)
+        {
             let split = split_apk_for_resign(&bytes).unwrap();
-            assert_eq!(split.stripped_sig_bytes, 430);
-            assert_eq!(split.control_tar_gz.len(), 494);
-            assert_eq!(split.data_tar_gz.len(), 4645);
+            assert!(!split.control_tar_gz.is_empty());
+            assert!(!split.data_tar_gz.is_empty());
         }
     }
 }

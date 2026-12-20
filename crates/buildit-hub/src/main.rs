@@ -13,7 +13,7 @@ mod webhook;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use buildit_core::HubFileConfig;
 use clap::Parser;
 use tower_http::cors::{Any, CorsLayer};
@@ -21,6 +21,7 @@ use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
 
 use crate::api::build_router;
 use crate::auth::OidcConfig;
@@ -50,7 +51,7 @@ async fn main() -> Result<()> {
             HubFileConfig::load_yaml(&path)?
         }
         None => {
-            warn!("no --config / BUILDIT_CONFIG provided; using default local Docker hub configuration");
+            warn!("no --config / BUILDIT_CONFIG provided; using default local hub configuration");
             HubFileConfig::default()
         }
     };
@@ -59,17 +60,42 @@ async fn main() -> Result<()> {
         info!(otel_endpoint = %ep, "OpenTelemetry trace correlation enabled");
     }
 
-    // Sensitive credentials come exclusively from environment variables.
-    let admin_token = std::env::var("BUILDIT_ADMIN_TOKEN")
+    // Sensitive credentials come exclusively from environment variables (never hardcoded defaults).
+    let admin_token = match std::env::var("BUILDIT_ADMIN_TOKEN")
         .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "bi_dev_admin_token".into());
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(tok) => tok,
+        None => {
+            if file_cfg.auth_required
+                && file_cfg.oidc.is_none()
+                && file_cfg.sso_user_header.is_none()
+            {
+                bail!(
+                    "BUILDIT_ADMIN_TOKEN must be set when auth_required is true and no OIDC/SSO provider is configured"
+                );
+            }
+            let ephemeral = format!("bi_ephemeral_{}", Uuid::new_v4().simple());
+            warn!(
+                "BUILDIT_ADMIN_TOKEN is not set; generated an ephemeral admin token for this process"
+            );
+            ephemeral
+        }
+    };
+
     let bind_port = file_cfg.bind.rsplit(':').next().unwrap_or("8080");
+    let public_base_url = file_cfg
+        .public_base_url
+        .clone()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
     let internal_repo_base_url = file_cfg
         .internal_repo_base_url
         .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("http://host.docker.internal:{bind_port}"));
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| public_base_url.clone())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{bind_port}"));
     let repo_probe_interval_secs = file_cfg.repo_probe_interval_secs;
 
     let db = if let Ok(url) = std::env::var("BUILDIT_DATABASE_URL")
@@ -86,28 +112,34 @@ async fn main() -> Result<()> {
         None
     };
 
-    let s3 = file_cfg.s3.as_ref().map(|s3_cfg| {
+    let s3 = if let Some(s3_cfg) = file_cfg.s3.as_ref() {
         let access_key = std::env::var("BUILDIT_S3_ACCESS_KEY")
             .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "buildit".into());
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("BUILDIT_S3_ACCESS_KEY must be set when s3 storage is configured")
+            })?;
         let secret_key = std::env::var("BUILDIT_S3_SECRET_KEY")
             .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "buildit_dev_secret".into());
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("BUILDIT_S3_SECRET_KEY must be set when s3 storage is configured")
+            })?;
         info!(
             endpoint = %s3_cfg.endpoint,
             bucket = %s3_cfg.bucket,
             "configured S3/MinIO artifact store"
         );
-        S3StoreSettings {
+        Some(S3StoreSettings {
             endpoint: s3_cfg.endpoint.clone(),
             bucket: s3_cfg.bucket.clone(),
             region: s3_cfg.region.clone(),
             access_key,
             secret_key,
-        }
-    });
+        })
+    } else {
+        None
+    };
 
     let oidc = file_cfg.oidc.as_ref().map(|oidc_cfg| {
         let hs256_secret = std::env::var("BUILDIT_OIDC_HS256_SECRET")
@@ -140,12 +172,16 @@ async fn main() -> Result<()> {
         data_dir: file_cfg.data_dir.clone(),
         signer: file_cfg.signer.clone(),
         runtime: file_cfg.runtime.clone(),
+        public_base_url,
         internal_repo_base_url,
+        task_lease_secs: file_cfg.task_lease_secs,
+        worker_stale_after_secs: file_cfg.worker_stale_after_secs,
         auth_required: file_cfg.auth_required,
         real_workers: file_cfg.real_workers,
         s3,
         oidc,
         sso_user_header: file_cfg.sso_user_header.clone(),
+        sso_groups_header: file_cfg.sso_groups_header.clone(),
         proxy: file_cfg.proxy.clone(),
     };
     let state = AppState::bootstrap(file_cfg.profiles_dir.clone(), cfg, admin_token, db);
@@ -153,7 +189,7 @@ async fn main() -> Result<()> {
     state.hydrate_from_db().await;
     repo_snapshot::spawn_repo_snapshot_prober(state.clone(), repo_probe_interval_secs);
 
-    let web_dist = PathBuf::from("web/dist");
+    let web_dist = file_cfg.web_dist_dir.clone();
     let mut app = build_router(state)
         .layer(
             CorsLayer::new()
