@@ -639,6 +639,7 @@ impl Db {
         let payload_json = serde_json::json!({
             "source_prep": t.source_prep,
             "pinned_env": t.pinned_env,
+            "skip_prep": t.skip_prep,
         });
         sqlx::query(
             r#"
@@ -981,6 +982,10 @@ impl Db {
                     .get("pinned_env")
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok());
+                let skip_prep = payload
+                    .get("skip_prep")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 BuildTaskRecord {
                     id: r.get("id"),
                     build_id: r.get("build_id"),
@@ -993,6 +998,7 @@ impl Db {
                     extra_deps: r.get("extra_deps"),
                     source_prep,
                     pinned_env,
+                    skip_prep,
                 }
             })
             .collect())

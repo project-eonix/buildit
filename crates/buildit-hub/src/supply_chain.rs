@@ -406,6 +406,7 @@ mod tests {
                 source_ref: "v0.1.0".into(),
                 source_commit: Some("6c312cf".into()),
                 source_sha256: Some("cafebabe".into()),
+                source_date_epoch: None,
                 resolved_build_deps: vec!["go".into(), "make".into()],
                 base_installed_packages: vec![],
                 installed_packages: vec![

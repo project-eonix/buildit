@@ -135,6 +135,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/workers/{id}/heartbeat", post(worker_heartbeat))
         .route("/api/v1/workers/{id}/lease", post(lease_task))
         .route("/api/v1/tasks/{id}/logs", post(push_task_log))
+        .route("/api/v1/tasks/{id}/source", get(download_task_source))
         .route("/api/v1/tasks/{id}/artifacts", post(upload_task_artifact))
         .route("/api/v1/tasks/{id}/complete", post(complete_task))
         .route("/api/v1/tasks/{id}/fail", post(fail_task))
@@ -1184,6 +1185,7 @@ struct EnqueueBuildParams {
     compile_cache_mode: CompileCacheMode,
     source_prep: Option<SourcePrepOverride>,
     pinned_env: Option<PinnedEnvSnapshot>,
+    skip_prep: bool,
     actor: String,
 }
 
@@ -1204,6 +1206,7 @@ async fn enqueue_build(
         compile_cache_mode,
         source_prep,
         pinned_env,
+        skip_prep,
         actor,
     } = params;
 
@@ -1387,6 +1390,7 @@ async fn enqueue_build(
         extra_deps: build_deps.clone(),
         source_prep,
         pinned_env,
+        skip_prep,
     };
     state.tasks.write().await.push(task.clone());
     if let Some(db) = &state.db {
@@ -1453,6 +1457,7 @@ async fn enqueue_build(
             source_ref,
             source_commit: None,
             source_sha256: None,
+            source_date_epoch: None,
             resolved_build_deps: env_spec.sorted_build_deps,
             base_installed_packages: Vec::new(),
             installed_packages: Vec::new(),
@@ -1495,6 +1500,7 @@ async fn submit_build(
             compile_cache_mode: req.compile_cache_mode,
             source_prep: req.source_prep,
             pinned_env: None,
+            skip_prep: false,
             actor: p.subject,
         },
     )
@@ -1576,6 +1582,7 @@ async fn upload_build(
             compile_cache_mode: CompileCacheMode::Strict,
             source_prep: None,
             pinned_env: None,
+            skip_prep: false,
             actor: p.subject,
         },
     )
@@ -1664,6 +1671,7 @@ async fn rebuild_build(
             compile_cache_mode: CompileCacheMode::Strict,
             source_prep: None,
             pinned_env: None,
+            skip_prep: false,
             actor: p.subject,
         },
     )
@@ -1851,7 +1859,26 @@ async fn verify_build_repro(
         base_repo_snapshot_id: m.base_repo_snapshot_id.clone(),
         repo_snapshot_id: m.repo_snapshot_id.clone(),
         internal_repos: m.internal_repos.clone(),
+        source_date_epoch: m.source_date_epoch,
     });
+    let frozen_src = orig
+        .artifacts
+        .iter()
+        .find(|a| a.kind == "src" && a.filename.to_ascii_lowercase().ends_with(".src.rpm"))
+        .or_else(|| orig.artifacts.iter().find(|a| a.kind == "src_bundle"));
+    let (repro_source_uri, repro_source_ref, repro_skip_prep) = if let Some(src_art) = frozen_src {
+        (
+            format!("store://build-artifacts/{}/{}", orig.id, src_art.filename),
+            orig.source_commit.clone().unwrap_or(orig.source_ref),
+            true,
+        )
+    } else {
+        (
+            orig.source_uri,
+            orig.source_commit.unwrap_or(orig.source_ref),
+            false,
+        )
+    };
     let rebuild = enqueue_build(
         state.clone(),
         EnqueueBuildParams {
@@ -1859,14 +1886,15 @@ async fn verify_build_repro(
             package_name: orig.package_name,
             nvr: format!("{}.repro", orig.nvr),
             source_type: SourceType::Rebuild,
-            source_uri: orig.source_uri,
-            source_ref: orig.source_commit.unwrap_or(orig.source_ref),
+            source_uri: repro_source_uri,
+            source_ref: repro_source_ref,
             arches: orig.arches,
             build_deps: deps,
             is_scratch: true,
             compile_cache_mode: CompileCacheMode::Strict,
             source_prep: None,
             pinned_env,
+            skip_prep: repro_skip_prep,
             actor: p.subject,
         },
     )
@@ -2387,6 +2415,8 @@ async fn lease_task(
         "extra_deps": leased.extra_deps,
         "compile_cache_mode": build.compile_cache_mode,
         "source_prep": effective_source_prep,
+        "skip_prep": leased.skip_prep,
+        "source_date_epoch": leased.pinned_env.as_ref().and_then(|p| p.source_date_epoch),
     }))
     .into_response()
 }
@@ -2437,6 +2467,65 @@ async fn push_task_log(
         }
     }
     StatusCode::NO_CONTENT
+}
+
+async fn download_task_source(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let build_id = state
+        .tasks
+        .read()
+        .await
+        .iter()
+        .find(|t| t.id == task_id)
+        .map(|t| t.build_id)
+        .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?;
+    let source_uri = state
+        .builds
+        .read()
+        .await
+        .iter()
+        .find(|b| b.id == build_id)
+        .map(|b| b.source_uri.clone())
+        .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "build not found" }))))?;
+    let Some(key) = source_uri.strip_prefix("store://") else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "task source_uri is not a store:// artifact" })),
+        ));
+    };
+    if key.is_empty()
+        || key.starts_with('/')
+        || StdPath::new(key)
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid store:// source key" })),
+        ));
+    }
+    let bytes = state.store.get_bytes(key).await.map_err(|e| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("source artifact not found: {e}") })),
+        )
+    })?;
+    let raw_name = StdPath::new(key)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("source.bin");
+    let safe_name: String = raw_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        .collect();
+    Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/octet-stream")
+        .header("x-buildit-source-filename", safe_name)
+        .body(axum::body::Body::from(bytes))
+        .unwrap())
 }
 
 async fn upload_task_artifact(
@@ -2509,6 +2598,20 @@ async fn upload_task_artifact(
         classify_artifact_kind_hub(&safe_name).to_string()
     };
 
+    let unsigned_sha = if safe_name.to_ascii_lowercase().ends_with(".apk") {
+        match buildit_signer::split_apk_for_resign(&bytes) {
+            Ok(parts) => {
+                let mut hasher = Sha256::new();
+                hasher.update(&parts.control_tar_gz);
+                hasher.update(&parts.data_tar_gz);
+                hex::encode(hasher.finalize())
+            }
+            Err(_) => actual_sha.clone(),
+        }
+    } else {
+        actual_sha.clone()
+    };
+
     let mut builds = state.builds.write().await;
     if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
         b.artifacts.retain(|a| a.filename != safe_name);
@@ -2517,8 +2620,8 @@ async fn upload_task_artifact(
             arch,
             kind: resolved_kind,
             size_bytes: bytes.len() as u64,
-            sha256: actual_sha.clone(),
-            unsigned_sha256: Some(actual_sha),
+            sha256: actual_sha,
+            unsigned_sha256: Some(unsigned_sha),
             signed: false,
             download_url: format!("/artifacts/{build_id}/{safe_name}"),
         });
@@ -3161,6 +3264,7 @@ async fn receive_webhook(
             compile_cache_mode: CompileCacheMode::Strict,
             source_prep: None,
             pinned_env: None,
+            skip_prep: false,
             actor: format!("webhook:{provider}"),
         },
     )
@@ -3758,6 +3862,7 @@ async fn create_chain(
                     compile_cache_mode: CompileCacheMode::Strict,
                     source_prep: None,
                     pinned_env: None,
+                    skip_prep: false,
                     actor: p.subject.clone(),
                 },
             )
@@ -4040,6 +4145,7 @@ async fn create_mass_rebuild(
                     compile_cache_mode: CompileCacheMode::Strict,
                     source_prep: None,
                     pinned_env: None,
+                    skip_prep: false,
                     actor: p.subject.clone(),
                 },
             )
@@ -4194,6 +4300,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                 compile_cache_mode: CompileCacheMode::Strict,
                 source_prep: None,
                 pinned_env: None,
+                skip_prep: false,
                 actor,
             },
         )
@@ -4326,6 +4433,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                     compile_cache_mode: CompileCacheMode::Strict,
                     source_prep: None,
                     pinned_env: None,
+                    skip_prep: false,
                     actor: actor.clone(),
                 },
             )
@@ -4781,6 +4889,7 @@ mod tests {
                 source_ref: "main".into(),
                 source_commit: None,
                 source_sha256: None,
+            source_date_epoch: None,
                 resolved_build_deps: vec!["openssl-devel".into()],
                 base_installed_packages: vec![],
                 installed_packages: vec![pkg],

@@ -118,6 +118,8 @@ pub struct PinnedEnvSnapshot {
     pub repo_snapshot_id: String,
     #[serde(default)]
     pub internal_repos: Vec<InternalRepoDef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_date_epoch: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +137,8 @@ pub struct BuildTaskRecord {
     pub source_prep: Option<SourcePrepOverride>,
     #[serde(default)]
     pub pinned_env: Option<PinnedEnvSnapshot>,
+    #[serde(default)]
+    pub skip_prep: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -485,6 +485,7 @@ pub async fn run_build_pipeline(
         source_ref: req.source_ref.clone(),
         source_commit: req.source_commit.clone(),
         source_sha256: req.source_sha256.clone(),
+        source_date_epoch: req.source_date_epoch,
         resolved_build_deps: plan.env_spec.sorted_build_deps,
         base_installed_packages,
         installed_packages,

@@ -446,15 +446,385 @@ fn match_single_segment(pat: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+#[derive(Debug, Clone)]
+pub struct FetchedStoreSource {
+    pub recipe_dir: PathBuf,
+    pub file_path: PathBuf,
+    pub is_srpm: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct FrozenSourceArtifact {
+    pub stage2_source_dir: PathBuf,
+    /// `(file_path, artifact_kind)` where `artifact_kind` is `"src"` for a
+    /// standard distro source package (e.g. `.src.rpm`) or `"src_bundle"` for
+    /// an internal frozen source archive (never published to end-user repos).
+    pub artifacts: Vec<(PathBuf, &'static str)>,
+}
+
+/// Download a `store://` source artifact from the Hub task endpoint into
+/// `work_dir/uploaded-source/`, safely validating and extracting tar archives.
+pub async fn fetch_store_source(
+    client: &reqwest::Client,
+    hub_base_url: &str,
+    task_id: &str,
+    token: Option<&str>,
+    work_dir: &Path,
+) -> Result<FetchedStoreSource> {
+    let dest_dir = work_dir.join("uploaded-source");
+    let _ = tokio::fs::remove_dir_all(&dest_dir).await;
+    tokio::fs::create_dir_all(&dest_dir).await?;
+
+    let url = format!(
+        "{}/api/v1/tasks/{task_id}/source",
+        hub_base_url.trim_end_matches('/')
+    );
+    let mut req = client.get(&url);
+    if let Some(t) = token {
+        req = req.bearer_auth(t);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to fetch source from {url}"))?;
+    if !resp.status().is_success() {
+        bail!("failed to fetch task source: HTTP {}", resp.status());
+    }
+    let raw_name = resp
+        .headers()
+        .get("x-buildit-source-filename")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("source.bin");
+    let safe_name: String = raw_name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        .collect();
+    if safe_name.is_empty() {
+        bail!("hub returned empty source filename");
+    }
+    let bytes = resp.bytes().await?;
+    let file_path = dest_dir.join(&safe_name);
+    tokio::fs::write(&file_path, &bytes).await?;
+
+    let lower = safe_name.to_ascii_lowercase();
+    if lower.ends_with(".src.rpm") {
+        return Ok(FetchedStoreSource {
+            recipe_dir: dest_dir,
+            file_path,
+            is_srpm: true,
+        });
+    }
+
+    if lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar.xz")
+        || lower.ends_with(".tar.zst")
+        || lower.ends_with(".tar")
+    {
+        let list_out = Command::new("tar")
+            .arg("-tf")
+            .arg(&file_path)
+            .output()
+            .await
+            .context("failed to inspect source archive")?;
+        if !list_out.status.success() {
+            bail!(
+                "invalid source archive '{}': {}",
+                safe_name,
+                String::from_utf8_lossy(&list_out.stderr).trim()
+            );
+        }
+        for line in String::from_utf8_lossy(&list_out.stdout).lines() {
+            let p = Path::new(line.trim());
+            if p.is_absolute()
+                || p.components()
+                    .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+            {
+                bail!("unsafe path entry in source archive: '{line}'");
+            }
+        }
+        let extracted = dest_dir.join("extracted");
+        tokio::fs::create_dir_all(&extracted).await?;
+        let ex_out = Command::new("tar")
+            .arg("-xf")
+            .arg(&file_path)
+            .arg("-C")
+            .arg(&extracted)
+            .output()
+            .await
+            .context("failed to extract source archive")?;
+        if !ex_out.status.success() {
+            bail!(
+                "failed to extract source archive '{}': {}",
+                safe_name,
+                String::from_utf8_lossy(&ex_out.stderr).trim()
+            );
+        }
+        return Ok(FetchedStoreSource {
+            recipe_dir: extracted,
+            file_path,
+            is_srpm: false,
+        });
+    }
+
+    bail!("unsupported uploaded source archive format: '{safe_name}'");
+}
+
+/// Optional Stage 0 source-fetch command (e.g., `spectool -g` or
+/// `abuild fetch && abuild verify`) for repos referencing remote `Source`/`source=` URLs.
+pub async fn run_fetch_cmd_sandboxed(
+    runtime: &dyn ContainerRuntime,
+    sandbox_image: &str,
+    recipe_dir: &Path,
+    profile: &DistroProfile,
+    source_date_epoch: Option<i64>,
+    limits: &WorkerLimitsConfig,
+) -> Result<()> {
+    let Some(fetch_cmd) = profile
+        .source
+        .fetch_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let mut env = BTreeMap::new();
+    env.insert("HOME".into(), "/tmp".into());
+    env.insert("TZ".into(), "UTC".into());
+    if let Some(epoch) = source_date_epoch {
+        env.insert("SOURCE_DATE_EPOCH".into(), epoch.to_string());
+    }
+    runtime
+        .run_step(
+            RunOptions {
+                image: sandbox_image.to_string(),
+                step: ContainerStep {
+                    name: "stage0-fetch".into(),
+                    workdir: "/workspace/src".into(),
+                    user: Some(format!(
+                        "{}:{}",
+                        profile.buildroot.build_uid, profile.buildroot.build_uid
+                    )),
+                    user_uid: Some(profile.buildroot.build_uid),
+                    command: vec![
+                        "sh".into(),
+                        "-c".into(),
+                        format!("set -eu; cd /workspace/src; {fetch_cmd}"),
+                    ],
+                    env,
+                    network_enabled: true,
+                },
+                mounts: vec![BindMount {
+                    host_path: recipe_dir.to_path_buf(),
+                    container_path: "/workspace/src".into(),
+                    read_only: false,
+                }],
+                secret_mounts: Vec::new(),
+                memory_limit_mb: limits.prep_memory_mb,
+                cpus: None,
+                timeout_secs: limits.prep_timeout_secs,
+                platform: None,
+            },
+            None,
+        )
+        .await
+        .context("stage 0 sandboxed source fetch failed")?;
+    Ok(())
+}
+
+/// Freeze a prepared recipe directory into a canonical source artifact.
+///
+/// - When `profile.source.package_cmd` is set (e.g. RPM `rpmbuild -bs`), runs it
+///   offline inside the sandbox container and returns the resulting source
+///   package(s) (e.g. `.src.rpm`, `kind = "src"`) as the sole Stage 2 input.
+/// - Otherwise (e.g. Alpine/APK, which has no `.src.apk`), archives `recipe_dir`
+///   into a deterministic internal `source-bundle.tar.gz` (`kind = "src_bundle"`,
+///   never signed or published to end-user repositories) and passes `recipe_dir`
+///   through to Stage 2.
+pub async fn freeze_source_artifact(
+    runtime: &dyn ContainerRuntime,
+    sandbox_image: &str,
+    recipe_dir: &Path,
+    work_dir: &Path,
+    profile: &DistroProfile,
+    source_date_epoch: Option<i64>,
+    limits: &WorkerLimitsConfig,
+) -> Result<FrozenSourceArtifact> {
+    let package_cmd = profile
+        .source
+        .package_cmd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(cmd) = package_cmd {
+        let srcout_dir = work_dir.join("srcout");
+        let stage2_dir = work_dir.join("stage2-src");
+        let _ = tokio::fs::remove_dir_all(&srcout_dir).await;
+        let _ = tokio::fs::remove_dir_all(&stage2_dir).await;
+        tokio::fs::create_dir_all(&srcout_dir).await?;
+        tokio::fs::create_dir_all(&stage2_dir).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&srcout_dir, std::fs::Permissions::from_mode(0o777));
+        }
+
+        let mut env = profile.build.env.clone();
+        env.insert("RPMBUILD_TOPDIR".into(), "/tmp/rpmbuild".into());
+        env.insert("OUT_DIR".into(), "/workspace/srcout".into());
+        env.entry("TZ".into()).or_insert_with(|| "UTC".into());
+        env.entry("BUILDIT_BUILDHOST".into())
+            .or_insert_with(|| "buildit".into());
+        if let Some(epoch) = source_date_epoch {
+            env.entry("SOURCE_DATE_EPOCH".into())
+                .or_insert_with(|| epoch.to_string());
+        }
+
+        let rpm_macros_prefix = if matches!(profile.family, buildit_core::DistroFamily::Rpm) {
+            "mkdir -p /tmp/buildit-home; \
+             if [ -f \"${HOME:-/nonexistent}/.rpmmacros\" ] && [ \"${HOME:-}\" != \"/tmp/buildit-home\" ]; then \
+               cp \"${HOME}/.rpmmacros\" /tmp/buildit-home/.rpmmacros; \
+             fi; \
+             if [ -n \"${BUILDIT_BUILDHOST:-}\" ]; then \
+               printf '%%_buildhost %s\\n' \"$BUILDIT_BUILDHOST\" >> /tmp/buildit-home/.rpmmacros; \
+             fi; \
+             if [ -n \"${SOURCE_DATE_EPOCH:-}\" ]; then \
+               export SOURCE_DATE_EPOCH; \
+               printf '%%clamp_mtime_to_source_date_epoch 1\\n%%use_source_date_epoch_as_buildtime 1\\n%%source_date_epoch_from_changelog 0\\n' >> /tmp/buildit-home/.rpmmacros; \
+             fi; \
+             export HOME=/tmp/buildit-home; "
+        } else {
+            ""
+        };
+        let script = format!(
+            "set -eu; mkdir -p /workspace/srcout /tmp/rpmbuild/{{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}}; \
+             export RPMBUILD_TOPDIR=/tmp/rpmbuild OUT_DIR=/workspace/srcout; \
+             {rpm_macros_prefix}cd /workspace/src; \
+             {cmd}"
+        );
+
+        runtime
+            .run_step(
+                RunOptions {
+                    image: sandbox_image.to_string(),
+                    step: ContainerStep {
+                        name: "stage0-package-src".into(),
+                        workdir: "/workspace/src".into(),
+                        user: Some(format!(
+                            "{}:{}",
+                            profile.buildroot.build_uid, profile.buildroot.build_uid
+                        )),
+                        user_uid: Some(profile.buildroot.build_uid),
+                        command: vec!["bash".into(), "-lc".into(), script],
+                        env,
+                        network_enabled: false,
+                    },
+                    mounts: vec![
+                        BindMount {
+                            host_path: recipe_dir.to_path_buf(),
+                            container_path: "/workspace/src".into(),
+                            read_only: true,
+                        },
+                        BindMount {
+                            host_path: srcout_dir.clone(),
+                            container_path: "/workspace/srcout".into(),
+                            read_only: false,
+                        },
+                    ],
+                    secret_mounts: Vec::new(),
+                    memory_limit_mb: limits.prep_memory_mb,
+                    cpus: None,
+                    timeout_secs: limits.prep_timeout_secs,
+                    platform: None,
+                },
+                None,
+            )
+            .await
+            .context("stage 0 sandboxed source packaging failed")?;
+
+        let collected = collect_files_with_globs(&srcout_dir, &profile.source.source_artifact_globs);
+        if collected.is_empty() {
+            bail!("stage 0 source package_cmd produced zero matching source artifacts");
+        }
+        let mut artifacts = Vec::new();
+        for src_path in collected {
+            let fname = src_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("source.bin");
+            let dest = stage2_dir.join(fname);
+            tokio::fs::copy(&src_path, &dest).await?;
+            let kind = if fname.to_ascii_lowercase().ends_with(".src.rpm") {
+                "src"
+            } else {
+                "src_bundle"
+            };
+            artifacts.push((dest, kind));
+        }
+        return Ok(FrozenSourceArtifact {
+            stage2_source_dir: stage2_dir,
+            artifacts,
+        });
+    }
+
+    // Fallback: freeze recipe_dir into a deterministic internal source bundle
+    // (never published to end-user package repositories).
+    let frozen_dir = work_dir.join("frozen-src");
+    let _ = tokio::fs::remove_dir_all(&frozen_dir).await;
+    tokio::fs::create_dir_all(&frozen_dir).await?;
+    let bundle_path = frozen_dir.join("source-bundle.tar.gz");
+    let epoch = source_date_epoch.unwrap_or(0);
+    create_deterministic_tar_gz(recipe_dir, &bundle_path, epoch).await?;
+
+    Ok(FrozenSourceArtifact {
+        stage2_source_dir: recipe_dir.to_path_buf(),
+        artifacts: vec![(bundle_path, "src_bundle")],
+    })
+}
+
+async fn create_deterministic_tar_gz(
+    src_dir: &Path,
+    out_path: &Path,
+    epoch: i64,
+) -> Result<()> {
+    let ver = Command::new("tar").arg("--version").output().await?;
+    let is_gnu = String::from_utf8_lossy(&ver.stdout).contains("GNU tar");
+    let script = if is_gnu {
+        format!(
+            "set -eu; tar --sort=name --mtime='@{epoch}' --owner=0 --group=0 --numeric-owner -cf - -C \"$1\" . | gzip -n > \"$2\""
+        )
+    } else {
+        "set -eu; tar -cf - -C \"$1\" . | gzip -n > \"$2\"".to_string()
+    };
+    let out = Command::new("sh")
+        .args(["-c", &script, "sh"])
+        .arg(src_dir)
+        .arg(out_path)
+        .output()
+        .await
+        .context("failed to create frozen source bundle")?;
+    if !out.status.success() {
+        bail!(
+            "failed to create frozen source bundle: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
 /// Recursively collect built artifacts from `out_dir` using the profile's
 /// declarative `build.artifact_globs` (always excluding build metadata/index files).
 pub fn collect_package_artifacts(out_dir: &Path, profile: &DistroProfile) -> Vec<PathBuf> {
-    let mut all_files = Vec::new();
-    walk_collect(out_dir, &mut all_files);
+    collect_files_with_globs(out_dir, &profile.build.artifact_globs)
+}
 
-    let globs: Vec<&str> = profile
-        .build
-        .artifact_globs
+fn collect_files_with_globs(root_dir: &Path, raw_globs: &[String]) -> Vec<PathBuf> {
+    let mut all_files = Vec::new();
+    walk_collect(root_dir, &mut all_files);
+
+    let globs: Vec<&str> = raw_globs
         .iter()
         .map(String::as_str)
         .map(str::trim)
@@ -472,7 +842,7 @@ pub fn collect_package_artifacts(out_dir: &Path, profile: &DistroProfile) -> Vec
                 return true;
             }
             let rel = p
-                .strip_prefix(out_dir)
+                .strip_prefix(root_dir)
                 .unwrap_or(p)
                 .to_string_lossy()
                 .replace('\\', "/");
@@ -561,6 +931,9 @@ mod tests {
                 dep_extract_cmd: dep_cmd.into(),
                 prep_cmd: Some("echo profile-prep".into()),
                 recipe_subdir: Some("profile-dir".into()),
+                fetch_cmd: None,
+                package_cmd: None,
+                source_artifact_globs: Vec::new(),
             },
             build: BuildConfig {
                 user: "builder".into(),
@@ -781,6 +1154,40 @@ distros:
         };
         assert_eq!(describe(&branch_clone.repo_dir), "v0.1.0");
         assert_eq!(describe(&sha_clone.repo_dir), "v0.1.0");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn freeze_source_artifact_creates_internal_src_bundle_when_no_package_cmd() {
+        let base =
+            std::env::temp_dir().join(format!("buildit-bundle-test-{}", uuid::Uuid::new_v4()));
+        let recipe = base.join("recipe");
+        std::fs::create_dir_all(&recipe).unwrap();
+        std::fs::write(recipe.join("APKBUILD"), "pkgname=demo\n").unwrap();
+
+        let rt = CaptureRuntime {
+            commands: Arc::new(Mutex::new(Vec::new())),
+            stdout_lines: Vec::new(),
+        };
+        let profile = sample_profile(DistroFamily::Apk, vec!["**/*.apk"], "true");
+        let frozen = freeze_source_artifact(
+            &rt,
+            "example.com/alpine:3.24",
+            &recipe,
+            &base.join("work"),
+            &profile,
+            Some(1_700_000_000),
+            &WorkerLimitsConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(frozen.stage2_source_dir, recipe);
+        assert_eq!(frozen.artifacts.len(), 1);
+        assert_eq!(frozen.artifacts[0].1, "src_bundle");
+        assert!(frozen.artifacts[0].0.ends_with("source-bundle.tar.gz"));
+        assert!(frozen.artifacts[0].0.is_file());
 
         let _ = std::fs::remove_dir_all(&base);
     }

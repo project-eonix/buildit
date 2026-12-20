@@ -13,8 +13,9 @@ use buildit_storage::OciRegistryClient;
 use buildit_worker::{
     PipelineExecutionRequest, build_pipeline_plan, build_pipeline_plan_with_repos,
     classify_artifact_kind, clone_git_source_with_proxy, collect_installed_packages,
-    collect_package_artifacts, extract_deps_sandboxed, prepare_source_sandboxed,
-    run_build_pipeline, sha256_file,
+    collect_package_artifacts, extract_deps_sandboxed, fetch_store_source,
+    freeze_source_artifact, prepare_source_sandboxed, run_build_pipeline,
+    run_fetch_cmd_sandboxed, sha256_file,
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,10 @@ struct LeasedTask {
     compile_cache_mode: CompileCacheMode,
     #[serde(default)]
     source_prep: Option<SourcePrepOverride>,
+    #[serde(default)]
+    skip_prep: bool,
+    #[serde(default)]
+    source_date_epoch: Option<i64>,
 }
 
 fn sandbox_image_for(
@@ -446,29 +451,42 @@ async fn execute_leased_task(
     };
 
     // Stage 0: Git clone + recipe prep
-    send_log(
-        "prep",
-        "system",
-        format!("[stage0] cloning {} (ref={})", task.source_uri, task.source_ref),
-    )
-    .await;
-    let hub_host = extract_host_for_no_proxy(&cfg.hub_url);
-    let registry_host = extract_host_for_no_proxy(&cfg.registry);
-    let mut bypass: Vec<&str> = Vec::new();
-    if let Some(h) = hub_host.as_deref() {
-        bypass.push(h);
-    }
-    if let Some(r) = registry_host.as_deref() {
-        bypass.push(r);
-    }
-    let cloned = clone_git_source_with_proxy(
-        &task.source_uri,
-        &task.source_ref,
-        &job_dir,
-        cfg.proxy.is_configured().then_some(&cfg.proxy),
-        &bypass,
-    )
-    .await?;
+    let is_store_source = task.source_uri.starts_with("store://");
+    let cloned_opt = if is_store_source {
+        send_log(
+            "prep",
+            "system",
+            format!("[stage0] fetching source artifact {}", task.source_uri),
+        )
+        .await;
+        None
+    } else {
+        send_log(
+            "prep",
+            "system",
+            format!("[stage0] cloning {} (ref={})", task.source_uri, task.source_ref),
+        )
+        .await;
+        let hub_host = extract_host_for_no_proxy(&cfg.hub_url);
+        let registry_host = extract_host_for_no_proxy(&cfg.registry);
+        let mut bypass: Vec<&str> = Vec::new();
+        if let Some(h) = hub_host.as_deref() {
+            bypass.push(h);
+        }
+        if let Some(r) = registry_host.as_deref() {
+            bypass.push(r);
+        }
+        Some(
+            clone_git_source_with_proxy(
+                &task.source_uri,
+                &task.source_ref,
+                &job_dir,
+                cfg.proxy.is_configured().then_some(&cfg.proxy),
+                &bypass,
+            )
+            .await?,
+        )
+    };
 
     // Stream runtime logs to hub
     let (log_tx, mut log_rx) = mpsc::channel::<RuntimeLogLine>(256);
@@ -562,24 +580,136 @@ async fn execute_leased_task(
         Vec::new()
     };
 
-    let source_date_epoch = cloned.commit_timestamp;
-    // Stage 0 sandboxed source preparation (`.buildit.yaml`, package override, or profile prep_cmd).
-    let prep = prepare_source_sandboxed(
-        runtime,
-        &base_plan.base_image_ref,
-        &cloned,
-        &job_dir,
-        &profile,
-        task.source_prep.as_ref(),
-        &cfg.limits,
-    )
-    .await?;
+    let (stage2_source_dir, source_commit, source_date_epoch, source_sha256, frozen_artifacts) =
+        if let Some(cloned) = cloned_opt {
+            let epoch = cloned.commit_timestamp;
+            // Stage 0 sandboxed source preparation (`.buildit.yaml`, package override, or profile prep_cmd).
+            let prep = prepare_source_sandboxed(
+                runtime,
+                &base_plan.base_image_ref,
+                &cloned,
+                &job_dir,
+                &profile,
+                task.source_prep.as_ref(),
+                &cfg.limits,
+            )
+            .await?;
+            // Optional Stage 0 source-fetch for remote URLs / lookaside caches.
+            run_fetch_cmd_sandboxed(
+                runtime,
+                &base_plan.base_image_ref,
+                &prep.recipe_dir,
+                &profile,
+                epoch,
+                &cfg.limits,
+            )
+            .await?;
+            // Freeze canonical source artifact (`.src.rpm` via `package_cmd`, or internal
+            // `src_bundle` tarball for distros without a native source package format).
+            let frozen = freeze_source_artifact(
+                runtime,
+                &base_plan.base_image_ref,
+                &prep.recipe_dir,
+                &job_dir,
+                &profile,
+                epoch,
+                &cfg.limits,
+            )
+            .await?;
+            send_log(
+                "prep",
+                "system",
+                format!(
+                    "[stage0] froze {} source artifact(s): {:?}",
+                    frozen.artifacts.len(),
+                    frozen
+                        .artifacts
+                        .iter()
+                        .map(|(p, k)| format!(
+                            "{}({k})",
+                            p.file_name().and_then(|s| s.to_str()).unwrap_or("?")
+                        ))
+                        .collect::<Vec<_>>()
+                ),
+            )
+            .await;
+            (
+                frozen.stage2_source_dir,
+                prep.commit_sha,
+                epoch,
+                prep.source_sha256,
+                frozen.artifacts,
+            )
+        } else {
+            let fetched =
+                fetch_store_source(&client, base, &task.task_id, token, &job_dir).await?;
+            let commit_hint = (task.source_ref.len() == 40
+                && task.source_ref.chars().all(|c| c.is_ascii_hexdigit()))
+            .then(|| task.source_ref.clone());
+            let epoch = task.source_date_epoch;
+            let file_sha = sha256_file(&fetched.file_path)?;
+
+            if fetched.is_srpm || task.skip_prep {
+                send_log(
+                    "prep",
+                    "system",
+                    format!(
+                        "[stage0] using frozen source directly (skip_prep=true, is_srpm={})",
+                        fetched.is_srpm
+                    ),
+                )
+                .await;
+                (fetched.recipe_dir, commit_hint, epoch, file_sha, Vec::new())
+            } else {
+                let fake_clone = buildit_worker::ClonedSource {
+                    repo_dir: fetched.recipe_dir,
+                    commit_sha: commit_hint.clone(),
+                    commit_timestamp: epoch,
+                };
+                let prep = prepare_source_sandboxed(
+                    runtime,
+                    &base_plan.base_image_ref,
+                    &fake_clone,
+                    &job_dir,
+                    &profile,
+                    task.source_prep.as_ref(),
+                    &cfg.limits,
+                )
+                .await?;
+                run_fetch_cmd_sandboxed(
+                    runtime,
+                    &base_plan.base_image_ref,
+                    &prep.recipe_dir,
+                    &profile,
+                    epoch,
+                    &cfg.limits,
+                )
+                .await?;
+                let frozen = freeze_source_artifact(
+                    runtime,
+                    &base_plan.base_image_ref,
+                    &prep.recipe_dir,
+                    &job_dir,
+                    &profile,
+                    epoch,
+                    &cfg.limits,
+                )
+                .await?;
+                (
+                    frozen.stage2_source_dir,
+                    commit_hint,
+                    epoch,
+                    prep.source_sha256,
+                    frozen.artifacts,
+                )
+            }
+        };
 
     // Stage 0 sandboxed dep extraction via ContainerRuntime (NEVER swallow errors!)
     let mut deps = extract_deps_sandboxed(
         runtime,
         &base_plan.base_image_ref,
-        &prep.recipe_dir,
+        &stage2_source_dir,
         &profile,
         &cfg.limits,
     )
@@ -594,8 +724,8 @@ async fn execute_leased_task(
         "system",
         format!(
             "[stage0] commit={} sha256={} deps={:?}",
-            prep.commit_sha.as_deref().unwrap_or("unknown"),
-            &prep.source_sha256[..16],
+            source_commit.as_deref().unwrap_or("unknown"),
+            &source_sha256[..source_sha256.len().min(16)],
             deps
         ),
     )
@@ -614,10 +744,10 @@ async fn execute_leased_task(
         registry: cfg.registry.clone(),
         source_uri: task.source_uri.clone(),
         source_ref: task.source_ref.clone(),
-        source_commit: prep.commit_sha,
+        source_commit,
         source_date_epoch,
-        source_sha256: Some(prep.source_sha256),
-        source_dir: prep.recipe_dir,
+        source_sha256: Some(source_sha256),
+        source_dir: stage2_source_dir,
         output_dir: out_dir.clone(),
         work_dir: job_dir.join("ctx"),
         resolved_deps: deps,
@@ -699,13 +829,37 @@ async fn execute_leased_task(
     }
     let _ = log_pump.await;
 
-    // Upload built artifacts (.apk / .rpm / .src.rpm) to hub
-    let artifacts = collect_package_artifacts(&out_dir, &profile);
-    if artifacts.is_empty() {
+    // Upload frozen source artifacts (`src` / internal `src_bundle`) and built
+    // package artifacts (`.apk` / `.rpm`) to hub, deduplicating by filename.
+    let pkg_artifacts = collect_package_artifacts(&out_dir, &profile);
+    if pkg_artifacts.is_empty() {
         anyhow::bail!("stage 2 produced zero package artifacts");
     }
+    let mut seen_names = std::collections::BTreeSet::new();
+    let mut to_upload: Vec<(PathBuf, &'static str)> = Vec::new();
+    for (path, kind) in frozen_artifacts {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("source")
+            .to_string();
+        if seen_names.insert(fname) {
+            to_upload.push((path, kind));
+        }
+    }
+    for path in pkg_artifacts {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("artifact")
+            .to_string();
+        if seen_names.insert(fname.clone()) {
+            let kind = classify_artifact_kind(&fname);
+            to_upload.push((path, kind));
+        }
+    }
     let mut uploaded = Vec::new();
-    for path in &artifacts {
+    for (path, kind) in &to_upload {
         let filename = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -713,12 +867,11 @@ async fn execute_leased_task(
             .to_string();
         let bytes = tokio::fs::read(path).await?;
         let sha256 = sha256_file(path)?;
-        let kind = classify_artifact_kind(&filename);
         let part = reqwest::multipart::Part::bytes(bytes).file_name(filename.clone());
         let form = reqwest::multipart::Form::new()
             .text("arch", task.arch.clone())
             .text("filename", filename.clone())
-            .text("kind", kind.to_string())
+            .text("kind", (*kind).to_string())
             .text("sha256", sha256.clone())
             .part("file", part);
         let mut up = client
