@@ -23,7 +23,7 @@ RUN if [ -n "${FEDORA_MIRROR}" ]; then \
             -i /etc/yum.repos.d/fedora.repo /etc/yum.repos.d/fedora-updates.repo; \
     fi \
     && dnf5 install -y --setopt=install_weak_deps=False \
-        ca-certificates curl git docker-cli docker-buildx \
+        ca-certificates curl git gzip tar docker-cli docker-buildx \
     && dnf5 clean all
 WORKDIR /var/lib/buildit-worker
 RUN mkdir -p /etc/buildit /var/lib/buildit-worker/jobs

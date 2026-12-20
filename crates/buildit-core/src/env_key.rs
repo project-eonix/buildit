@@ -184,6 +184,9 @@ mod tests {
                 dep_extract_cmd: "echo python3".into(),
                 prep_cmd: None,
                 recipe_subdir: None,
+                fetch_cmd: None,
+                package_cmd: None,
+                source_artifact_globs: Vec::new(),
             },
             build: BuildConfig {
                 user: "builder".into(),

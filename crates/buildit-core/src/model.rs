@@ -435,6 +435,22 @@ pub struct SourceConfig {
     pub prep_cmd: Option<String>,
     #[serde(default)]
     pub recipe_subdir: Option<String>,
+    /// Optional Stage 0 source-fetch command for remote URLs or lookaside
+    /// caches (e.g., `spectool -g` for RPM dist-git or `abuild fetch && abuild
+    /// verify` for APK). Executed inside a sandboxed container only when set.
+    #[serde(default)]
+    pub fetch_cmd: Option<String>,
+    /// Optional Stage 0 source-package generation command run offline inside
+    /// the sandbox container with `OUT_DIR=/workspace/srcout` (e.g.,
+    /// `rpmbuild -bs`). When omitted, the worker freezes `recipe_dir` into an
+    /// internal `source-bundle.tar.gz` (`kind = "src_bundle"`), which is never
+    /// published to end-user repositories.
+    #[serde(default)]
+    pub package_cmd: Option<String>,
+    /// Optional globs matching canonical source packages emitted by
+    /// `package_cmd` (e.g., `["SRPMS/*.src.rpm"]`).
+    #[serde(default)]
+    pub source_artifact_globs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -549,6 +565,8 @@ pub struct BuildManifest {
     pub source_ref: String,
     pub source_commit: Option<String>,
     pub source_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_date_epoch: Option<i64>,
     pub resolved_build_deps: Vec<String>,
     #[serde(default)]
     pub base_installed_packages: Vec<InstalledPackage>,

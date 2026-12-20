@@ -43,7 +43,28 @@ repositories:
     sync_policy: tracking
 source:
   recipe_file: "*.spec"
-  dep_extract_cmd: 'sh -c ''SPEC=$(find . -maxdepth 2 -name "*.spec" | head -n 1); [ -n "$SPEC" ] && rpmspec -q --buildrequires --srpm "$SPEC"'''
+  dep_extract_cmd: >-
+    sh -c 'SPEC=$(find . -maxdepth 2 -name "*.spec" | head -n 1);
+    if [ -n "$SPEC" ]; then rpmspec -q --buildrequires --srpm "$SPEC";
+    else SRPM=$(find . -maxdepth 2 -name "*.src.rpm" | head -n 1);
+    [ -n "$SRPM" ] && rpm -qp --requires "$SRPM"; fi'
+  package_cmd: >-
+    sh -c 'if ls *.src.rpm >/dev/null 2>&1; then
+      mkdir -p "$OUT_DIR/SRPMS";
+      cp -a *.src.rpm "$OUT_DIR/SRPMS/";
+    else
+      mkdir -p "$RPMBUILD_TOPDIR/BUILD" "$RPMBUILD_TOPDIR/SOURCES" "$RPMBUILD_TOPDIR/SPECS" "$RPMBUILD_TOPDIR/SRPMS" "$OUT_DIR/SRPMS";
+      [ -d SOURCES ] && cp -a SOURCES/. "$RPMBUILD_TOPDIR/SOURCES/" || true;
+      [ -d SPECS ] && cp -a SPECS/. "$RPMBUILD_TOPDIR/SPECS/" || true;
+      cp -a ./*.spec "$RPMBUILD_TOPDIR/SPECS/" 2>/dev/null || true;
+      find . -maxdepth 1 -type f ! -name "*.spec" -exec cp -a {} "$RPMBUILD_TOPDIR/SOURCES/" \; ;
+      SPEC=$(find "$RPMBUILD_TOPDIR/SPECS" -maxdepth 1 -name "*.spec" | head -n 1);
+      [ -n "$SPEC" ] || { echo "no .spec file found in source directory" >&2; exit 1; };
+      rpmbuild --define "_topdir $RPMBUILD_TOPDIR" --define "_sourcedir $RPMBUILD_TOPDIR/SOURCES" -bs "$SPEC";
+      cp -a "$RPMBUILD_TOPDIR"/SRPMS/*.src.rpm "$OUT_DIR/SRPMS/";
+    fi'
+  source_artifact_globs:
+    - "SRPMS/*.src.rpm"
 build:
   user: "mockbuild"
   cmd: >-
