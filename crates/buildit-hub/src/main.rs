@@ -17,7 +17,7 @@ use anyhow::{Result, bail};
 use buildit_core::HubFileConfig;
 use clap::Parser;
 use tower_http::cors::{Any, CorsLayer};
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -202,10 +202,7 @@ async fn main() -> Result<()> {
         .layer(TraceLayer::new_for_http());
 
     if web_dist.exists() {
-        let index_html = web_dist.join("index.html");
-        app = app.fallback_service(
-            ServeDir::new(&web_dist).not_found_service(ServeFile::new(index_html)),
-        );
+        app = app.fallback_service(ServeDir::new(&web_dist));
     }
 
     let addr: SocketAddr = file_cfg.bind.parse()?;
