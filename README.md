@@ -1,32 +1,36 @@
 # buildit
 
-`buildit` is a multi-distribution containerized package build system inspired
-by **Koji** and **Mock**. It aims to manage package builds and repositories
-across multiple Linux distributions in a clean, modern, and reproducible way.
+`buildit` is a generic, multi-distribution containerized package build system
+inspired by **Koji** and **Mock**. It manages package builds, buildroot caches,
+isolated signing, and signed package repositories across Linux distributions.
 
-- Initial target distributions: **Fedora 44** and **Alpine 3.24**, with
-  declarative YAML profiles for adding more or custom distributions.
+- Bundled example profiles: **Fedora 44** and **Alpine 3.24** (configured
+  against official upstream repositories), plus declarative YAML profiles for
+  additional or custom distributions.
 - Default buildroot mode (`repo-scratch`): bootstraps a clean `FROM scratch`
-  base image from pinned repositories (defaulting to Tsinghua TUNA mirrors in
-  dev/test) via a bootstrap tool container, layers package-specific build
-  dependencies into a cached buildroot image, and executes the package build
-  offline with `--network=none`.
+  base image from pinned repositories via a bootstrap tool container, layers
+  package-specific build dependencies into a cached buildroot image, and
+  executes Stage 2 package builds offline with `--network=none`.
 - Optional compatibility mode (`base-image`): layers build dependencies on top
   of a base container image pinned with an `@sha256:` digest.
+- Zero hardcoded seed state: `buildit-hub` starts clean from its configured
+  profiles and database, and operators create tags, targets, and packages via
+  the `buildit` CLI, REST API, or Web UI.
 
 ## Core Components
 
 | Crate / Path | Description |
 | --- | --- |
-| `crates/buildit-core` | Domain models, `env_key` hashing, core traits |
-| `crates/buildit-distro` | Fedora 44, Alpine 3.24, and custom YAML drivers |
-| `crates/buildit-runtime` | Container runtime (Docker/BuildKit; K8s planned) |
-| `crates/buildit-storage` | Artifact store and OCI Registry v2 cache client |
+| `crates/buildit-core` | Domain models, `env_key` hashing, config, traits |
+| `crates/buildit-distro` | Generic RPM, APK, and custom YAML drivers |
+| `crates/buildit-runtime` | Container runtime (Docker/BuildKit and Kubernetes) |
+| `crates/buildit-storage` | Local/S3 artifact store and OCI Registry v2 client |
 | `crates/buildit-signer` | Isolated GPG/RSA signing and repository indexing |
 | `crates/buildit-hub` | Axum REST/SSE API, leases, auth, webhooks, repo HTTP |
 | `crates/buildit-worker` | Multi-arch build agent (`x86_64` / `aarch64`) |
 | `crates/buildit-cli` | Command-line client `buildit` |
 | `web/` | React + TypeScript + Tailwind white-theme console |
+| `deploy/helm/buildit` | Full-stack Kubernetes Helm chart |
 
 ## Documentation
 
@@ -50,7 +54,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 # 3. Start local infrastructure (PostgreSQL + MinIO + OCI Registry)
 docker compose -f docker/compose.dev.yaml up -d
 
-# 4. Run tests
+# 4. Run workspace tests
 cargo test --workspace
 
 # 5. Build and run the control plane / frontend
@@ -58,5 +62,14 @@ cargo build --workspace
 cd web && npm install && npm run dev
 ```
 
-End-to-end test package: `https://git.example.com/org/samplepkg` (accelerated
-with Tsinghua TUNA mirrors by default).
+## Full-Stack Kubernetes Deployment (Helm)
+
+Deploy `buildit` (Hub, Worker, Rootless BuildKit, and optional PostgreSQL,
+in-cluster OCI Registry, and Ingress) using the generic chart under
+`deploy/helm/buildit/`:
+
+```bash
+helm upgrade --install buildit deploy/helm/buildit \
+  -n buildit --create-namespace \
+  -f your-values.yaml
+```

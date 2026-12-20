@@ -7,50 +7,59 @@
 - **`buildit-hub` (Control Plane)**:
   - Serves the REST API, SSE live log streams, Git webhook receivers, artifact
     downloads, and repository HTTP endpoints (`/repo/{distro}/{tag}/...`).
-  - Uses PostgreSQL as the canonical metadata schema (with
-    `FOR UPDATE SKIP LOCKED` lease semantics planned for full DB cutover).
-  - Authenticates protected routes through the `AuthProvider` trait (API token
-    provider now; OIDC/SSO pluggable later).
+  - Loads declarative distribution profiles from `profiles_dir` and persists
+    tags, targets, packages, builds, snapshots, and audit trails in PostgreSQL.
+    It embeds zero hardcoded distro or package seed data.
+  - Authenticates protected routes through the `AuthProvider` trait (API token,
+    OIDC/JWT, and reverse-proxy SSO providers).
 - **`buildit-worker` (Execution Plane)**:
   - Runs on native architecture nodes (`x86_64`, `aarch64`), registers its arch
     and concurrency, and sends periodic heartbeats.
   - Leases tasks matching its `arch`, clones pinned Git refs, ensures the
-    `FROM scratch` base image, extracts build dependencies inside a sandboxed
-    base container (`--network=none`), caches/builds buildroot images in the OCI
-    Registry, runs Stage 2 builds offline (`--network=none`), and uploads
-    artifacts with SHA-256 verification.
+    `FROM scratch` base image, runs optional Stage 0 source prep and dependency
+    extraction inside an offline sandbox container (`--network=none`), builds
+    or reuses cached buildroot images in the OCI Registry, executes Stage 2
+    builds offline (`--network=none`), collects artifacts matching
+    `profile.build.artifact_globs`, and uploads them with SHA-256 verification.
   - **Never holds release signing private keys.**
 - **`buildit-signer` (Isolated Signing and Indexing)**:
   - Executes inside an offline (`--network=none`) container with release keys
-    mounted read-only.
-  - For Alpine APKs: strips ephemeral build-time `.SIGN.*` gzip members via
-    pure-Rust `split_apk_for_resign`, signs only `control.tar.gz` with
+    mounted read-only. Dynamically discovers public keys without hardcoding key
+    filenames.
+  - For APK repositories: strips ephemeral build-time `.SIGN.*` gzip members
+    via pure-Rust `split_apk_for_resign`, signs only `control.tar.gz` with
     `abuild-sign -t RSA256`, reassembles `.apk`, populates `<arch>/` and
     `noarch/`, runs strict `apk index` (no `--allow-untrusted`), and signs
     `APKINDEX.tar.gz`.
-  - For Fedora RPMs: signs packages with `rpmsign` using the GPG fingerprint
-    from isolated `GNUPGHOME` and runs `createrepo_c`.
+  - For RPM repositories: signs packages with `rpmsign` using the GPG
+    fingerprint from isolated `GNUPGHOME` and executes `profile.repo.index_cmd`.
+  - For custom repositories: executes `profile.repo.index_cmd` inside the
+    configured image and digests the generated index.
 - **`buildit-web` (Console)**:
   - Clean, pure-white React + TypeScript management console.
 - **`buildit-cli`**:
-  - Command-line client for developers and CI pipelines.
+  - Command-line client for operators, developers, and CI pipelines.
 
 ## 2. Security Isolation Rules
 
-1. **Sandboxed dependency parsing**: RPM `.spec` `%()` macros and Alpine
-   `APKBUILD` files can execute arbitrary shell code. Stage 0 parsing runs in
-   an unprivileged `--network=none` container, never on the hub host.
+1. **Sandboxed Stage 0 prep and parsing**: RPM `.spec` `%()` macros, Alpine
+   `APKBUILD` files, and repository prep commands can execute arbitrary shell
+   code. Stage 0 runs in an unprivileged `--network=none` container, never on
+   the hub or worker host.
 2. **Offline Stage 2 builds**: package builds enforce `--network=none` so they
    cannot fetch unlocked dependencies from the internet.
 3. **Isolated signing keys**: `signing_keys` stores only public keys,
    fingerprints, and opaque `key_ref` identifiers. Private keys never appear in
    workers, databases, APIs, logs, or UI.
-4. **Immutable formal NVRs**: once a formal build (`is_scratch = false`)
+4. **No static dev credential fallbacks**: `auth_required: true` refuses to
+   start without an explicit token or OIDC/SSO provider; enabling S3 refuses to
+   start without `BUILDIT_S3_ACCESS_KEY` and `BUILDIT_S3_SECRET_KEY`.
+5. **Immutable formal NVRs**: once a formal build (`is_scratch = false`)
    succeeds, `(distro_profile_id, nvr)` cannot be overwritten. PR/test builds
    use `is_scratch = true`.
-5. **Webhook verification**: verifies GitHub (`X-Hub-Signature-256`), Gitea
+6. **Webhook verification**: verifies GitHub (`X-Hub-Signature-256`), Gitea
    (`X-Gitea-Signature`), and GitLab (`X-Gitlab-Token`) using constant-time
-   comparisons.
+   comparisons, with configurable self-hosted VCS API endpoints.
 
 ## 3. Pluggable Auth (`AuthProvider`)
 
@@ -67,29 +76,31 @@ pub trait AuthProvider: Send + Sync {
 
 `buildit-hub` executes an ordered `AuthChain` of `Vec<Arc<dyn AuthProvider>>`:
 - `ApiTokenAuthProvider` (`Authorization: Bearer bi_...`, SHA-256 hashed)
-- `OidcAuthProvider` extension point for future JWT / JWKS verification
+- `OidcAuthProvider` (JWT/JWKS verification with configurable role claims)
+- `ProxySsoAuthProvider` (configurable user and groups headers)
 
 ## 4. Package / Tag / Target / Promote Model
 
 Following Koji conventions:
-- `packages` is a first-class entity tracking name, upstream Git URL, default
-  ref, description, and owner. `tag_packages` (like `koji add-pkg`) controls
-  per-tag allowlisting and `blocked` state.
+- `packages` tracks name, upstream Git URL, default ref, description, owner,
+  and optional per-distro/family `source_prep` overrides. `tag_packages`
+  (like `koji add-pkg`) controls per-tag allowlisting and `blocked` state.
 - `tags` and `tag_inheritances` encode directed inheritance (for example,
   `upstream-snapshot` -> `stable` -> `build`, `override` -> `build`).
 - `targets` bind `(build_tag_id, dest_tag_id, enabled_arches)`.
-- Formal builds enter `dest_tag` (e.g., `f44-candidate`). Promoting to
-  `f44-stable` copies signed artifacts and regenerates the repository index.
+- Formal builds enter `dest_tag` (e.g., `<distro>-candidate`). Promoting to
+  `<distro>-stable` copies signed artifacts and regenerates the repository
+  index.
 - Upstream recipes are never silently rewritten (for example, a missing `url`
   in `APKBUILD` fails loudly in `abuild validate`).
 
 ## 5. Unified Container Runtime and Configuration
 
-All containerized execution across `buildit-worker` (Stage 0 dep extraction,
-Stage 1 image builds, Stage 2 offline package builds) and `buildit-hub`
-(`buildit-signer`) runs through the `ContainerRuntime` trait, configured via
-YAML (`--config` / `BUILDIT_CONFIG`) while sensitive credentials remain
-strictly in environment variables:
+All containerized execution across `buildit-worker` (Stage 0 prep/dep
+extraction, Stage 1 image builds, Stage 2 offline package builds) and
+`buildit-hub` (`buildit-signer`) runs through the `ContainerRuntime` trait,
+configured via YAML (`--config` / `BUILDIT_CONFIG`) while sensitive credentials
+remain strictly in environment variables:
 
 - **Bare-metal (`runtime.kind: docker`, `mount_mode: auto -> bind`)**: invokes
   the local Docker daemon with zero-copy `-v` bind mounts.
