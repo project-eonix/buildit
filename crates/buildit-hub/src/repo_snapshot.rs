@@ -90,7 +90,7 @@ pub fn discover_internal_repos(
     let base = internal_repo_base_url.trim_end_matches('/');
     let mut out = Vec::new();
     for (idx, tag) in tag_chain.iter().enumerate() {
-        let tag_dir = data_dir.join("repos").join(distro_profile_id).join(tag);
+        let tag_dir = data_dir.join("repo").join(distro_profile_id).join(tag);
         let index_digest = match family {
             DistroFamily::Rpm => sha256_file_if_exists(&tag_dir.join("repodata").join("repomd.xml"))
                 .or_else(|| {
@@ -454,7 +454,7 @@ mod tests {
     #[test]
     fn discovers_non_empty_internal_repos_only() {
         let dir = std::env::temp_dir().join(format!("buildit-snap-test-{}", uuid::Uuid::new_v4()));
-        let repodata = dir.join("repos/fedora-44/f44-build/repodata");
+        let repodata = dir.join("repo/fedora-44/f44-build/repodata");
         std::fs::create_dir_all(&repodata).unwrap();
         std::fs::write(repodata.join("repomd.xml"), b"<repomd/>").unwrap();
 

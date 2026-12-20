@@ -651,6 +651,15 @@ async fn promote_build(
                 Ok(res) => {
                     let prefix = format!("repo/{}/{dest_tag}", snapshot.distro_profile_id);
                     sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
+                    let _ = crate::repo_snapshot::resolve_or_refresh_snapshot(
+                        &state,
+                        &profile_dto.profile,
+                        &dest_tag,
+                        arch,
+                        false,
+                        false,
+                    )
+                    .await;
                     new_index_sha = Some(res.index_sha256);
                 }
                 Err(e) => {
@@ -3003,6 +3012,15 @@ async fn merge_side_tag(
             {
                 let prefix = format!("repo/{}/{dest_tag}", side.distro_profile_id);
                 sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
+                let _ = crate::repo_snapshot::resolve_or_refresh_snapshot(
+                    &state,
+                    &profile_dto.profile,
+                    &dest_tag,
+                    arch,
+                    false,
+                    false,
+                )
+                .await;
                 new_index_sha = Some(res.index_sha256);
             }
         }

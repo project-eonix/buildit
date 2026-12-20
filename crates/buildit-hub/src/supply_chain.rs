@@ -70,21 +70,68 @@ pub fn generate_spdx_sbom(build: &BuildRecord) -> Value {
         }));
     }
 
-    // Resolved build dependencies from BuildManifest
+    // Exact installed buildroot packages (preferred) or fallback to declared build deps
     if let Some(m) = &build.manifest {
-        for (idx, dep) in m.resolved_build_deps.iter().enumerate() {
-            let dep_id = format!("SPDXRef-BuildDep-{idx}");
-            packages.push(json!({
-                "SPDXID": dep_id,
-                "name": dep,
-                "downloadLocation": "NOASSERTION",
-                "filesAnalyzed": false
-            }));
-            relationships.push(json!({
-                "spdxElementId": root_spdx_id,
-                "relationshipType": "BUILD_DEPENDENCY_OF",
-                "relatedSpdxElement": dep_id
-            }));
+        if !m.installed_packages.is_empty() {
+            let ptype = purl_type(&build.distro_profile_id);
+            for (idx, pkg) in m.installed_packages.iter().enumerate() {
+                let dep_id = format!("SPDXRef-InstalledPkg-{idx}");
+                let ver = match pkg.release.as_deref() {
+                    Some(r) if !r.is_empty() => format!("{}-{r}", pkg.version),
+                    _ => pkg.version.clone(),
+                };
+                let arch_q = pkg
+                    .arch
+                    .as_deref()
+                    .map(|a| format!("&arch={a}"))
+                    .unwrap_or_default();
+                let purl = format!(
+                    "pkg:{ptype}/{}@{ver}?distro={}{arch_q}",
+                    pkg.name, build.distro_profile_id
+                );
+                let mut entry = json!({
+                    "SPDXID": dep_id,
+                    "name": pkg.name,
+                    "versionInfo": ver,
+                    "downloadLocation": "NOASSERTION",
+                    "filesAnalyzed": false,
+                    "comment": format!("source={}", pkg.source.as_str()),
+                    "externalRefs": [
+                        {
+                            "referenceCategory": "PACKAGE-MANAGER",
+                            "referenceType": "purl",
+                            "referenceLocator": purl
+                        }
+                    ]
+                });
+                if let Some(cs) = &pkg.checksum {
+                    entry["checksums"] = json!([{
+                        "algorithm": "SHA256",
+                        "checksumValue": cs.trim_start_matches("sha256:")
+                    }]);
+                }
+                packages.push(entry);
+                relationships.push(json!({
+                    "spdxElementId": dep_id,
+                    "relationshipType": "BUILD_DEPENDENCY_OF",
+                    "relatedSpdxElement": root_spdx_id
+                }));
+            }
+        } else {
+            for (idx, dep) in m.resolved_build_deps.iter().enumerate() {
+                let dep_id = format!("SPDXRef-BuildDep-{idx}");
+                packages.push(json!({
+                    "SPDXID": dep_id,
+                    "name": dep,
+                    "downloadLocation": "NOASSERTION",
+                    "filesAnalyzed": false
+                }));
+                relationships.push(json!({
+                    "spdxElementId": root_spdx_id,
+                    "relationshipType": "BUILD_DEPENDENCY_OF",
+                    "relatedSpdxElement": dep_id
+                }));
+            }
         }
     }
 
@@ -128,15 +175,52 @@ pub fn generate_cyclonedx_sbom(build: &BuildRecord) -> Value {
     }
 
     if let Some(m) = &build.manifest {
-        for dep in &m.resolved_build_deps {
-            components.push(json!({
-                "type": "library",
-                "name": dep,
-                "scope": "required",
-                "properties": [
-                    { "name": "buildit:dependency_role", "value": "build" }
-                ]
-            }));
+        if !m.installed_packages.is_empty() {
+            let ptype = purl_type(&build.distro_profile_id);
+            for pkg in &m.installed_packages {
+                let ver = match pkg.release.as_deref() {
+                    Some(r) if !r.is_empty() => format!("{}-{r}", pkg.version),
+                    _ => pkg.version.clone(),
+                };
+                let arch_q = pkg
+                    .arch
+                    .as_deref()
+                    .map(|a| format!("&arch={a}"))
+                    .unwrap_or_default();
+                let purl = format!(
+                    "pkg:{ptype}/{}@{ver}?distro={}{arch_q}",
+                    pkg.name, build.distro_profile_id
+                );
+                let mut comp = json!({
+                    "type": "library",
+                    "name": pkg.name,
+                    "version": ver,
+                    "purl": purl,
+                    "scope": "required",
+                    "properties": [
+                        { "name": "buildit:dependency_role", "value": "buildroot-installed" },
+                        { "name": "buildit:package_source", "value": pkg.source.as_str() }
+                    ]
+                });
+                if let Some(cs) = &pkg.checksum {
+                    comp["hashes"] = json!([{
+                        "alg": "SHA-256",
+                        "content": cs.trim_start_matches("sha256:")
+                    }]);
+                }
+                components.push(comp);
+            }
+        } else {
+            for dep in &m.resolved_build_deps {
+                components.push(json!({
+                    "type": "library",
+                    "name": dep,
+                    "scope": "required",
+                    "properties": [
+                        { "name": "buildit:dependency_role", "value": "build" }
+                    ]
+                }));
+            }
         }
     }
 
@@ -310,7 +394,26 @@ mod tests {
                 source_sha256: Some("cafebabe".into()),
                 resolved_build_deps: vec!["go".into(), "make".into()],
                 base_installed_packages: vec![],
-                installed_packages: vec![],
+                installed_packages: vec![
+                    buildit_core::InstalledPackage {
+                        name: "musl".into(),
+                        epoch: None,
+                        version: "1.2.5".into(),
+                        release: Some("r9".into()),
+                        arch: Some("aarch64".into()),
+                        checksum: Some("sha256:112233".into()),
+                        source: buildit_core::InstalledPackageSource::External,
+                    },
+                    buildit_core::InstalledPackage {
+                        name: "go".into(),
+                        epoch: None,
+                        version: "1.24.0".into(),
+                        release: Some("r0".into()),
+                        arch: Some("aarch64".into()),
+                        checksum: Some("sha256:445566".into()),
+                        source: buildit_core::InstalledPackageSource::External,
+                    },
+                ],
                 network_isolated: true,
                 compile_cache_mode: buildit_core::CompileCacheMode::Strict,
                 built_at: now,
@@ -344,6 +447,14 @@ mod tests {
         let cdx = generate_cyclonedx_sbom(&b);
         assert_eq!(cdx["bomFormat"], "CycloneDX");
         assert_eq!(cdx["specVersion"], "1.5");
+        assert!(cdx["components"].as_array().unwrap().iter().any(|c| {
+            c["name"] == "musl"
+                && c["version"] == "1.2.5-r9"
+                && c["purl"].as_str().unwrap().contains("pkg:apk/musl@1.2.5-r9")
+        }));
+        assert!(spdx["packages"].as_array().unwrap().iter().any(|p| {
+            p["name"] == "musl" && p["versionInfo"] == "1.2.5-r9"
+        }));
         assert_eq!(cdx["components"].as_array().unwrap().len(), 3);
 
         let slsa = generate_slsa_provenance(&b);
