@@ -27,7 +27,7 @@ JWTs, or configured SSO proxy headers) when `BUILDIT_AUTH_REQUIRED=1`.
 - `GET /api/v1/packages/{name}` - Package detail, tag bindings, and history
 - `GET /api/v1/packages/{name}/impacted-builds` - Reverse lookup of historical
   builds whose base or buildroot installed `{name}` (optional `version`,
-  `release`, `arch` filters)
+  `release`, `arch`, `distro` filters)
 
 ## Builds, Supply Chain, Reproducibility, and Diagnostics
 - `GET /api/v1/builds` - Filter builds (`distro`, `target`, `arch`, `state`,

@@ -3742,13 +3742,14 @@ async fn list_repo_snapshots(
     Query(q): Query<RepoSnapshotQuery>,
 ) -> Json<serde_json::Value> {
     let snaps = state.repo_snapshots.read().await;
-    let filtered: Vec<_> = snaps
+    let mut filtered: Vec<_> = snaps
         .iter()
         .filter(|s| q.distro.as_ref().is_none_or(|d| &s.distro_profile_id == d))
         .filter(|s| q.arch.as_ref().is_none_or(|a| &s.arch == a))
         .filter(|s| q.tag.as_ref().is_none_or(|t| &s.tag_name == t))
         .cloned()
         .collect();
+    filtered.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Json(json!({ "snapshots": filtered }))
 }
 
@@ -3845,6 +3846,7 @@ struct ImpactedBuildsQuery {
     version: Option<String>,
     release: Option<String>,
     arch: Option<String>,
+    distro: Option<String>,
 }
 
 async fn list_impacted_builds(
@@ -3853,13 +3855,20 @@ async fn list_impacted_builds(
     Query(q): Query<ImpactedBuildsQuery>,
 ) -> Json<serde_json::Value> {
     let envs = state.env_images.read().await.clone();
-    let builds = state.builds.read().await.clone();
+    let mut builds = state.builds.read().await.clone();
+    builds.sort_by(|a, b| b.created_at.cmp(&a.created_at));
 
     let mut matched_env_keys: std::collections::HashMap<
         String,
         (EnvLayerKind, Vec<buildit_core::InstalledPackage>),
     > = std::collections::HashMap::new();
     for env in &envs {
+        if q.distro
+            .as_ref()
+            .is_some_and(|d| &env.distro_profile_id != d)
+        {
+            continue;
+        }
         let hits: Vec<_> = env
             .installed_packages
             .iter()
@@ -3884,6 +3893,12 @@ async fn list_impacted_builds(
 
     let mut impacted = Vec::new();
     for b in &builds {
+        if q.distro
+            .as_ref()
+            .is_some_and(|d| &b.distro_profile_id != d)
+        {
+            continue;
+        }
         let mut matched_pkgs: Vec<buildit_core::InstalledPackage> = Vec::new();
         let mut matched_layers: Vec<&'static str> = Vec::new();
 
@@ -3956,6 +3971,7 @@ async fn list_impacted_builds(
             "version": q.version,
             "release": q.release,
             "arch": q.arch,
+            "distro": q.distro,
         },
         "count": impacted.len(),
         "impacted_builds": impacted,
@@ -4111,11 +4127,25 @@ mod tests {
                 version: Some("3.2.1".into()),
                 release: None,
                 arch: Some("x86_64".into()),
+                distro: Some("fedora-44".into()),
             }),
         )
         .await;
         assert_eq!(resp["count"], 1);
         assert_eq!(resp["impacted_builds"][0]["nvr"], "samplepkg-0.1.0-1.fc44");
+
+        let Json(wrong_distro) = list_impacted_builds(
+            State(state.clone()),
+            Path("openssl-libs".into()),
+            Query(ImpactedBuildsQuery {
+                version: Some("3.2.1".into()),
+                release: None,
+                arch: Some("x86_64".into()),
+                distro: Some("alpine-3.24".into()),
+            }),
+        )
+        .await;
+        assert_eq!(wrong_distro["count"], 0);
 
         let Json(miss) = list_impacted_builds(
             State(state),
@@ -4124,6 +4154,7 @@ mod tests {
                 version: Some("9.9.9".into()),
                 release: None,
                 arch: None,
+                distro: None,
             }),
         )
         .await;
