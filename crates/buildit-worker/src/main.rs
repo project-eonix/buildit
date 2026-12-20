@@ -204,25 +204,34 @@ async fn run_agent(cfg: WorkerFileConfig, token: Option<String>) -> Result<()> {
 
     let runtime: Box<dyn ContainerRuntime> = build_runtime(&cfg.runtime)?;
 
-    let mut req = client.post(&reg_url).json(&RegisterPayload {
-        name: &cfg.name,
-        arch: &cfg.arch,
-        runtime_kind: runtime.kind(),
-        concurrency: cfg.concurrency,
-    });
-    if let Some(tok) = &token {
-        req = req.bearer_auth(tok);
-    }
-    let resp = req.send().await.context("failed to register with buildit-hub")?;
-    if !resp.status().is_success() {
-        anyhow::bail!("worker registration failed: HTTP {}", resp.status());
-    }
-    let body: serde_json::Value = resp.json().await?;
-    let worker_id = body
-        .get("id")
-        .and_then(|v| v.as_str())
-        .context("missing worker id in register response")?
-        .to_string();
+    let worker_id = loop {
+        let mut req = client.post(&reg_url).json(&RegisterPayload {
+            name: &cfg.name,
+            arch: &cfg.arch,
+            runtime_kind: runtime.kind(),
+            concurrency: cfg.concurrency,
+        });
+        if let Some(tok) = &token {
+            req = req.bearer_auth(tok);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let body: serde_json::Value = resp.json().await?;
+                break body
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .context("missing worker id in register response")?
+                    .to_string();
+            }
+            Ok(resp) => {
+                warn!(status = %resp.status(), "worker registration rejected, retrying in 3s");
+            }
+            Err(e) => {
+                warn!(error = %e, url = %reg_url, "failed to reach buildit-hub for registration, retrying in 3s");
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    };
     info!(
         worker_id = %worker_id,
         name = %cfg.name,

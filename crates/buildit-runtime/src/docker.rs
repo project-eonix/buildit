@@ -286,7 +286,7 @@ impl DockerBuildKitRuntime {
                 builder.append_data(&mut hdr, &acc, std::io::empty())?;
             }
             if host_dir.exists() {
-                builder.append_dir_all(&target_rel, &host_dir)?;
+                append_dir_normalized(&mut builder, &host_dir, Path::new(&target_rel), writable)?;
             }
             builder.into_inner()
         })
@@ -542,4 +542,62 @@ impl ContainerRuntime for DockerBuildKitRuntime {
             }
         })
     }
+}
+
+fn append_dir_normalized(
+    builder: &mut tar::Builder<Vec<u8>>,
+    src_dir: &Path,
+    dst_rel: &Path,
+    writable: bool,
+) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(src_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        let target = dst_rel.join(entry.file_name());
+        if meta.is_dir() {
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Directory);
+            hdr.set_size(0);
+            hdr.set_mode(if writable { 0o777 } else { 0o755 });
+            hdr.set_uid(0);
+            hdr.set_gid(0);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, &target, std::io::empty())?;
+            append_dir_normalized(builder, &path, &target, writable)?;
+        } else if meta.file_type().is_symlink() {
+            let link_target = std::fs::read_link(&path)?;
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Symlink);
+            hdr.set_size(0);
+            hdr.set_mode(0o777);
+            hdr.set_uid(0);
+            hdr.set_gid(0);
+            builder.append_link(&mut hdr, &target, &link_target)?;
+        } else if meta.is_file() {
+            let data = std::fs::read(&path)?;
+            #[cfg(unix)]
+            let is_exec = {
+                use std::os::unix::fs::PermissionsExt;
+                meta.permissions().mode() & 0o111 != 0
+            };
+            #[cfg(not(unix))]
+            let is_exec = false;
+            let mode = match (writable, is_exec) {
+                (true, true) => 0o777,
+                (true, false) => 0o666,
+                (false, true) => 0o755,
+                (false, false) => 0o644,
+            };
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(mode);
+            hdr.set_uid(0);
+            hdr.set_gid(0);
+            hdr.set_cksum();
+            builder.append_data(&mut hdr, &target, data.as_slice())?;
+        }
+    }
+    Ok(())
 }
