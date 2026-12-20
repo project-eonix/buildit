@@ -151,8 +151,14 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/mirrors/{id}/sync", post(sync_mirror))
         // Artifacts & served package repositories
         .route("/artifacts/{build_id}/{filename}", get(download_artifact))
+        .route("/repo", get(serve_repo_root))
+        .route("/repo/", get(serve_repo_root))
+        .route("/repo/{distro}", get(serve_repo_distro))
+        .route("/repo/{distro}/", get(serve_repo_distro))
         .route("/repo/{distro}/{tag}/mirrorlist", get(serve_mirrorlist))
-        .route("/repo/{distro}/{tag}/{*path}", get(serve_repo_file))
+        .route("/repo/{distro}/{tag}", get(serve_repo_tag))
+        .route("/repo/{distro}/{tag}/", get(serve_repo_tag))
+        .route("/repo/{distro}/{tag}/{*path}", get(serve_repo_entry))
         .with_state(state)
 }
 
@@ -3636,35 +3642,579 @@ async fn download_artifact(
         .into_response())
 }
 
-async fn serve_repo_file(
-    State(state): State<AppState>,
-    Path((distro, tag, path)): Path<(String, String, String)>,
-) -> Result<Response, StatusCode> {
-    let key = format!("repo/{distro}/{tag}/{path}");
-    let bytes = state.store.get_bytes(&key).await.map_err(|_| StatusCode::NOT_FOUND)?;
-    let content_type = if path.ends_with(".xml") {
-        "application/xml"
-    } else if path.ends_with(".gz") {
-        "application/gzip"
-    } else {
-        "application/octet-stream"
+struct RepoDirEntry {
+    name: String,
+    is_dir: bool,
+    size_bytes: Option<u64>,
+    modified_utc: Option<String>,
+}
+
+fn is_valid_repo_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && !seg.contains('\0')
+}
+
+fn normalize_repo_subpath(raw: &str) -> Option<(Vec<String>, bool)> {
+    let is_dir = raw.ends_with('/');
+    let trimmed = if is_dir { &raw[..raw.len() - 1] } else { raw };
+    if trimmed.is_empty() {
+        return Some((Vec::new(), true));
+    }
+    let mut parts = Vec::new();
+    for seg in trimmed.split('/') {
+        if !is_valid_repo_segment(seg) {
+            return None;
+        }
+        parts.push(seg.to_string());
+    }
+    Some((parts, is_dir))
+}
+
+fn wants_html(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(http::header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+        return false;
     };
-    let cache_control = if path.contains("repodata") || path.ends_with("APKINDEX.tar.gz") {
-        "public, max-age=60"
+    for part in raw.split(',') {
+        let mut iter = part.split(';').map(str::trim);
+        let media = iter.next().unwrap_or("").to_ascii_lowercase();
+        if media == "text/html" || media == "application/xhtml+xml" {
+            let mut rejected = false;
+            for param in iter {
+                let kv = param.to_ascii_lowercase();
+                if let Some(q) = kv.strip_prefix("q=") {
+                    if q.trim().parse::<f32>().ok() == Some(0.0) {
+                        rejected = true;
+                    }
+                }
+            }
+            if !rejected {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn encode_url_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KiB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MiB", b / MIB)
     } else {
-        "public, max-age=86400"
-    };
-    let etag = format!("\"{}\"", hex::encode(Sha256::digest(&bytes)));
-    Ok((
+        format!("{:.2} GiB", b / GIB)
+    }
+}
+
+fn format_repo_display_path(segments: &[String]) -> String {
+    if segments.is_empty() {
+        "/repo/".to_string()
+    } else {
+        format!("/repo/{}/", segments.join("/"))
+    }
+}
+
+fn format_repo_href(segments: &[String], is_dir: bool) -> String {
+    if segments.is_empty() {
+        return "/repo/".to_string();
+    }
+    let joined = segments
+        .iter()
+        .map(|s| encode_url_segment(s))
+        .collect::<Vec<_>>()
+        .join("/");
+    if is_dir {
+        format!("/repo/{joined}/")
+    } else {
+        format!("/repo/{joined}")
+    }
+}
+
+fn render_repo_not_found(headers: &HeaderMap, request_path: &str) -> Response {
+    if wants_html(headers) {
+        let safe_path = escape_html(request_path);
+        let body = format!(
+            r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>404 Not Found — buildit</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0; padding: 48px 20px; background: #FFFFFF; color: #111827;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+    }}
+    main {{ max-width: 720px; margin: 0 auto; }}
+    .card {{
+      border: 1px solid #E5E7EB; border-radius: 8px; padding: 24px;
+      background: #F9FAFB;
+    }}
+    h1 {{ margin: 0 0 8px; font-size: 18px; font-weight: 600; }}
+    p {{ margin: 0 0 16px; font-size: 14px; color: #4B5563; }}
+    code {{
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px; color: #111827;
+    }}
+    a {{ color: #2563EB; text-decoration: none; font-size: 14px; font-weight: 500; }}
+    a:hover {{ text-decoration: underline; }}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="card">
+      <h1>404 Not Found</h1>
+      <p>No repository directory or file exists at <code>{safe_path}</code>.</p>
+      <a href="/repo/">Browse /repo/</a>
+    </div>
+  </main>
+</body>
+</html>
+"#
+        );
+        return (
+            StatusCode::NOT_FOUND,
+            [
+                (http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (http::header::VARY, "Accept"),
+            ],
+            body,
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        [
+            (http::header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (http::header::VARY, "Accept"),
+        ],
+        "404 Not Found\n".to_string(),
+    )
+        .into_response()
+}
+
+fn collect_dir_entries(state: &AppState, prefix: &str, keys: &[String]) -> Vec<RepoDirEntry> {
+    let mut map: BTreeMap<(bool, String), RepoDirEntry> = BTreeMap::new();
+    for key in keys {
+        let Some(rel) = key.strip_prefix(prefix) else {
+            continue;
+        };
+        if rel.is_empty() {
+            continue;
+        }
+        if let Some((dir_name, _)) = rel.split_once('/') {
+            if dir_name.is_empty() {
+                continue;
+            }
+            // false sorts directories before true (files).
+            map.entry((false, dir_name.to_string())).or_insert(RepoDirEntry {
+                name: dir_name.to_string(),
+                is_dir: true,
+                size_bytes: None,
+                modified_utc: None,
+            });
+        } else {
+            let (size_bytes, modified_utc) = state
+                .store
+                .resolve_local_path(key)
+                .and_then(|p| std::fs::metadata(p).ok())
+                .map(|m| {
+                    let size = Some(m.len());
+                    let mtime = m.modified().ok().map(|t| {
+                        chrono::DateTime::<Utc>::from(t)
+                            .format("%Y-%m-%d %H:%M:%S UTC")
+                            .to_string()
+                    });
+                    (size, mtime)
+                })
+                .unwrap_or((None, None));
+            map.entry((true, rel.to_string())).or_insert(RepoDirEntry {
+                name: rel.to_string(),
+                is_dir: false,
+                size_bytes,
+                modified_utc,
+            });
+        }
+    }
+    map.into_values().collect()
+}
+
+fn render_repo_listing(
+    headers: &HeaderMap,
+    segments: &[String],
+    entries: &[RepoDirEntry],
+) -> Response {
+    let display_path = format_repo_display_path(segments);
+
+    if wants_html(headers) {
+        let title = format!("Index of {display_path}");
+        let mut breadcrumbs = String::from(r#"<a href="/repo/">repo</a>"#);
+        let mut crumb_segs = Vec::new();
+        for seg in segments {
+            crumb_segs.push(seg.clone());
+            let href = format_repo_href(&crumb_segs, true);
+            breadcrumbs.push_str(r#"<span class="sep">/</span>"#);
+            breadcrumbs.push_str(&format!(
+                r#"<a href="{href}">{}</a>"#,
+                escape_html(seg)
+            ));
+        }
+
+        let folder_icon = r#"<svg class="icon dir" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M1.5 3.5a1 1 0 0 1 1-1h3.3l1.4 1.6h6.3a1 1 0 0 1 1 1v7.4a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V3.5Z"/></svg>"#;
+        let file_icon = r#"<svg class="icon file" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3.5 2h6l3 3v9a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1Z"/><path d="M9.5 2v3h3"/></svg>"#;
+
+        let mut rows = String::new();
+        if !segments.is_empty() {
+            let parent_href = format_repo_href(&segments[..segments.len() - 1], true);
+            rows.push_str(&format!(
+                r#"<tr><td class="name"><a href="{parent_href}">{folder_icon}<span>../</span></a></td><td class="size">—</td><td class="mtime">—</td></tr>"#
+            ));
+        }
+
+        if entries.is_empty() {
+            rows.push_str(
+                r#"<tr><td class="empty" colspan="3">Empty directory.</td></tr>"#,
+            );
+        } else {
+            for entry in entries {
+                let mut child_segs = segments.to_vec();
+                child_segs.push(entry.name.clone());
+                let href = format_repo_href(&child_segs, entry.is_dir);
+                let label = if entry.is_dir {
+                    format!("{}/", entry.name)
+                } else {
+                    entry.name.clone()
+                };
+                let icon = if entry.is_dir { folder_icon } else { file_icon };
+                let size = if entry.is_dir {
+                    "—".to_string()
+                } else {
+                    entry.size_bytes.map(format_bytes).unwrap_or_else(|| "—".into())
+                };
+                let mtime = entry.modified_utc.as_deref().unwrap_or("—");
+                rows.push_str(&format!(
+                    r#"<tr><td class="name"><a href="{href}">{icon}<span>{}</span></a></td><td class="size">{}</td><td class="mtime">{}</td></tr>"#,
+                    escape_html(&label),
+                    escape_html(&size),
+                    escape_html(mtime),
+                ));
+            }
+        }
+
+        let body = format!(
+            r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>{} — buildit</title>
+  <style>
+    * {{ box-sizing: border-box; }}
+    body {{
+      margin: 0; padding: 32px 20px 48px; background: #FFFFFF; color: #111827;
+      font-family: Inter, system-ui, -apple-system, sans-serif;
+    }}
+    main {{ max-width: 960px; margin: 0 auto; }}
+    header {{ margin-bottom: 20px; }}
+    .eyebrow {{
+      font-size: 12px; font-weight: 500; color: #6B7280; margin-bottom: 6px;
+      letter-spacing: 0.02em;
+    }}
+    .crumbs {{
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 16px; font-weight: 600; color: #111827; word-break: break-all;
+    }}
+    .crumbs a {{ color: #2563EB; text-decoration: none; }}
+    .crumbs a:hover {{ text-decoration: underline; }}
+    .crumbs .sep {{ color: #9CA3AF; margin: 0 4px; font-weight: 400; }}
+    .table-wrap {{
+      border: 1px solid #E5E7EB; border-radius: 8px; overflow: hidden;
+      background: #FFFFFF;
+    }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
+    thead {{ background: #F9FAFB; border-bottom: 1px solid #E5E7EB; }}
+    th {{
+      text-align: left; padding: 10px 14px; font-size: 12px; font-weight: 600;
+      color: #4B5563;
+    }}
+    th.size, td.size, th.mtime, td.mtime {{ white-space: nowrap; text-align: right; }}
+    td {{
+      padding: 9px 14px; border-top: 1px solid #E5E7EB;
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }}
+    tbody tr:hover {{ background: #F9FAFB; }}
+    tbody tr:first-child td {{ border-top: none; }}
+    td.name a {{
+      display: inline-flex; align-items: center; gap: 8px;
+      color: #2563EB; text-decoration: none; word-break: break-all;
+    }}
+    td.name a:hover {{ text-decoration: underline; }}
+    td.size, td.mtime {{ color: #6B7280; font-size: 12px; }}
+    td.empty {{ color: #6B7280; font-family: Inter, system-ui, -apple-system, sans-serif; padding: 20px 14px; }}
+    .icon {{ width: 15px; height: 15px; flex: 0 0 auto; }}
+    .icon.dir {{ color: #2563EB; }}
+    .icon.file {{ color: #6B7280; }}
+    footer {{ margin-top: 14px; font-size: 12px; color: #6B7280; }}
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="eyebrow">buildit repository index</div>
+      <div class="crumbs">/{breadcrumbs}/</div>
+    </header>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th class="size">Size</th>
+            <th class="mtime">Modified</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows}
+        </tbody>
+      </table>
+    </div>
+    <footer>{} {}</footer>
+  </main>
+</body>
+</html>
+"#,
+            escape_html(&title),
+            entries.len(),
+            if entries.len() == 1 { "item" } else { "items" }
+        );
+
+        return (
+            StatusCode::OK,
+            [
+                (http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (http::header::CACHE_CONTROL, "public, max-age=60"),
+                (http::header::VARY, "Accept"),
+            ],
+            body,
+        )
+            .into_response();
+    }
+
+    let mut lines = vec![format!("Index of {display_path}"), String::new()];
+    if entries.is_empty() {
+        lines.push("(empty)".to_string());
+    } else {
+        let name_width = entries
+            .iter()
+            .map(|e| e.name.len() + usize::from(e.is_dir))
+            .max()
+            .unwrap_or(0)
+            .min(64);
+        for entry in entries {
+            let label = if entry.is_dir {
+                format!("{}/", entry.name)
+            } else {
+                entry.name.clone()
+            };
+            if entry.is_dir {
+                lines.push(label);
+            } else if entry.size_bytes.is_some() || entry.modified_utc.is_some() {
+                let size = entry
+                    .size_bytes
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "-".into());
+                let mtime = entry.modified_utc.as_deref().unwrap_or("-");
+                lines.push(format!("{label:<name_width$}  {size:>10}  {mtime}"));
+            } else {
+                lines.push(label);
+            }
+        }
+    }
+    let body = format!("{}\n", lines.join("\n"));
+
+    (
         StatusCode::OK,
         [
-            (http::header::CONTENT_TYPE, content_type.to_string()),
-            (http::header::CACHE_CONTROL, cache_control.to_string()),
-            (http::header::ETAG, etag),
+            (http::header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (http::header::CACHE_CONTROL, "public, max-age=60"),
+            (http::header::VARY, "Accept"),
         ],
-        bytes,
+        body,
     )
-        .into_response())
+        .into_response()
+}
+
+async fn list_repo_prefix_checked(state: &AppState, prefix: &str) -> Result<Vec<String>, ()> {
+    if let Some(local) = state.store.resolve_local_path(prefix) {
+        if local.exists() && !local.is_dir() {
+            return Err(());
+        }
+    }
+    state.store.list_prefix(prefix).await.map_err(|_| ())
+}
+
+async fn serve_repo_root(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let prefix = "repo/";
+    let keys = list_repo_prefix_checked(&state, prefix)
+        .await
+        .unwrap_or_default();
+    let entries = collect_dir_entries(&state, prefix, &keys);
+    render_repo_listing(&headers, &[], &entries)
+}
+
+async fn serve_repo_distro(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(distro): Path<String>,
+) -> Response {
+    if !is_valid_repo_segment(&distro) {
+        return render_repo_not_found(&headers, &format!("/repo/{distro}/"));
+    }
+    let prefix = format!("repo/{distro}/");
+    let keys = match list_repo_prefix_checked(&state, &prefix).await {
+        Ok(k) => k,
+        Err(()) => return render_repo_not_found(&headers, &format!("/repo/{distro}/")),
+    };
+    let entries = collect_dir_entries(&state, &prefix, &keys);
+    if entries.is_empty() {
+        let known_profile = state.profiles.read().await.iter().any(|p| p.id == distro);
+        if !known_profile {
+            return render_repo_not_found(&headers, &format!("/repo/{distro}/"));
+        }
+    }
+    render_repo_listing(&headers, &[distro], &entries)
+}
+
+async fn serve_repo_tag(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((distro, tag)): Path<(String, String)>,
+) -> Response {
+    if !is_valid_repo_segment(&distro) || !is_valid_repo_segment(&tag) {
+        return render_repo_not_found(&headers, &format!("/repo/{distro}/{tag}/"));
+    }
+    let prefix = format!("repo/{distro}/{tag}/");
+    let keys = match list_repo_prefix_checked(&state, &prefix).await {
+        Ok(k) => k,
+        Err(()) => return render_repo_not_found(&headers, &format!("/repo/{distro}/{tag}/")),
+    };
+    let entries = collect_dir_entries(&state, &prefix, &keys);
+    if entries.is_empty() {
+        let known_tag = state
+            .tags
+            .read()
+            .await
+            .iter()
+            .any(|t| t.distro_profile_id == distro && t.name == tag);
+        if !known_tag {
+            return render_repo_not_found(&headers, &format!("/repo/{distro}/{tag}/"));
+        }
+    }
+    render_repo_listing(&headers, &[distro, tag], &entries)
+}
+
+async fn serve_repo_entry(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((distro, tag, path)): Path<(String, String, String)>,
+) -> Response {
+    let request_path = format!("/repo/{distro}/{tag}/{path}");
+    if !is_valid_repo_segment(&distro) || !is_valid_repo_segment(&tag) {
+        return render_repo_not_found(&headers, &request_path);
+    }
+    let Some((sub_segments, explicit_dir)) = normalize_repo_subpath(&path) else {
+        return render_repo_not_found(&headers, &request_path);
+    };
+    if sub_segments.is_empty() {
+        return serve_repo_tag(State(state), headers, Path((distro, tag))).await;
+    }
+
+    let rel_path = sub_segments.join("/");
+    let key = format!("repo/{distro}/{tag}/{rel_path}");
+
+    if !explicit_dir {
+        if let Ok(bytes) = state.store.get_bytes(&key).await {
+            let content_type = if rel_path.ends_with(".xml") {
+                "application/xml"
+            } else if rel_path.ends_with(".gz") {
+                "application/gzip"
+            } else if rel_path.ends_with(".zst") {
+                "application/zstd"
+            } else {
+                "application/octet-stream"
+            };
+            let cache_control =
+                if rel_path.contains("repodata") || rel_path.ends_with("APKINDEX.tar.gz") {
+                    "public, max-age=60"
+                } else {
+                    "public, max-age=86400"
+                };
+            let etag = format!("\"{}\"", hex::encode(Sha256::digest(&bytes)));
+            return (
+                StatusCode::OK,
+                [
+                    (http::header::CONTENT_TYPE, content_type.to_string()),
+                    (http::header::CACHE_CONTROL, cache_control.to_string()),
+                    (http::header::ETAG, etag),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
+    }
+
+    let prefix = format!("{key}/");
+    let keys = match list_repo_prefix_checked(&state, &prefix).await {
+        Ok(k) => k,
+        Err(()) => return render_repo_not_found(&headers, &request_path),
+    };
+    let entries = collect_dir_entries(&state, &prefix, &keys);
+    if entries.is_empty() {
+        return render_repo_not_found(&headers, &request_path);
+    }
+    let mut all_segments = Vec::with_capacity(2 + sub_segments.len());
+    all_segments.push(distro);
+    all_segments.push(tag);
+    all_segments.extend(sub_segments);
+    render_repo_listing(&headers, &all_segments, &entries)
 }
 
 async fn prometheus_metrics(State(state): State<AppState>) -> Response {
@@ -6002,5 +6552,207 @@ mod tests {
         let Json(child_logs) = get_task_logs(State(state), Path(child.id)).await.unwrap();
         assert_eq!(child_logs.len(), 1);
         assert_eq!(child_logs[0].line, "[repo] indexed");
+    }
+
+    #[tokio::test]
+    async fn repo_directory_listing_negotiates_html_and_text_and_returns_404() {
+        let state = test_state(false);
+        let data_dir = state.cfg.data_dir.clone();
+        state
+            .store
+            .put_bytes("repo/fedora-44/f44-candidate/Packages/demo-1.0-1.x86_64.rpm", b"rpmdata")
+            .await
+            .unwrap();
+        state
+            .store
+            .put_bytes("repo/fedora-44/f44-candidate/repodata/repomd.xml", b"<repomd/>")
+            .await
+            .unwrap();
+        state
+            .store
+            .put_bytes("repo/fedora-44/f44-candidate-other/README.txt", b"other")
+            .await
+            .unwrap();
+        state
+            .store
+            .put_bytes("repo/fedora-44/f44-candidate/a<b&\"c.txt", b"escaped")
+            .await
+            .unwrap();
+        state.tags.write().await.push(TagRecord {
+            id: Uuid::new_v4(),
+            name: "f44-empty".into(),
+            distro_profile_id: "fedora-44".into(),
+            parent_tags: vec![],
+            locked: false,
+            description: "empty tag".into(),
+            is_side_tag: false,
+            base_tag: None,
+            merged_at: None,
+            archived: false,
+        });
+
+        let web_dir = std::env::temp_dir().join(format!("buildit-web-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), b"<html>SPA</html>").unwrap();
+
+        let app = build_router(state)
+            .fallback_service(tower_http::services::ServeDir::new(&web_dir));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Root /repo/ plain text vs HTML.
+        let r = client.get(format!("{base}/repo/")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(
+            r.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/plain")
+        );
+        let body = r.text().await.unwrap();
+        assert!(body.contains("Index of /repo/"));
+        assert!(body.contains("fedora-44/"));
+
+        let r = client
+            .get(format!("{base}/repo/fedora-44/f44-candidate/"))
+            .header("accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(
+            r.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        assert_eq!(r.headers().get("vary").unwrap(), "Accept");
+        let html = r.text().await.unwrap();
+        assert!(html.contains("/repo/fedora-44/f44-candidate/Packages/"));
+        assert!(html.contains("/repo/fedora-44/f44-candidate/repodata/"));
+        assert!(!html.contains("f44-candidate-other"));
+        // Dangerous filename chars are HTML-escaped.
+        assert!(html.contains("a&lt;b&amp;&quot;c.txt"));
+        assert!(!html.contains("a<b&\"c.txt"));
+        // Directories appear before files.
+        assert!(html.find("Packages/").unwrap() < html.find("a&lt;b").unwrap());
+
+        // 2. Without trailing slash still lists directory as plain text.
+        let r = client
+            .get(format!("{base}/repo/fedora-44/f44-candidate"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let text = r.text().await.unwrap();
+        assert!(text.contains("Packages/"));
+        assert!(text.contains("repodata/"));
+        assert!(text.contains("7 B") || text.contains("a<b&\"c.txt"));
+
+        // 3. Subdirectory listing and exact file serving.
+        let r = client
+            .get(format!("{base}/repo/fedora-44/f44-candidate/repodata/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let text = r.text().await.unwrap();
+        assert!(text.contains("repomd.xml"));
+        assert!(text.contains("9 B"));
+
+        let r = client
+            .get(format!("{base}/repo/fedora-44/f44-candidate/repodata/repomd.xml"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers().get("content-type").unwrap(), "application/xml");
+        assert_eq!(r.text().await.unwrap(), "<repomd/>");
+
+        // 4. Mirrorlist route still takes precedence.
+        let r = client
+            .get(format!("{base}/repo/fedora-44/f44-candidate/mirrorlist"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(
+            r.text()
+                .await
+                .unwrap()
+                .contains("/repo/fedora-44/f44-candidate")
+        );
+
+        // 5. Configured empty tag returns 200 empty listing.
+        let r = client
+            .get(format!("{base}/repo/fedora-44/f44-empty/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert!(r.text().await.unwrap().contains("(empty)"));
+
+        // 6. Wrong paths return 404 (not SPA index.html).
+        for bad in [
+            "/repo/no-such-distro/",
+            "/repo/fedora-44/no-such-tag/",
+            "/repo/fedora-44/f44-candidate/missing/",
+            "/repo/fedora-44/f44-candidate/missing.rpm",
+            "/repo/fedora-44/f44-candidate/repodata/repomd.xml/",
+            "/repo/fedora-44/f44-candidate/%2e%2e/secret",
+            "/does-not-exist",
+            "/api/v1/does-not-exist",
+        ] {
+            let r = client.get(format!("{base}{bad}")).send().await.unwrap();
+            assert_eq!(r.status(), 404, "expected 404 for {bad}");
+            let body = r.text().await.unwrap();
+            assert!(!body.contains("SPA"), "unexpected SPA fallback for {bad}");
+        }
+
+        // 7. Browser Accept header still gets 404 status on bad repo path.
+        let r = client
+            .get(format!("{base}/repo/fedora-44/missing-tag/"))
+            .header("accept", "text/html")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        assert!(r.text().await.unwrap().contains("404 Not Found"));
+
+        // 8. SPA root still serves index.html.
+        let r = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.text().await.unwrap(), "<html>SPA</html>");
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+        let _ = std::fs::remove_dir_all(&web_dir);
+    }
+
+    #[test]
+    fn wants_html_respects_q_zero() {
+        let mut h = HeaderMap::new();
+        assert!(!wants_html(&h));
+        h.insert(http::header::ACCEPT, "*/*".parse().unwrap());
+        assert!(!wants_html(&h));
+        h.insert(
+            http::header::ACCEPT,
+            "text/html,application/xhtml+xml,*/*;q=0.8".parse().unwrap(),
+        );
+        assert!(wants_html(&h));
+        h.insert(
+            http::header::ACCEPT,
+            "text/html;q=0, text/plain;q=1".parse().unwrap(),
+        );
+        assert!(!wants_html(&h));
     }
 }
