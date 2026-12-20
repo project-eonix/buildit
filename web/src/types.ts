@@ -9,6 +9,93 @@ export type BuildState =
   | "failed"
   | "canceled";
 
+export type RepoMutability = "immutable" | "mutable";
+export type RepoSyncPolicy = "pinned" | "tracking";
+export type InstalledPackageSource = "external" | "internal";
+
+export interface InstalledPackage {
+  name: string;
+  epoch?: string | null;
+  version: string;
+  release?: string | null;
+  arch?: string | null;
+  checksum?: string | null;
+  source: InstalledPackageSource;
+}
+
+export interface InternalRepoDef {
+  tag: string;
+  url: string;
+  index_digest: string;
+  public_key_url?: string | null;
+  priority: number;
+}
+
+export interface ExternalRepoDigest {
+  name: string;
+  url: string;
+  mutability: RepoMutability;
+  sync_policy: RepoSyncPolicy;
+  metadata_sha256: string;
+  checked_at: string;
+}
+
+export interface RepoSnapshotRecord {
+  id: string;
+  base_snapshot_id: string;
+  distro_profile_id: string;
+  tag_name: string;
+  arch: string;
+  external_repos: ExternalRepoDigest[];
+  internal_repos: InternalRepoDef[];
+  created_at: string;
+}
+
+export interface RepoSnapshotsResponse {
+  snapshots: RepoSnapshotRecord[];
+}
+
+export interface RefreshRepoSnapshotsResponse {
+  refreshed: number;
+  lazy_base_build: boolean;
+  snapshots: RepoSnapshotRecord[];
+}
+
+export interface EnvImagePackagesResponse {
+  env_key: string;
+  layer_kind: "buildroot" | "base";
+  distro_profile_id: string;
+  arch: string;
+  repo_snapshot_id: string | null;
+  count: number;
+  installed_packages: InstalledPackage[];
+}
+
+export interface ImpactedBuildEntry {
+  build_id: string;
+  package_name: string;
+  nvr: string;
+  distro_profile_id: string;
+  target_name: string;
+  state: BuildState;
+  env_key: string | null;
+  matched_layers: string[];
+  matched_packages: InstalledPackage[];
+  created_at: string;
+}
+
+export interface ImpactedBuildsResponse {
+  query: {
+    package: string;
+    version: string | null;
+    release: string | null;
+    arch: string | null;
+    distro: string | null;
+  };
+  count: number;
+  impacted_builds: ImpactedBuildEntry[];
+}
+
 export interface PackageSummary {
   id: string;
   name: string;
@@ -44,15 +131,22 @@ export interface BuildManifest {
   env_key: string;
   env_image_ref: string;
   env_image_digest: string | null;
+  base_image_size_bytes?: number | null;
+  env_image_size_bytes?: number | null;
   env_cache_hit: boolean;
   base_cache_hit: boolean;
+  base_repo_snapshot_id?: string;
   repo_snapshot_id: string;
+  internal_repos?: InternalRepoDef[];
   source_uri: string;
   source_ref: string;
   source_commit: string | null;
   source_sha256: string | null;
   resolved_build_deps: string[];
+  base_installed_packages?: InstalledPackage[];
+  installed_packages?: InstalledPackage[];
   network_isolated: boolean;
+  compile_cache_mode?: "strict" | "fast";
   built_at: string;
 }
 
@@ -104,6 +198,14 @@ export interface LogEntry {
   timestamp: string;
 }
 
+export interface DistroRepositoryDef {
+  name: string;
+  url_template: string;
+  enabled: boolean;
+  mutability?: RepoMutability;
+  sync_policy?: RepoSyncPolicy | null;
+}
+
 export interface DistroProfileDto {
   id: string;
   raw_yaml: string;
@@ -116,7 +218,7 @@ export interface DistroProfileDto {
     bootstrap_image: string | null;
     base_packages: string[];
   };
-  repositories: { name: string; url_template: string; enabled: boolean }[];
+  repositories: DistroRepositoryDef[];
 }
 
 export interface TagRecord {
@@ -126,6 +228,9 @@ export interface TagRecord {
   parent_tags: string[];
   locked: boolean;
   description: string;
+  is_side_tag?: boolean;
+  base_tag?: string | null;
+  archived?: boolean;
 }
 
 export interface TargetRecord {
@@ -146,11 +251,14 @@ export interface EnvImageRecord {
   buildroot_mode: "repo-scratch" | "base-image";
   repo_snapshot_id: string | null;
   oci_ref: string;
+  oci_digest?: string | null;
   deps: string[];
+  installed_packages?: InstalledPackage[];
   size_bytes: number;
   hit_count: number;
   pinned: boolean;
   last_used_at: string;
+  created_at?: string;
 }
 
 export interface WorkerRecord {

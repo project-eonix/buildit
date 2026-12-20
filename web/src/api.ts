@@ -4,12 +4,17 @@ import type {
   BuildRecord,
   ChainBuildRecord,
   DistroProfileDto,
+  EnvImagePackagesResponse,
   EnvImageRecord,
+  ImpactedBuildsResponse,
+  InstalledPackage,
   MassRebuildRecord,
   MirrorRecord,
   OverviewStats,
   PackageSummary,
   PublicKeyMeta,
+  RefreshRepoSnapshotsResponse,
+  RepoSnapshotsResponse,
   ReproReport,
   SideTagSummary,
   TagRecord,
@@ -39,6 +44,17 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+function buildQuery(params: Record<string, string | undefined | null>): string {
+  const sp = new URLSearchParams();
+  for (const [key, val] of Object.entries(params)) {
+    if (val && val.trim()) {
+      sp.set(key, val.trim());
+    }
+  }
+  const s = sp.toString();
+  return s ? `?${s}` : "";
+}
+
 export const api = {
   overview: () => req<OverviewStats>("/api/v1/overview"),
   packages: () => req<PackageSummary[]>("/api/v1/packages"),
@@ -49,13 +65,25 @@ export const api = {
     default_ref: string;
     owner: string;
   }) => req<PackageSummary>("/api/v1/packages", { method: "POST", body: JSON.stringify(body) }),
+  impactedBuilds: (
+    pkgName: string,
+    filters?: { version?: string; release?: string; arch?: string; distro?: string }
+  ) =>
+    req<ImpactedBuildsResponse>(
+      `/api/v1/packages/${encodeURIComponent(pkgName.trim())}/impacted-builds${buildQuery({
+        version: filters?.version,
+        release: filters?.release,
+        arch: filters?.arch,
+        distro: filters?.distro,
+      })}`
+    ),
   addTagPackage: (tag: string, body: { package_name: string; owner: string; blocked: boolean }) =>
     req(`/api/v1/tags/${encodeURIComponent(tag)}/packages`, {
       method: "POST",
       body: JSON.stringify(body),
     }),
   builds: (params?: string) => req<BuildRecord[]>(`/api/v1/builds${params ? `?${params}` : ""}`),
-  build: (id: string) => req<BuildRecord>(`/api/v1/builds/${id}`),
+  build: (id: string) => req<BuildRecord>(`/api/v1/builds/${encodeURIComponent(id)}`),
   submitBuild: (body: {
     target_name: string;
     package_name: string;
@@ -69,8 +97,10 @@ export const api = {
   }) => req<BuildRecord>("/api/v1/builds", { method: "POST", body: JSON.stringify(body) }),
   uploadBuild: (form: FormData) =>
     req<BuildRecord>("/api/v1/builds/upload", { method: "POST", body: form }),
-  rebuild: (id: string) => req<BuildRecord>(`/api/v1/builds/${id}/rebuild`, { method: "POST" }),
-  cancel: (id: string) => req<BuildRecord>(`/api/v1/builds/${id}/cancel`, { method: "POST" }),
+  rebuild: (id: string) =>
+    req<BuildRecord>(`/api/v1/builds/${encodeURIComponent(id)}/rebuild`, { method: "POST" }),
+  cancel: (id: string) =>
+    req<BuildRecord>(`/api/v1/builds/${encodeURIComponent(id)}/cancel`, { method: "POST" }),
   promote: (tag: string, build_id: string) =>
     req<BuildRecord>(`/api/v1/tags/${encodeURIComponent(tag)}/promote`, {
       method: "POST",
@@ -84,7 +114,27 @@ export const api = {
     }),
   tags: () => req<TagRecord[]>("/api/v1/tags"),
   targets: () => req<TargetRecord[]>("/api/v1/targets"),
+  repoSnapshots: (filters?: { distro?: string; arch?: string; tag?: string }) =>
+    req<RepoSnapshotsResponse>(
+      `/api/v1/repo-snapshots${buildQuery({
+        distro: filters?.distro,
+        arch: filters?.arch,
+        tag: filters?.tag,
+      })}`
+    ),
+  refreshRepoSnapshots: (body?: {
+    distro_profile_id?: string | null;
+    tag_name?: string | null;
+    arch?: string | null;
+    force_pinned?: boolean;
+  }) =>
+    req<RefreshRepoSnapshotsResponse>("/api/v1/repo-snapshots/refresh", {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    }),
   envImages: () => req<EnvImageRecord[]>("/api/v1/env-images"),
+  envImagePackages: (envKey: string) =>
+    req<EnvImagePackagesResponse>(`/api/v1/env-images/${encodeURIComponent(envKey)}/packages`),
   pinEnv: (key: string, pinned: boolean) =>
     req<EnvImageRecord>(`/api/v1/env-images/${encodeURIComponent(key)}/pin`, {
       method: "POST",
@@ -98,18 +148,23 @@ export const api = {
         body: JSON.stringify({ dry_run }),
       }
     ),
-  warmEnv: () =>
+  warmEnv: (body?: { distro_profile_id?: string | null; arch?: string | null }) =>
     req<{ warmed: unknown[] }>("/api/v1/env-images/warm", {
       method: "POST",
-      body: JSON.stringify({}),
+      body: JSON.stringify(body ?? {}),
     }),
-  diagnostics: (id: string) => req<BuildDiagnostics>(`/api/v1/builds/${id}/diagnostics`),
-  reproReports: (id: string) => req<ReproReport[]>(`/api/v1/builds/${id}/reproducibility`),
+  diagnostics: (id: string) =>
+    req<BuildDiagnostics>(`/api/v1/builds/${encodeURIComponent(id)}/diagnostics`),
+  reproReports: (id: string) =>
+    req<ReproReport[]>(`/api/v1/builds/${encodeURIComponent(id)}/reproducibility`),
   verifyRepro: (id: string) =>
-    req<{ status: string; rebuild_id?: string }>(`/api/v1/builds/${id}/verify-repro`, {
-      method: "POST",
-      body: JSON.stringify({}),
-    }),
+    req<{ status: string; rebuild_id?: string }>(
+      `/api/v1/builds/${encodeURIComponent(id)}/verify-repro`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    ),
   sideTags: () => req<SideTagSummary[]>("/api/v1/side-tags"),
   createSideTag: (body: { base_tag: string; name?: string }) =>
     req("/api/v1/side-tags", { method: "POST", body: JSON.stringify(body) }),
@@ -126,7 +181,7 @@ export const api = {
   upsertMirror: (body: { name: string; region: string; base_url: string; sync_mode: string }) =>
     req<MirrorRecord>("/api/v1/mirrors", { method: "POST", body: JSON.stringify(body) }),
   syncMirror: (id: string) =>
-    req<MirrorRecord>(`/api/v1/mirrors/${id}/sync`, { method: "POST" }),
+    req<MirrorRecord>(`/api/v1/mirrors/${encodeURIComponent(id)}/sync`, { method: "POST" }),
   keys: () => req<PublicKeyMeta[]>("/api/v1/keys"),
   workers: () => req<WorkerRecord[]>("/api/v1/workers"),
   webhooks: () => req<WebhookRecord[]>("/api/v1/webhooks"),
@@ -149,4 +204,34 @@ export function formatBytes(bytes: number): string {
   const mb = kb / 1024;
   if (mb < 1024) return `${mb.toFixed(1)} MB`;
   return `${(mb / 1024).toFixed(2)} GB`;
+}
+
+export function formatPackageVersion(pkg: InstalledPackage): string {
+  let out = "";
+  if (pkg.epoch && pkg.epoch !== "0") {
+    out += `${pkg.epoch}:`;
+  }
+  out += pkg.version;
+  if (pkg.release) {
+    out += `-${pkg.release}`;
+  }
+  return out;
+}
+
+export function formatPackageFull(pkg: InstalledPackage): string {
+  const base = `${pkg.name}-${formatPackageVersion(pkg)}`;
+  return pkg.arch ? `${base}.${pkg.arch}` : base;
+}
+
+export function formatShortHash(hash: string | null | undefined, head = 16): string {
+  if (!hash) return "—";
+  if (hash.length <= head + 4) return hash;
+  return `${hash.slice(0, head)}…`;
+}
+
+export function formatTimestamp(ts: string | null | undefined): string {
+  if (!ts) return "—";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return ts;
+  return d.toLocaleString();
 }
