@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use buildit_core::{
     BaseEnvCacheSpec, BuildContext, BuildrootMode, ContainerStep, DistroDriver, DistroFamily,
-    DistroProfile, DriverError, EnvCacheSpec, RenderedCommand, RepoIndexRequest, SignAlgo,
-    SignRequest, normalize_deps,
+    DistroProfile, DriverError, EnvCacheSpec, InstalledPackage, InstalledPackageSource,
+    InternalRepoDef, RenderedCommand, RepoIndexRequest, SignAlgo, SignRequest, normalize_deps,
 };
 
 pub struct FedoraDriver;
@@ -13,7 +13,25 @@ impl FedoraDriver {
         let mut out = String::new();
         for (name, url) in repos {
             out.push_str(&format!(
-                "[{name}]\nname=buildit-{name}\nbaseurl={url}\nenabled=1\ngpgcheck=0\nmetadata_expire=never\n\n"
+                "[{name}]\nname=buildit-{name}\nbaseurl={url}\nenabled=1\ngpgcheck=0\npriority=50\nmetadata_expire=never\n\n"
+            ));
+        }
+        out
+    }
+
+    fn render_internal_repo_files(repos: &[InternalRepoDef]) -> String {
+        let mut out = String::new();
+        for r in repos {
+            let prio = if r.priority == 0 { 10 } else { r.priority };
+            let (gpgcheck, gpgkey_line) = if r.public_key_url.is_some() {
+                ("1", "gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-buildit\n")
+            } else {
+                ("0", "")
+            };
+            out.push_str(&format!(
+                "[buildit-internal-{tag}]\nname=buildit-internal-{tag}\nbaseurl={url}\nenabled=1\ngpgcheck={gpgcheck}\nrepo_gpgcheck=0\n{gpgkey_line}priority={prio}\nmetadata_expire=0\n\n",
+                tag = r.tag,
+                url = r.url,
             ));
         }
         out
@@ -145,6 +163,25 @@ LABEL org.buildit.layer="base" \
             profile.profile_key(),
             spec.arch
         );
+        if !spec.internal_repos.is_empty() {
+            let internal_text = Self::render_internal_repo_files(&spec.internal_repos)
+                .replace('\\', "\\\\")
+                .replace('\n', "\\n");
+            let key_fetch = spec
+                .internal_repos
+                .iter()
+                .find_map(|r| r.public_key_url.as_deref())
+                .map(|pk| {
+                    format!(
+                        "mkdir -p /etc/pki/rpm-gpg && (curl -fsSL {} -o /etc/pki/rpm-gpg/RPM-GPG-KEY-buildit || true) && ",
+                        Self::shell_escape(pk)
+                    )
+                })
+                .unwrap_or_default();
+            df.push_str(&format!(
+                "RUN {key_fetch}printf '{internal_text}' > /etc/yum.repos.d/buildit-internal.repo\n"
+            ));
+        }
         if !spec.sorted_build_deps.is_empty() {
             let escaped: Vec<String> = spec
                 .sorted_build_deps
@@ -201,6 +238,61 @@ LABEL org.buildit.layer="base" \
             .filter(|l| !l.trim().is_empty())
             .filter(|l| !l.contains("rpmlib("));
         normalize_deps(lines)
+    }
+
+    fn installed_packages_command(&self, _profile: &DistroProfile) -> Option<Vec<String>> {
+        Some(vec![
+            "rpm".into(),
+            "-qa".into(),
+            "--qf".into(),
+            "%{NAME}\t%{EPOCHNUM}\t%{VERSION}\t%{RELEASE}\t%{ARCH}\t%{SHA256HEADER}\n".into(),
+        ])
+    }
+
+    fn parse_installed_packages(&self, raw_stdout: &str) -> Vec<InstalledPackage> {
+        let mut pkgs: Vec<InstalledPackage> = raw_stdout
+            .lines()
+            .filter_map(|line| {
+                let parts: Vec<&str> = line.trim().split('\t').collect();
+                if parts.len() < 4 || parts[0].is_empty() {
+                    return None;
+                }
+                let epoch = parts
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && *s != "(none)")
+                    .map(ToString::to_string);
+                let release = parts
+                    .get(3)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && *s != "(none)")
+                    .map(ToString::to_string);
+                let arch = parts
+                    .get(4)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && *s != "(none)")
+                    .map(ToString::to_string);
+                let checksum = parts
+                    .get(5)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty() && *s != "(none)")
+                    .map(|s| format!("sha256:{s}"));
+                Some(InstalledPackage {
+                    name: parts[0].trim().to_string(),
+                    epoch,
+                    version: parts[2].trim().to_string(),
+                    release,
+                    arch,
+                    checksum,
+                    source: InstalledPackageSource::External,
+                })
+            })
+            .collect();
+        pkgs.sort_by(|a, b| {
+            (&a.name, &a.epoch, &a.version, &a.release, &a.arch)
+                .cmp(&(&b.name, &b.epoch, &b.version, &b.release, &b.arch))
+        });
+        pkgs
     }
 
     fn sign_command(&self, req: &SignRequest, profile: &DistroProfile) -> Option<RenderedCommand> {

@@ -129,4 +129,76 @@ repo:
 "#;
         assert!(parse_and_validate_profile(raw).is_err());
     }
+
+    #[test]
+    fn stage1_injects_internal_repos_with_higher_priority_and_parses_installed_packages() {
+        use buildit_core::{BaseEnvCacheSpec, EnvCacheSpec, InternalRepoDef};
+        use std::collections::BTreeMap;
+
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+        let profiles = load_profiles_dir(&dir).unwrap();
+
+        let fedora = profiles.iter().find(|p| p.id == "fedora").unwrap();
+        let f_driver = driver_for_family(fedora.family);
+        let f_base = BaseEnvCacheSpec::from_profile(fedora, "x86_64", "base-snap-1", "1");
+        let f_env = EnvCacheSpec::from_base_deps_and_repos(
+            &f_base,
+            "snap-1",
+            &["libfoo-devel".into()],
+            vec![InternalRepoDef {
+                tag: "f44-build".into(),
+                url: "http://host.docker.internal:8080/repo/fedora-44/f44-build".into(),
+                index_digest: "sha256:abcd".into(),
+                public_key_url: Some("http://host.docker.internal:8080/keys/dev-gpg-rpm.pub".into()),
+                priority: 10,
+            }],
+            BTreeMap::new(),
+        );
+        let f_df = f_driver
+            .render_buildroot_dockerfile("reg/base:1", &f_env, fedora)
+            .unwrap();
+        assert!(f_df.contains("buildit-internal.repo"));
+        assert!(f_df.contains("priority=10"));
+        assert!(f_df.contains("RPM-GPG-KEY-buildit"));
+
+        let rpm_pkgs = f_driver.parse_installed_packages(
+            "zlib\t0\t1.3.1\t2.fc44\tx86_64\tabcd1234\ngcc\t0\t14.2.1\t1.fc44\tx86_64\tdeadbeef\n",
+        );
+        assert_eq!(rpm_pkgs.len(), 2);
+        assert_eq!(rpm_pkgs[0].name, "gcc");
+        assert_eq!(rpm_pkgs[0].nevra(), "gcc-14.2.1-1.fc44.x86_64");
+        assert_eq!(rpm_pkgs[1].checksum.as_deref(), Some("sha256:abcd1234"));
+
+        let alpine = profiles.iter().find(|p| p.id == "alpine").unwrap();
+        let a_driver = driver_for_family(alpine.family);
+        let a_base = BaseEnvCacheSpec::from_profile(alpine, "aarch64", "base-snap-2", "1");
+        let a_env = EnvCacheSpec::from_base_deps_and_repos(
+            &a_base,
+            "snap-2",
+            &["libbar-dev".into()],
+            vec![InternalRepoDef {
+                tag: "alpine-3.24-build".into(),
+                url: "http://host.docker.internal:8080/repo/alpine-3.24/alpine-3.24-build".into(),
+                index_digest: "sha256:ef01".into(),
+                public_key_url: Some("http://host.docker.internal:8080/keys/dev-abuild-rsa.pub".into()),
+                priority: 10,
+            }],
+            BTreeMap::new(),
+        );
+        let a_df = a_driver
+            .render_buildroot_dockerfile("reg/base:2", &a_env, alpine)
+            .unwrap();
+        assert!(a_df.contains("buildit-dev.rsa.pub"));
+        assert!(a_df.contains("/etc/apk/repositories"));
+
+        let apk_pkgs = a_driver.parse_installed_packages(
+            "C:Q1abc==\nP:musl\nV:1.2.5-r9\nA:aarch64\n\nC:Q1def==\nP:busybox\nV:1.37.0-r4\nA:aarch64\n",
+        );
+        assert_eq!(apk_pkgs.len(), 2);
+        assert_eq!(apk_pkgs[0].name, "busybox");
+        assert_eq!(apk_pkgs[0].version, "1.37.0");
+        assert_eq!(apk_pkgs[0].release.as_deref(), Some("r4"));
+        assert_eq!(apk_pkgs[1].name, "musl");
+        assert_eq!(apk_pkgs[1].checksum.as_deref(), Some("Q1abc=="));
+    }
 }

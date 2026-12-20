@@ -4,15 +4,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use buildit_core::{
     CompileCacheConfig, CompileCacheMode, ContainerRuntime, DistroProfile, ImageBuildSpec,
-    RuntimeLogLine, WorkerFileConfig,
+    InternalRepoDef, RuntimeLogLine, WorkerFileConfig,
 };
-use buildit_distro::load_profile_file;
+use buildit_distro::{driver_for_family, load_profile_file};
 use buildit_runtime::{DockerBuildKitRuntime, build_runtime};
 use buildit_storage::OciRegistryClient;
 use buildit_worker::{
-    PipelineExecutionRequest, build_pipeline_plan, classify_artifact_kind,
-    clone_and_prepare_git_source, collect_package_artifacts, extract_deps_sandboxed,
-    run_build_pipeline, sha256_file,
+    PipelineExecutionRequest, build_pipeline_plan, build_pipeline_plan_with_repos,
+    classify_artifact_kind, clone_and_prepare_git_source, collect_installed_packages,
+    collect_package_artifacts, extract_deps_sandboxed, run_build_pipeline, sha256_file,
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -85,7 +85,11 @@ struct LeasedTask {
     package_name: String,
     nvr: String,
     arch: String,
+    #[serde(default)]
+    base_repo_snapshot_id: String,
     repo_snapshot_id: String,
+    #[serde(default)]
+    internal_repos: Vec<InternalRepoDef>,
     source_uri: String,
     source_ref: String,
     profile_yaml: String,
@@ -156,7 +160,9 @@ async fn main() -> Result<()> {
                 package_name,
                 profile: loaded.clone(),
                 arch,
+                base_repo_snapshot_id: snapshot.clone(),
                 repo_snapshot_id: snapshot,
+                internal_repos: Vec::new(),
                 registry,
                 source_uri,
                 source_ref,
@@ -381,12 +387,19 @@ async fn execute_leased_task(
     // Ensure base image exists FIRST so Stage 0 sandboxed dep extraction always has
     // distro tooling (e.g. `rpmspec` in Fedora base, `sh`/`APKBUILD` in Alpine base),
     // even when minimal `bootstrap_image` lacks `rpm-build`.
-    let base_plan = build_pipeline_plan(
+    let effective_base_snap = if task.base_repo_snapshot_id.is_empty() {
+        task.repo_snapshot_id.clone()
+    } else {
+        task.base_repo_snapshot_id.clone()
+    };
+    let base_plan = build_pipeline_plan_with_repos(
         &profile,
         &task.arch,
+        &effective_base_snap,
         &task.repo_snapshot_id,
         &cfg.registry,
         &[],
+        task.internal_repos.clone(),
         BTreeMap::new(),
     )?;
     let base_ready = if oci.head_manifest(&base_plan.base_image_ref).await.ok().flatten().is_some() {
@@ -429,6 +442,19 @@ async fn execute_leased_task(
             .await?;
         runtime.push_image(&base_plan.base_image_ref).await?;
     }
+    let prebuilt_base_pkgs = if !base_ready {
+        let driver = driver_for_family(profile.family);
+        collect_installed_packages(
+            runtime,
+            &base_plan.base_image_ref,
+            driver.as_ref(),
+            &profile,
+            None,
+        )
+        .await
+    } else {
+        Vec::new()
+    };
 
     // Stage 0 sandboxed dep extraction via ContainerRuntime (NEVER swallow errors!)
     let mut deps =
@@ -458,7 +484,9 @@ async fn execute_leased_task(
         package_name: task.package_name.clone(),
         profile: profile.clone(),
         arch: task.arch.clone(),
+        base_repo_snapshot_id: effective_base_snap,
         repo_snapshot_id: task.repo_snapshot_id.clone(),
+        internal_repos: task.internal_repos.clone(),
         registry: cfg.registry.clone(),
         source_uri: task.source_uri.clone(),
         source_ref: task.source_ref.clone(),
@@ -481,6 +509,9 @@ async fn execute_leased_task(
 
     let mut manifest = run_build_pipeline(&req, runtime, oci, Some(log_tx)).await?;
     manifest.base_cache_hit = base_ready;
+    if manifest.base_installed_packages.is_empty() && !prebuilt_base_pkgs.is_empty() {
+        manifest.base_installed_packages = prebuilt_base_pkgs;
+    }
     let _ = log_pump.await;
 
     // Upload built artifacts (.apk / .rpm / .src.rpm) to hub

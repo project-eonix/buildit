@@ -4,8 +4,9 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use buildit_core::{
     BaseEnvCacheSpec, BindMount, BuildContext, BuildManifest, CompileCacheConfig,
-    CompileCacheMode, ContainerRuntime, DistroProfile, ENV_KEY_SCHEMA_VERSION, EnvCacheSpec,
-    ImageBuildSpec, RunOptions, RuntimeLogLine, format_oci_ref,
+    CompileCacheMode, ContainerRuntime, ContainerStep, DistroDriver, DistroProfile,
+    ENV_KEY_SCHEMA_VERSION, EnvCacheSpec, ImageBuildSpec, InstalledPackage, InternalRepoDef,
+    RunOptions, RuntimeLogLine, format_oci_ref,
 };
 use buildit_distro::driver_for_family;
 use buildit_storage::OciRegistryClient;
@@ -34,11 +35,47 @@ pub fn build_pipeline_plan(
     resolved_deps: &[String],
     env_flags: BTreeMap<String, String>,
 ) -> Result<PipelinePlan> {
+    build_pipeline_plan_with_repos(
+        profile,
+        arch,
+        repo_snapshot_id,
+        repo_snapshot_id,
+        registry,
+        resolved_deps,
+        Vec::new(),
+        env_flags,
+    )
+}
+
+/// Dual-layer planning step decoupling external `base_repo_snapshot_id` from
+/// full `repo_snapshot_id` (external + internal tag chain).
+#[allow(clippy::too_many_arguments)]
+pub fn build_pipeline_plan_with_repos(
+    profile: &DistroProfile,
+    arch: &str,
+    base_repo_snapshot_id: &str,
+    repo_snapshot_id: &str,
+    registry: &str,
+    resolved_deps: &[String],
+    internal_repos: Vec<InternalRepoDef>,
+    env_flags: BTreeMap<String, String>,
+) -> Result<PipelinePlan> {
     let driver = driver_for_family(profile.family);
+    let base_snap = if base_repo_snapshot_id.is_empty() {
+        repo_snapshot_id
+    } else {
+        base_repo_snapshot_id
+    };
     let base_spec =
-        BaseEnvCacheSpec::from_profile(profile, arch, repo_snapshot_id, driver.driver_version());
+        BaseEnvCacheSpec::from_profile(profile, arch, base_snap, driver.driver_version());
     let base_env_key = base_spec.compute_key();
-    let env_spec = EnvCacheSpec::from_base_and_deps(&base_spec, resolved_deps, env_flags);
+    let env_spec = EnvCacheSpec::from_base_deps_and_repos(
+        &base_spec,
+        repo_snapshot_id,
+        resolved_deps,
+        internal_repos,
+        env_flags,
+    );
     let env_key = env_spec.compute_key();
 
     let profile_key = profile.profile_key();
@@ -70,7 +107,9 @@ pub struct PipelineExecutionRequest {
     pub package_name: String,
     pub profile: DistroProfile,
     pub arch: String,
+    pub base_repo_snapshot_id: String,
     pub repo_snapshot_id: String,
+    pub internal_repos: Vec<InternalRepoDef>,
     pub registry: String,
     pub source_uri: String,
     pub source_ref: String,
@@ -93,12 +132,19 @@ pub async fn run_build_pipeline(
     log_tx: Option<mpsc::Sender<RuntimeLogLine>>,
 ) -> Result<BuildManifest> {
     let driver = driver_for_family(req.profile.family);
-    let plan = build_pipeline_plan(
+    let base_snap_id = if req.base_repo_snapshot_id.is_empty() {
+        req.repo_snapshot_id.clone()
+    } else {
+        req.base_repo_snapshot_id.clone()
+    };
+    let plan = build_pipeline_plan_with_repos(
         &req.profile,
         &req.arch,
+        &base_snap_id,
         &req.repo_snapshot_id,
         &req.registry,
         &req.resolved_deps,
+        req.internal_repos.clone(),
         BTreeMap::new(),
     )?;
 
@@ -119,6 +165,8 @@ pub async fn run_build_pipeline(
     let mut buildroot_cache_hit = false;
     let mut base_cache_hit = false;
     let mut env_digest: Option<String> = None;
+    let mut base_installed_packages: Vec<InstalledPackage> = Vec::new();
+    let mut installed_packages: Vec<InstalledPackage> = Vec::new();
 
     if let Ok(Some(digest)) = oci.head_manifest(&plan.buildroot_image_ref).await {
         emit(
@@ -215,6 +263,22 @@ pub async fn run_build_pipeline(
             if req.push_to_registry {
                 runtime.push_image(&plan.base_image_ref).await?;
             }
+            base_installed_packages = collect_installed_packages(
+                runtime,
+                &plan.base_image_ref,
+                driver.as_ref(),
+                &req.profile,
+                req.platform.as_deref(),
+            )
+            .await;
+            emit(
+                &log_tx,
+                format!(
+                    "[inventory] captured {} installed packages from base image",
+                    base_installed_packages.len()
+                ),
+            )
+            .await;
         }
 
         // Build buildroot image layered on top of base image
@@ -243,6 +307,22 @@ pub async fn run_build_pipeline(
         if req.push_to_registry {
             runtime.push_image(&plan.buildroot_image_ref).await?;
         }
+        installed_packages = collect_installed_packages(
+            runtime,
+            &plan.buildroot_image_ref,
+            driver.as_ref(),
+            &req.profile,
+            req.platform.as_deref(),
+        )
+        .await;
+        emit(
+            &log_tx,
+            format!(
+                "[inventory] captured {} installed packages from buildroot image",
+                installed_packages.len()
+            ),
+        )
+        .await;
     }
 
     // 3. Stage 2: offline isolated package build (--network=none enforced)
@@ -364,16 +444,16 @@ pub async fn run_build_pipeline(
         env_image_size_bytes,
         env_cache_hit: buildroot_cache_hit,
         base_cache_hit,
-        base_repo_snapshot_id: req.repo_snapshot_id.clone(),
+        base_repo_snapshot_id: base_snap_id,
         repo_snapshot_id: req.repo_snapshot_id.clone(),
-        internal_repos: Vec::new(),
+        internal_repos: req.internal_repos.clone(),
         source_uri: req.source_uri.clone(),
         source_ref: req.source_ref.clone(),
         source_commit: req.source_commit.clone(),
         source_sha256: req.source_sha256.clone(),
         resolved_build_deps: plan.env_spec.sorted_build_deps,
-        base_installed_packages: Vec::new(),
-        installed_packages: Vec::new(),
+        base_installed_packages,
+        installed_packages,
         network_isolated: true,
         compile_cache_mode: cache_mode,
         built_at: Utc::now(),
@@ -381,6 +461,59 @@ pub async fn run_build_pipeline(
 
     write_manifest(&req.output_dir, &manifest).await?;
     Ok(manifest)
+}
+
+/// Run the distro driver's installed-package query inside a built image with
+/// `--network=none` and parse the resulting package inventory.
+pub async fn collect_installed_packages(
+    runtime: &dyn ContainerRuntime,
+    image_ref: &str,
+    driver: &dyn DistroDriver,
+    profile: &DistroProfile,
+    platform: Option<&str>,
+) -> Vec<InstalledPackage> {
+    let Some(cmd) = driver.installed_packages_command(profile) else {
+        return Vec::new();
+    };
+    let (tx, mut rx) = mpsc::channel::<RuntimeLogLine>(512);
+    let collector = tokio::spawn(async move {
+        let mut out = String::new();
+        while let Some(line) = rx.recv().await {
+            if line.stream == "stdout" {
+                out.push_str(&line.line);
+                out.push('\n');
+            }
+        }
+        out
+    });
+
+    let res = runtime
+        .run_step(
+            RunOptions {
+                image: image_ref.to_string(),
+                step: ContainerStep {
+                    name: "inventory".into(),
+                    command: cmd,
+                    workdir: "/".into(),
+                    user: Some("65534:65534".into()),
+                    env: BTreeMap::new(),
+                    network_enabled: false,
+                },
+                mounts: Vec::new(),
+                memory_limit_mb: Some(512),
+                cpus: None,
+                timeout_secs: 60,
+                platform: platform.map(ToString::to_string),
+            },
+            Some(tx),
+        )
+        .await;
+
+    let raw = collector.await.unwrap_or_default();
+    if res.is_err() {
+        return Vec::new();
+    }
+    driver.parse_installed_packages(&raw)
 }
 
 async fn write_manifest(out_dir: &Path, manifest: &BuildManifest) -> Result<()> {
@@ -484,7 +617,9 @@ mod tests {
             package_name: "samplepkg".into(),
             profile,
             arch: "x86_64".into(),
+            base_repo_snapshot_id: "base-snap-1".into(),
             repo_snapshot_id: "snap-1".into(),
+            internal_repos: vec![],
             registry: "127.0.0.1:1".into(), // unreachable -> falls back to local mock
             source_uri: "https://git.example.com/org/samplepkg".into(),
             source_ref: "v0.1.0".into(),
@@ -517,7 +652,9 @@ mod tests {
         assert_eq!(m1.base_image_size_bytes, Some(12_345_678));
         assert_eq!(m1.env_image_size_bytes, Some(45_678_901));
         assert_eq!(rt.built_tags.lock().unwrap().len(), 2);
-        assert_eq!(*rt.ran_network_flags.lock().unwrap(), vec![false, false]);
+        let flags = rt.ran_network_flags.lock().unwrap();
+        assert!(flags.len() >= 2);
+        assert!(flags.iter().all(|&f| !f));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

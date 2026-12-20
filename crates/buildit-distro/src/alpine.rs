@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use buildit_core::{
     BaseEnvCacheSpec, BuildContext, BuildrootMode, ContainerStep, DistroDriver, DistroFamily,
-    DistroProfile, DriverError, EnvCacheSpec, RenderedCommand, RepoIndexRequest, SignAlgo,
-    SignRequest, normalize_deps,
+    DistroProfile, DriverError, EnvCacheSpec, InstalledPackage, InstalledPackageSource,
+    RenderedCommand, RepoIndexRequest, SignAlgo, SignRequest, normalize_deps,
 };
 
 pub struct AlpineDriver;
@@ -135,6 +135,25 @@ LABEL org.buildit.layer="base" \
             profile.profile_key(),
             spec.arch
         );
+        if !spec.internal_repos.is_empty() {
+            let internal_lines: Vec<String> =
+                spec.internal_repos.iter().map(|r| r.url.clone()).collect();
+            let internal_text = format!("{}\\n", internal_lines.join("\\n"));
+            let key_fetch = spec
+                .internal_repos
+                .iter()
+                .find_map(|r| r.public_key_url.as_deref())
+                .map(|pk| {
+                    format!(
+                        "mkdir -p /etc/apk/keys && (wget -q -O /etc/apk/keys/buildit-dev.rsa.pub {} || true) && ",
+                        Self::shell_escape(pk)
+                    )
+                })
+                .unwrap_or_default();
+            df.push_str(&format!(
+                "RUN {key_fetch}printf '{internal_text}' > /tmp/buildit-internal.repos && cat /etc/apk/repositories >> /tmp/buildit-internal.repos && mv /tmp/buildit-internal.repos /etc/apk/repositories\n"
+            ));
+        }
         if !spec.sorted_build_deps.is_empty() {
             let escaped: Vec<String> = spec
                 .sorted_build_deps
@@ -191,6 +210,75 @@ LABEL org.buildit.layer="base" \
     fn parse_dep_output(&self, raw_stdout: &str) -> Vec<String> {
         let tokens = raw_stdout.split_whitespace();
         normalize_deps(tokens)
+    }
+
+    fn installed_packages_command(&self, _profile: &DistroProfile) -> Option<Vec<String>> {
+        Some(vec!["cat".into(), "/lib/apk/db/installed".into()])
+    }
+
+    fn parse_installed_packages(&self, raw_stdout: &str) -> Vec<InstalledPackage> {
+        let mut pkgs = Vec::new();
+        let mut name: Option<String> = None;
+        let mut version_raw: Option<String> = None;
+        let mut arch: Option<String> = None;
+        let mut checksum: Option<String> = None;
+
+        let flush = |pkgs: &mut Vec<InstalledPackage>,
+                     name: &mut Option<String>,
+                     version_raw: &mut Option<String>,
+                     arch: &mut Option<String>,
+                     checksum: &mut Option<String>| {
+            if let (Some(n), Some(v_raw)) = (name.take(), version_raw.take()) {
+                let (ver, rel) = if let Some(idx) = v_raw.rfind("-r") {
+                    let suffix = &v_raw[idx + 2..];
+                    if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                        (v_raw[..idx].to_string(), Some(format!("r{suffix}")))
+                    } else {
+                        (v_raw, None)
+                    }
+                } else {
+                    (v_raw, None)
+                };
+                pkgs.push(InstalledPackage {
+                    name: n,
+                    epoch: None,
+                    version: ver,
+                    release: rel,
+                    arch: arch.take(),
+                    checksum: checksum.take(),
+                    source: InstalledPackageSource::External,
+                });
+            } else {
+                *name = None;
+                *version_raw = None;
+                *arch = None;
+                *checksum = None;
+            }
+        };
+
+        for line in raw_stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                flush(&mut pkgs, &mut name, &mut version_raw, &mut arch, &mut checksum);
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("P:") {
+                name = Some(rest.to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("V:") {
+                version_raw = Some(rest.to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("A:") {
+                arch = Some(rest.to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("C:") {
+                checksum = Some(rest.to_string());
+            }
+        }
+        flush(&mut pkgs, &mut name, &mut version_raw, &mut arch, &mut checksum);
+
+        pkgs.sort_by(|a, b| {
+            (&a.name, &a.version, &a.release, &a.arch)
+                .cmp(&(&b.name, &b.version, &b.release, &b.arch))
+        });
+        pkgs
     }
 
     fn sign_command(&self, req: &SignRequest, profile: &DistroProfile) -> Option<RenderedCommand> {
