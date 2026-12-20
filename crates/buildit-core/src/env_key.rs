@@ -3,9 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::model::{BuildrootMode, DistroProfile};
+use crate::model::{BuildrootMode, DistroProfile, InternalRepoDef};
 
-pub const ENV_KEY_SCHEMA_VERSION: u32 = 1;
+pub const ENV_KEY_SCHEMA_VERSION: u32 = 2;
 
 /// Normalize dependency list: trim whitespace, drop empty/comment lines,
 /// deduplicate, and sort lexicographically for deterministic hashing.
@@ -53,6 +53,8 @@ pub struct EnvCacheSpec {
     pub buildroot_mode: BuildrootMode,
     pub repo_snapshot_id: String,
     pub sorted_build_deps: Vec<String>,
+    #[serde(default)]
+    pub internal_repos: Vec<InternalRepoDef>,
     pub env_flags: BTreeMap<String, String>,
 }
 
@@ -91,6 +93,22 @@ impl EnvCacheSpec {
         build_deps: &[String],
         env_flags: BTreeMap<String, String>,
     ) -> Self {
+        Self::from_base_deps_and_repos(
+            base,
+            base.repo_snapshot_id.clone(),
+            build_deps,
+            Vec::new(),
+            env_flags,
+        )
+    }
+
+    pub fn from_base_deps_and_repos(
+        base: &BaseEnvCacheSpec,
+        full_repo_snapshot_id: impl Into<String>,
+        build_deps: &[String],
+        internal_repos: Vec<InternalRepoDef>,
+        env_flags: BTreeMap<String, String>,
+    ) -> Self {
         Self {
             schema_version: ENV_KEY_SCHEMA_VERSION,
             base_env_key: base.compute_key(),
@@ -99,8 +117,9 @@ impl EnvCacheSpec {
             arch: base.arch.clone(),
             driver_version: base.driver_version.clone(),
             buildroot_mode: base.buildroot_mode,
-            repo_snapshot_id: base.repo_snapshot_id.clone(),
+            repo_snapshot_id: full_repo_snapshot_id.into(),
             sorted_build_deps: normalize_deps(build_deps),
+            internal_repos,
             env_flags,
         }
     }
@@ -142,6 +161,8 @@ mod tests {
                 name: "main".into(),
                 url_template: "https://mirrors.tuna.tsinghua.edu.cn/alpine/v{version}/main".into(),
                 enabled: true,
+                mutability: RepoMutability::Mutable,
+                sync_policy: Some(RepoSyncPolicy::Tracking),
             }],
             source: SourceConfig {
                 recipe_file: "APKBUILD".into(),
@@ -197,5 +218,74 @@ mod tests {
         .compute_key();
         assert_ne!(k1, k2);
         assert_ne!(k1, k3);
+    }
+
+    #[test]
+    fn internal_repo_change_invalidates_buildroot_but_preserves_base_key() {
+        let profile = sample_alpine_profile();
+        let base = BaseEnvCacheSpec::from_profile(&profile, "x86_64", "ext-snap-001", "1");
+        let base_key = base.compute_key();
+
+        let env_no_internal = EnvCacheSpec::from_base_deps_and_repos(
+            &base,
+            "full-snap-001",
+            &["python3".into()],
+            vec![],
+            BTreeMap::new(),
+        );
+        let env_with_internal = EnvCacheSpec::from_base_deps_and_repos(
+            &base,
+            "full-snap-002",
+            &["python3".into()],
+            vec![InternalRepoDef {
+                tag: "alpine-3.24-build".into(),
+                url: "http://hub:8080/repo/alpine-3.24/alpine-3.24-build/x86_64".into(),
+                index_digest: "sha256:abcd".into(),
+                public_key_url: None,
+                priority: 10,
+            }],
+            BTreeMap::new(),
+        );
+        assert_eq!(env_no_internal.base_env_key, base_key);
+        assert_eq!(env_with_internal.base_env_key, base_key);
+        assert_ne!(env_no_internal.compute_key(), env_with_internal.compute_key());
+    }
+
+    #[test]
+    fn repo_mutability_defaults_sync_policy_and_nevra_formats_cleanly() {
+        let imm = RepositoryDef {
+            name: "fedora".into(),
+            url_template: "https://example.com/{version}/{arch}".into(),
+            enabled: true,
+            mutability: RepoMutability::Immutable,
+            sync_policy: None,
+        };
+        assert_eq!(imm.effective_sync_policy(), RepoSyncPolicy::Pinned);
+
+        let mut_repo = RepositoryDef {
+            name: "updates".into(),
+            url_template: "https://example.com/{version}/{arch}".into(),
+            enabled: true,
+            mutability: RepoMutability::Mutable,
+            sync_policy: None,
+        };
+        assert_eq!(mut_repo.effective_sync_policy(), RepoSyncPolicy::Tracking);
+
+        let rpm = InstalledPackage {
+            name: "gcc".into(),
+            epoch: Some("0".into()),
+            version: "14.2.1".into(),
+            release: Some("1.fc44".into()),
+            arch: Some("x86_64".into()),
+            checksum: Some("sha256:1234".into()),
+            source: InstalledPackageSource::External,
+        };
+        assert_eq!(rpm.nevra(), "gcc-14.2.1-1.fc44.x86_64");
+
+        let rpm_epoch = InstalledPackage {
+            epoch: Some("2".into()),
+            ..rpm
+        };
+        assert_eq!(rpm_epoch.nevra(), "gcc-2:14.2.1-1.fc44.x86_64");
     }
 }

@@ -28,9 +28,13 @@ repositories:
   - name: fedora
     url_template: "https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/{version}/Everything/{arch}/os/"
     enabled: true
+    mutability: immutable
+    sync_policy: pinned
   - name: updates
     url_template: "https://mirrors.tuna.tsinghua.edu.cn/fedora/updates/{version}/Everything/{arch}/"
     enabled: true
+    mutability: mutable
+    sync_policy: tracking
 source:
   recipe_file: "*.spec"
   dep_extract_cmd: "rpmspec -q --buildrequires --srpm *.spec"

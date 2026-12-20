@@ -677,6 +677,7 @@ impl Db {
                     oci_ref: r.get("oci_ref"),
                     oci_digest: r.get("oci_digest"),
                     deps,
+                    installed_packages: Vec::new(),
                     size_bytes: r.get::<i64, _>("size_bytes").max(0) as u64,
                     hit_count: r.get::<i64, _>("hit_count").max(0) as u64,
                     pinned: r.get("pinned"),

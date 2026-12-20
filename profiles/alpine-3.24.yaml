@@ -21,9 +21,13 @@ repositories:
   - name: main
     url_template: "https://mirrors.tuna.tsinghua.edu.cn/alpine/v{version}/main"
     enabled: true
+    mutability: mutable
+    sync_policy: tracking
   - name: community
     url_template: "https://mirrors.tuna.tsinghua.edu.cn/alpine/v{version}/community"
     enabled: true
+    mutability: mutable
+    sync_policy: tracking
 source:
   recipe_file: "APKBUILD"
   dep_extract_cmd: "sh -c '. ./APKBUILD && printf \"%s\\n\" $makedepends $checkdepends'"

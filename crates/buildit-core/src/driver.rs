@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::env_key::{BaseEnvCacheSpec, EnvCacheSpec};
-use crate::model::{DistroFamily, DistroProfile};
+use crate::model::{DistroFamily, DistroProfile, InstalledPackage};
 
 #[derive(Debug, Error)]
 pub enum DriverError {
@@ -89,6 +89,17 @@ pub trait DistroDriver: Send + Sync {
 
     /// Parse raw stdout from Stage 0 dep extraction into normalized dependency strings.
     fn parse_dep_output(&self, raw_stdout: &str) -> Vec<String>;
+
+    /// Command run inside a built base or buildroot image (with `--network=none`)
+    /// to dump every installed package for inventory tracking.
+    fn installed_packages_command(&self, _profile: &DistroProfile) -> Option<Vec<String>> {
+        None
+    }
+
+    /// Parse raw stdout from `installed_packages_command` into structured records.
+    fn parse_installed_packages(&self, _raw_stdout: &str) -> Vec<InstalledPackage> {
+        Vec::new()
+    }
 
     /// Command specification used by isolated `buildit-signer` to sign built artifacts.
     fn sign_command(&self, req: &SignRequest, profile: &DistroProfile) -> Option<RenderedCommand>;

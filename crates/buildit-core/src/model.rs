@@ -156,12 +156,66 @@ pub enum EnvLayerKind {
     Base,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoMutability {
+    Immutable,
+    #[default]
+    Mutable,
+}
+
+impl RepoMutability {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Immutable => "immutable",
+            Self::Mutable => "mutable",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoSyncPolicy {
+    Pinned,
+    Tracking,
+}
+
+impl RepoSyncPolicy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pinned => "pinned",
+            Self::Tracking => "tracking",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum InstalledPackageSource {
+    #[default]
+    External,
+    Internal,
+}
+
+impl InstalledPackageSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::External => "external",
+            Self::Internal => "internal",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepositoryDef {
     pub name: String,
     pub url_template: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub mutability: RepoMutability,
+    #[serde(default)]
+    pub sync_policy: Option<RepoSyncPolicy>,
 }
 
 fn default_true() -> bool {
@@ -173,6 +227,95 @@ impl RepositoryDef {
         self.url_template
             .replace("{version}", version)
             .replace("{arch}", arch)
+    }
+
+    pub fn effective_sync_policy(&self) -> RepoSyncPolicy {
+        if let Some(policy) = self.sync_policy {
+            return policy;
+        }
+        match self.mutability {
+            RepoMutability::Immutable => RepoSyncPolicy::Pinned,
+            RepoMutability::Mutable => RepoSyncPolicy::Tracking,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InternalRepoDef {
+    pub tag: String,
+    pub url: String,
+    pub index_digest: String,
+    #[serde(default)]
+    pub public_key_url: Option<String>,
+    #[serde(default)]
+    pub priority: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalRepoDigest {
+    pub name: String,
+    pub url: String,
+    pub mutability: RepoMutability,
+    pub sync_policy: RepoSyncPolicy,
+    pub metadata_sha256: String,
+    pub checked_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepoSnapshotRecord {
+    pub id: String,
+    pub base_snapshot_id: String,
+    pub distro_profile_id: String,
+    pub tag_name: String,
+    pub arch: String,
+    #[serde(default)]
+    pub external_repos: Vec<ExternalRepoDigest>,
+    #[serde(default)]
+    pub internal_repos: Vec<InternalRepoDef>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledPackage {
+    pub name: String,
+    #[serde(default)]
+    pub epoch: Option<String>,
+    pub version: String,
+    #[serde(default)]
+    pub release: Option<String>,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub checksum: Option<String>,
+    #[serde(default)]
+    pub source: InstalledPackageSource,
+}
+
+impl InstalledPackage {
+    pub fn nevra(&self) -> String {
+        let mut out = self.name.clone();
+        out.push('-');
+        if let Some(ep) = self.epoch.as_deref()
+            && !ep.is_empty()
+            && ep != "0"
+        {
+            out.push_str(ep);
+            out.push(':');
+        }
+        out.push_str(&self.version);
+        if let Some(rel) = self.release.as_deref()
+            && !rel.is_empty()
+        {
+            out.push('-');
+            out.push_str(rel);
+        }
+        if let Some(arch) = self.arch.as_deref()
+            && !arch.is_empty()
+        {
+            out.push('.');
+            out.push_str(arch);
+        }
+        out
     }
 }
 
@@ -257,6 +400,8 @@ pub struct EnvImageRecord {
     pub oci_ref: String,
     pub oci_digest: Option<String>,
     pub deps: Vec<String>,
+    #[serde(default)]
+    pub installed_packages: Vec<InstalledPackage>,
     pub size_bytes: u64,
     pub hit_count: u64,
     pub pinned: bool,
@@ -294,12 +439,20 @@ pub struct BuildManifest {
     pub env_image_size_bytes: Option<u64>,
     pub env_cache_hit: bool,
     pub base_cache_hit: bool,
+    #[serde(default)]
+    pub base_repo_snapshot_id: String,
     pub repo_snapshot_id: String,
+    #[serde(default)]
+    pub internal_repos: Vec<InternalRepoDef>,
     pub source_uri: String,
     pub source_ref: String,
     pub source_commit: Option<String>,
     pub source_sha256: Option<String>,
     pub resolved_build_deps: Vec<String>,
+    #[serde(default)]
+    pub base_installed_packages: Vec<InstalledPackage>,
+    #[serde(default)]
+    pub installed_packages: Vec<InstalledPackage>,
     pub network_isolated: bool,
     #[serde(default)]
     pub compile_cache_mode: CompileCacheMode,

@@ -223,6 +223,7 @@ mod tests {
             oci_ref: format!("127.0.0.1:5000/env:{key}"),
             oci_digest: None,
             deps: vec![],
+            installed_packages: vec![],
             size_bytes: size,
             hit_count: 2,
             pinned,
