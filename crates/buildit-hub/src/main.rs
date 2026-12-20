@@ -169,6 +169,7 @@ async fn main() -> Result<()> {
 
     let cfg = HubConfig {
         registry: file_cfg.registry.clone(),
+        registry_insecure: file_cfg.registry_insecure,
         data_dir: file_cfg.data_dir.clone(),
         signer: file_cfg.signer.clone(),
         runtime: file_cfg.runtime.clone(),
@@ -187,6 +188,7 @@ async fn main() -> Result<()> {
     let state = AppState::bootstrap(file_cfg.profiles_dir.clone(), cfg, admin_token, db);
     state.ensure_storage_ready().await;
     state.hydrate_from_db().await;
+    state.spawn_env_image_size_backfill();
     repo_snapshot::spawn_repo_snapshot_prober(state.clone(), repo_probe_interval_secs);
 
     let web_dist = file_cfg.web_dist_dir.clone();

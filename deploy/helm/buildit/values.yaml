@@ -32,6 +32,7 @@ hub:
   databaseUrl: ""
   adminToken: ""
   registry: "registry.buildit.svc.cluster.local:5000"
+  registryInsecure: false
   internalRepoBaseUrl: ""
   publicBaseUrl: ""
   repoProbeIntervalSecs: 300

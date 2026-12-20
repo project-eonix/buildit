@@ -464,6 +464,9 @@ pub struct HubFileConfig {
     pub web_dist_dir: PathBuf,
     #[serde(default = "default_registry")]
     pub registry: String,
+    /// Allow plain HTTP or self-signed TLS when querying the OCI registry.
+    #[serde(default)]
+    pub registry_insecure: bool,
     /// Externally reachable base URL of buildit-hub (used for mirrorlists,
     /// webhook commit status links, and SBOM/SLSA URIs).
     #[serde(default)]
@@ -507,6 +510,7 @@ impl Default for HubFileConfig {
             data_dir: default_data_dir(),
             web_dist_dir: default_web_dist_dir(),
             registry: default_registry(),
+            registry_insecure: false,
             public_base_url: None,
             internal_repo_base_url: None,
             repo_probe_interval_secs: default_repo_probe_interval_secs(),

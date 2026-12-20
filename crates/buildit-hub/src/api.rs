@@ -1941,10 +1941,20 @@ async fn warm_env_images(
                 arch,
                 &format!("base-{}", &base_key[..16]),
             );
+            let probed_size = state
+                .oci
+                .manifest_size_bytes(&base_ref, buildit_storage::oci_platform_for_arch(arch))
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
             let now = Utc::now();
             let record = {
                 let mut envs = state.env_images.write().await;
                 if let Some(existing) = envs.iter_mut().find(|e| e.env_key == base_key) {
+                    if existing.size_bytes == 0 && probed_size > 0 {
+                        existing.size_bytes = probed_size;
+                    }
                     existing.last_used_at = now;
                     existing.clone()
                 } else {
@@ -1960,7 +1970,7 @@ async fn warm_env_images(
                         oci_digest: None,
                         deps: pdto.profile.buildroot.base_packages.clone(),
                         installed_packages: Vec::new(),
-                        size_bytes: 0,
+                        size_bytes: probed_size,
                         hit_count: 0,
                         pinned: false,
                         last_used_at: now,
@@ -4416,6 +4426,7 @@ mod tests {
             PathBuf::from("../../profiles"),
             HubConfig {
                 registry: "127.0.0.1:5000".into(),
+                registry_insecure: false,
                 data_dir: std::env::temp_dir().join(format!("buildit-hub-test-{}", Uuid::new_v4())),
                 signer: buildit_core::SignerFileConfig {
                     public_keys_dir: PathBuf::from("../../.dev-secrets"),

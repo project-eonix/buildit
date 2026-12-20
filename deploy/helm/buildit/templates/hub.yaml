@@ -77,6 +77,7 @@ data:
     profiles_dir: {{ $profilesDir | quote }}
     data_dir: "/var/lib/buildit"
     registry: {{ .Values.hub.registry | quote }}
+    registry_insecure: {{ or .Values.hub.registryInsecure .Values.worker.registryInsecure }}
     internal_repo_base_url: {{ $internalRepoUrl | quote }}
     {{- if .Values.hub.publicBaseUrl }}
     public_base_url: {{ .Values.hub.publicBaseUrl | quote }}

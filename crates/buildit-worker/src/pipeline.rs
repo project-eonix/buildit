@@ -9,7 +9,7 @@ use buildit_core::{
     RunOptions, RuntimeLogLine, WorkerLimitsConfig, format_oci_ref,
 };
 use buildit_distro::driver_for_family;
-use buildit_storage::OciRegistryClient;
+use buildit_storage::{OciRegistryClient, oci_platform_for_arch};
 use chrono::Utc;
 use tokio::sync::mpsc;
 use tracing::info;
@@ -123,6 +123,30 @@ pub struct PipelineExecutionRequest {
     pub push_to_registry: bool,
     pub compile_cache: Option<CompileCacheConfig>,
     pub limits: WorkerLimitsConfig,
+}
+
+async fn resolve_image_size(
+    runtime: &dyn ContainerRuntime,
+    oci: &OciRegistryClient,
+    image_ref: &str,
+    platform: Option<&str>,
+) -> Option<u64> {
+    if let Some(sz) = runtime
+        .image_size_bytes(image_ref)
+        .await
+        .ok()
+        .filter(|&s| s > 0)
+    {
+        return Some(sz);
+    }
+    match oci.manifest_size_bytes(image_ref, platform).await {
+        Ok(Some(sz)) if sz > 0 => Some(sz),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::debug!(image = %image_ref, error = %e, "failed to fetch OCI manifest size");
+            None
+        }
+    }
 }
 
 /// Execute the reproducible two-stage buildroot + offline package build pipeline.
@@ -425,16 +449,14 @@ pub async fn run_build_pipeline(
         )
         .await?;
 
-    let base_image_size_bytes = runtime
-        .image_size_bytes(&plan.base_image_ref)
-        .await
-        .ok()
-        .filter(|&s| s > 0);
-    let env_image_size_bytes = runtime
-        .image_size_bytes(&plan.buildroot_image_ref)
-        .await
-        .ok()
-        .filter(|&s| s > 0);
+    let platform_hint = req
+        .platform
+        .as_deref()
+        .or_else(|| oci_platform_for_arch(&req.arch));
+    let base_image_size_bytes =
+        resolve_image_size(runtime, oci, &plan.base_image_ref, platform_hint).await;
+    let env_image_size_bytes =
+        resolve_image_size(runtime, oci, &plan.buildroot_image_ref, platform_hint).await;
 
     let manifest = BuildManifest {
         schema_version: ENV_KEY_SCHEMA_VERSION,
@@ -668,5 +690,79 @@ mod tests {
         assert!(flags.iter().all(|&f| !f));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    struct ZeroSizeRuntime;
+
+    #[async_trait]
+    impl ContainerRuntime for ZeroSizeRuntime {
+        fn kind(&self) -> &'static str {
+            "zero-size"
+        }
+        async fn image_exists_local(&self, _image_ref: &str) -> Result<bool, RuntimeError> {
+            Ok(false)
+        }
+        async fn build_image(
+            &self,
+            spec: ImageBuildSpec,
+            _log_tx: Option<mpsc::Sender<RuntimeLogLine>>,
+        ) -> Result<String, RuntimeError> {
+            Ok(spec.tag)
+        }
+        async fn run_step(
+            &self,
+            _opts: RunOptions,
+            _log_tx: Option<mpsc::Sender<RuntimeLogLine>>,
+        ) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        async fn pull_image(&self, _image_ref: &str) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        async fn push_image(&self, _image_ref: &str) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        async fn tag_image(&self, _source: &str, _target: &str) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+        async fn remove_image(&self, _image_ref: &str) -> Result<(), RuntimeError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_image_size_falls_back_to_oci_manifest_when_runtime_returns_zero() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = serde_json::json!({
+                    "config": { "size": 1024 },
+                    "layers": [{ "size": 2048 }, { "size": 4096 }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let rt = ZeroSizeRuntime;
+        let oci = OciRegistryClient::new(true);
+        let sz = resolve_image_size(
+            &rt,
+            &oci,
+            &format!("{addr}/buildit-env/alpine:base-abc"),
+            Some("linux/amd64"),
+        )
+        .await;
+        assert_eq!(sz, Some(7_168));
     }
 }

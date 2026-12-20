@@ -10,7 +10,9 @@ use buildit_core::{
 use buildit_distro::load_profiles_dir;
 use buildit_runtime::{DockerBuildKitRuntime, build_runtime};
 use buildit_signer::{PublicKeyMeta, discover_public_keys};
-use buildit_storage::{ArtifactStore, LocalArtifactStore, S3ArtifactStore};
+use buildit_storage::{
+    ArtifactStore, LocalArtifactStore, OciRegistryClient, S3ArtifactStore, oci_platform_for_arch,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast};
@@ -251,6 +253,7 @@ pub struct S3StoreSettings {
 #[derive(Clone)]
 pub struct HubConfig {
     pub registry: String,
+    pub registry_insecure: bool,
     pub data_dir: PathBuf,
     pub signer: SignerFileConfig,
     pub runtime: RuntimeConfig,
@@ -299,6 +302,7 @@ pub fn build_outbound_http_client(
 pub struct AppState {
     pub cfg: HubConfig,
     pub runtime: Arc<dyn ContainerRuntime>,
+    pub oci: OciRegistryClient,
     pub db: Option<Db>,
     pub auth: Arc<AuthChain>,
     pub store: Arc<dyn ArtifactStore>,
@@ -471,6 +475,7 @@ impl AppState {
 
         let keys = discover_public_keys(&cfg.signer.public_keys_dir);
         let store: Arc<dyn ArtifactStore> = Self::build_artifact_store(&cfg);
+        let oci = OciRegistryClient::new(cfg.registry_insecure);
         let runtime: Arc<dyn ContainerRuntime> = match build_runtime(&cfg.runtime) {
             Ok(rt) => Arc::from(rt),
             Err(_) => Arc::new(DockerBuildKitRuntime::default()),
@@ -479,6 +484,7 @@ impl AppState {
         Self {
             cfg,
             runtime,
+            oci,
             db,
             auth,
             store,
@@ -597,5 +603,67 @@ impl AppState {
         if let Some(db) = &self.db {
             let _ = db.record_audit(actor, action, resource_type, resource_id).await;
         }
+    }
+
+    /// Backfill `env_images` entries whose `size_bytes` is still 0 by querying
+    /// OCI manifest blob sizes from the registry in the background.
+    pub fn spawn_env_image_size_backfill(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let missing: Vec<(String, String, String)> = state
+                .env_images
+                .read()
+                .await
+                .iter()
+                .filter(|e| e.size_bytes == 0 && !e.oci_ref.is_empty())
+                .map(|e| (e.env_key.clone(), e.oci_ref.clone(), e.arch.clone()))
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            let mut updated = 0usize;
+            for (env_key, oci_ref, arch) in missing {
+                let platform = oci_platform_for_arch(&arch);
+                let sz = match state.oci.manifest_size_bytes(&oci_ref, platform).await {
+                    Ok(Some(s)) if s > 0 => s,
+                    Ok(_) => continue,
+                    Err(e) => {
+                        tracing::debug!(
+                            env_key = %env_key,
+                            oci_ref = %oci_ref,
+                            error = %e,
+                            "failed to backfill env image size from OCI registry"
+                        );
+                        continue;
+                    }
+                };
+                let saved = {
+                    let mut envs = state.env_images.write().await;
+                    if let Some(img) = envs.iter_mut().find(|e| e.env_key == env_key)
+                        && img.size_bytes == 0
+                    {
+                        img.size_bytes = sz;
+                        Some(img.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(rec) = saved {
+                    if let Some(db) = &state.db
+                        && let Err(e) = db.upsert_env_image(&rec).await
+                    {
+                        tracing::warn!(
+                            env_key = %rec.env_key,
+                            error = %e,
+                            "failed to persist backfilled env_image size"
+                        );
+                    }
+                    updated += 1;
+                }
+            }
+            if updated > 0 {
+                tracing::info!(updated, "backfilled missing env image sizes from OCI registry");
+            }
+        });
     }
 }

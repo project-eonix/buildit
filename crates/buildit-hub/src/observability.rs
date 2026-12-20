@@ -147,6 +147,7 @@ mod tests {
             PathBuf::from("../../profiles"),
             HubConfig {
                 registry: "127.0.0.1:5000".into(),
+                registry_insecure: false,
                 data_dir: std::env::temp_dir().join(format!("buildit-obs-{}", Uuid::new_v4())),
                 signer: buildit_core::SignerFileConfig {
                     public_keys_dir: PathBuf::from("../../.dev-secrets"),
