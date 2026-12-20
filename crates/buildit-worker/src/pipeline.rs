@@ -500,6 +500,7 @@ pub async fn collect_installed_packages(
                     network_enabled: false,
                 },
                 mounts: Vec::new(),
+                secret_mounts: Vec::new(),
                 memory_limit_mb: Some(512),
                 cpus: None,
                 timeout_secs: 60,
