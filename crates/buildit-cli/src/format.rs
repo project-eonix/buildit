@@ -3,7 +3,7 @@ use std::io::IsTerminal;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
-use crate::Commands;
+use crate::{Commands, WebhookAction};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Style {
@@ -319,6 +319,11 @@ pub fn format_response(
         Commands::DeleteWorker { worker_id } => {
             format!("{} worker {worker_id}", style.paint("Deleted", Some(Color::Green)))
         }
+        Commands::Webhook {
+            action: WebhookAction::Delete { id },
+        } => {
+            format!("{} webhook {id}", style.paint("Deleted", Some(Color::Green)))
+        }
         _ => match val {
             Some(v) => format_json_command(command, v, style)
                 .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_else(|_| raw_text.to_string())),
@@ -364,6 +369,12 @@ fn format_json_command(command: &Commands, val: &Value, style: Style) -> Option<
         Commands::Profiles => format_profiles(val, style),
         Commands::Workers => format_workers(val, style),
         Commands::DeleteWorker { .. } => None,
+        Commands::Webhook { action } => match action {
+            WebhookAction::List => format_webhooks(val, style),
+            WebhookAction::Create { .. } => format_webhook_saved(val, "Webhook created:", style),
+            WebhookAction::Update { .. } => format_webhook_saved(val, "Webhook updated:", style),
+            WebhookAction::Delete { .. } => None,
+        },
     }
 }
 
@@ -1998,6 +2009,103 @@ fn format_workers(val: &Value, style: Style) -> Option<String> {
     Some(table.render(style))
 }
 
+fn format_webhook_policy(obj: &serde_json::Map<String, Value>) -> String {
+    let pr = if get_bool(obj, "scratch_on_pr") {
+        "scratch"
+    } else {
+        "formal"
+    };
+    let push = if get_bool(obj, "scratch_on_push") {
+        "scratch"
+    } else {
+        "formal"
+    };
+    format!("pr={pr}, push={push}")
+}
+
+fn format_webhooks(val: &Value, style: Style) -> Option<String> {
+    let arr = val.as_array()?;
+    if arr.is_empty() {
+        return Some("No webhooks configured.".to_string());
+    }
+    let mut table = Table::new(&[
+        "ID",
+        "NAME",
+        "PROVIDER",
+        "TARGET",
+        "PACKAGE",
+        "BRANCHES",
+        "ENABLED",
+        "POLICY",
+        "REPO",
+    ]);
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let enabled = if get_bool(obj, "enabled") {
+            "yes"
+        } else {
+            "no"
+        };
+        table.add_row(vec![
+            Cell::plain(get_str(obj, "id").unwrap_or("-")),
+            Cell::plain(get_str(obj, "name").unwrap_or("-")),
+            Cell::plain(get_str(obj, "provider").unwrap_or("-")),
+            Cell::plain(get_str(obj, "target_name").unwrap_or("-")),
+            Cell::plain(get_str(obj, "package_name").unwrap_or("-")),
+            Cell::plain(get_str(obj, "branch_pattern").unwrap_or("-")),
+            Cell::colored(enabled, state_color(enabled)),
+            Cell::plain(format_webhook_policy(obj)),
+            Cell::plain(get_str(obj, "repo_url").unwrap_or("-")),
+        ]);
+    }
+    Some(table.render(style))
+}
+
+fn format_webhook_saved(val: &Value, heading: &str, style: Style) -> Option<String> {
+    let obj = val.as_object()?;
+    let name = get_str(obj, "name")?;
+    let enabled = if get_bool(obj, "enabled") {
+        "yes"
+    } else {
+        "no"
+    };
+    let has_status_token = get_bool(obj, "has_status_token");
+    let mut kv = KeyValues::new(2);
+    kv.push_if_non_empty("ID", get_str(obj, "id"));
+    kv.push_if_non_empty("Provider", get_str(obj, "provider"));
+    kv.push_colored("Enabled", enabled, state_color(enabled));
+    kv.push_if_non_empty("Repo", get_str(obj, "repo_url"));
+    kv.push_if_non_empty("Package", get_str(obj, "package_name"));
+    kv.push_if_non_empty("Target", get_str(obj, "target_name"));
+    kv.push_if_non_empty("Branches", get_str(obj, "branch_pattern"));
+    kv.push("Policy", format_webhook_policy(obj));
+    kv.push_colored(
+        "Status Token",
+        if has_status_token {
+            "configured"
+        } else {
+            "none"
+        },
+        if has_status_token {
+            Some(Color::Green)
+        } else {
+            Some(Color::Dim)
+        },
+    );
+    kv.push_if_non_empty("API Base URL", get_str(obj, "api_base_url"));
+    kv.push_if_non_empty("Callback", get_str(obj, "callback_path"));
+    if let Some(ts) = get_str(obj, "created_at") {
+        kv.push("Created", format_timestamp(Some(ts)));
+    }
+    Some(format!(
+        "{} {name}\n{}",
+        style.paint(heading, Some(Color::BoldGreen)),
+        kv.render(style)
+    ))
+}
+
 fn get_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
     obj.get(key).and_then(Value::as_str)
 }
@@ -3021,6 +3129,128 @@ mod tests {
             Style::plain(),
         );
         assert!(sync.contains("Mirror synced: cn-east (cn)"));
+
+        let hooks = format_response(
+            &Commands::Webhook {
+                action: WebhookAction::List,
+            },
+            Some(&json!([{
+                "id": "wh-1",
+                "name": "demo-gh",
+                "provider": "github",
+                "repo_url": "https://github.com/org/demo",
+                "package_name": "demo",
+                "branch_pattern": "main,release/*",
+                "target_name": "f44-release",
+                "has_status_token": true,
+                "scratch_on_pr": true,
+                "scratch_on_push": false,
+                "enabled": true,
+                "callback_path": "/api/v1/webhooks/github/wh-1",
+                "created_at": "2026-12-20T15:00:00Z"
+            }])),
+            "",
+            Style::plain(),
+        );
+        assert!(hooks.contains("demo-gh"));
+        assert!(hooks.contains("pr=scratch, push=formal"));
+
+        let empty_hooks = format_response(
+            &Commands::Webhook {
+                action: WebhookAction::List,
+            },
+            Some(&json!([])),
+            "",
+            Style::plain(),
+        );
+        assert_eq!(empty_hooks, "No webhooks configured.");
+
+        let created_hook = format_response(
+            &Commands::Webhook {
+                action: WebhookAction::Create {
+                    name: "demo-gh".into(),
+                    provider: "github".into(),
+                    repo_url: "https://github.com/org/demo".into(),
+                    package_name: Some("demo".into()),
+                    branch_pattern: "main".into(),
+                    target: "f44-release".into(),
+                    secret: "s3cr3t".into(),
+                    status_token: Some("tok".into()),
+                    api_base_url: None,
+                    formal_on_pr: false,
+                    formal_on_push: true,
+                },
+            },
+            Some(&json!({
+                "id": "wh-1",
+                "name": "demo-gh",
+                "provider": "github",
+                "repo_url": "https://github.com/org/demo",
+                "package_name": "demo",
+                "branch_pattern": "main",
+                "target_name": "f44-release",
+                "has_status_token": true,
+                "scratch_on_pr": true,
+                "scratch_on_push": false,
+                "enabled": true,
+                "callback_path": "/api/v1/webhooks/github/wh-1",
+                "created_at": "2026-12-20T15:00:00Z"
+            })),
+            "",
+            Style::plain(),
+        );
+        assert!(created_hook.contains("Webhook created: demo-gh"));
+        assert!(created_hook.contains("Status Token:"));
+        assert!(created_hook.contains("configured"));
+        assert!(created_hook.contains("/api/v1/webhooks/github/wh-1"));
+
+        let updated_hook = format_response(
+            &Commands::Webhook {
+                action: WebhookAction::Update {
+                    id: "wh-1".into(),
+                    name: None,
+                    provider: None,
+                    repo_url: None,
+                    package_name: None,
+                    branch_pattern: None,
+                    target: None,
+                    secret: None,
+                    status_token: None,
+                    clear_status_token: true,
+                    api_base_url: None,
+                    scratch_on_pr: None,
+                    scratch_on_push: None,
+                    enabled: Some(false),
+                },
+            },
+            Some(&json!({
+                "id": "wh-1",
+                "name": "demo-gh",
+                "provider": "github",
+                "repo_url": "https://github.com/org/demo",
+                "branch_pattern": "main",
+                "target_name": "f44-release",
+                "has_status_token": false,
+                "scratch_on_pr": true,
+                "scratch_on_push": false,
+                "enabled": false,
+                "callback_path": "/api/v1/webhooks/github/wh-1"
+            })),
+            "",
+            Style::plain(),
+        );
+        assert!(updated_hook.contains("Webhook updated: demo-gh"));
+        assert!(updated_hook.contains("none"));
+
+        let deleted_hook = format_response(
+            &Commands::Webhook {
+                action: WebhookAction::Delete { id: "wh-1".into() },
+            },
+            None,
+            "",
+            Style::plain(),
+        );
+        assert_eq!(deleted_hook, "Deleted webhook wh-1");
 
         // Fallback to pretty JSON if response shape is unexpected.
         let unexpected = json!({ "unexpected": 1 });

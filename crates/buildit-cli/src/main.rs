@@ -260,6 +260,80 @@ pub(crate) enum Commands {
         /// Worker UUID.
         worker_id: String,
     },
+    /// Manage Git webhooks (GitHub, GitLab, Gitea).
+    Webhook {
+        #[command(subcommand)]
+        action: WebhookAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum WebhookAction {
+    /// List configured webhook rules (secrets redacted).
+    List,
+    /// Create a webhook rule.
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        provider: String,
+        #[arg(long)]
+        repo_url: String,
+        #[arg(long)]
+        package_name: Option<String>,
+        #[arg(long, default_value = "*")]
+        branch_pattern: String,
+        #[arg(long)]
+        target: String,
+        #[arg(long)]
+        secret: String,
+        #[arg(long)]
+        status_token: Option<String>,
+        #[arg(long)]
+        api_base_url: Option<String>,
+        /// Trigger formal builds instead of scratch builds on PR/MR events.
+        #[arg(long)]
+        formal_on_pr: bool,
+        /// Trigger formal builds instead of scratch builds on push/tag events.
+        #[arg(long)]
+        formal_on_push: bool,
+    },
+    /// Update an existing webhook rule.
+    Update {
+        /// Webhook UUID.
+        id: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long)]
+        repo_url: Option<String>,
+        #[arg(long)]
+        package_name: Option<String>,
+        #[arg(long)]
+        branch_pattern: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        secret: Option<String>,
+        #[arg(long)]
+        status_token: Option<String>,
+        #[arg(long)]
+        clear_status_token: bool,
+        #[arg(long)]
+        api_base_url: Option<String>,
+        #[arg(long)]
+        scratch_on_pr: Option<bool>,
+        #[arg(long)]
+        scratch_on_push: Option<bool>,
+        #[arg(long)]
+        enabled: Option<bool>,
+    },
+    /// Delete a webhook rule.
+    Delete {
+        /// Webhook UUID.
+        id: String,
+    },
 }
 
 #[tokio::main]
@@ -295,6 +369,14 @@ async fn main() -> Result<()> {
 
     let send_delete = |path: &str| {
         let mut req = client.delete(format!("{base}{path}"));
+        if let Some(tok) = &cli.token {
+            req = req.bearer_auth(tok);
+        }
+        req
+    };
+
+    let send_patch = |path: &str, body: serde_json::Value| {
+        let mut req = client.patch(format!("{base}{path}")).json(&body);
         if let Some(tok) = &cli.token {
             req = req.bearer_auth(tok);
         }
@@ -608,6 +690,109 @@ async fn main() -> Result<()> {
                 .send()
                 .await?
         }
+        Commands::Webhook { action } => match action {
+            WebhookAction::List => send_get("/api/v1/webhooks").send().await?,
+            WebhookAction::Create {
+                name,
+                provider,
+                repo_url,
+                package_name,
+                branch_pattern,
+                target,
+                secret,
+                status_token,
+                api_base_url,
+                formal_on_pr,
+                formal_on_push,
+            } => {
+                send_post(
+                    "/api/v1/webhooks",
+                    json!({
+                        "name": name,
+                        "provider": provider,
+                        "repo_url": repo_url,
+                        "package_name": package_name,
+                        "branch_pattern": branch_pattern,
+                        "target_name": target,
+                        "secret": secret,
+                        "status_token": status_token,
+                        "api_base_url": api_base_url,
+                        "scratch_on_pr": !*formal_on_pr,
+                        "scratch_on_push": !*formal_on_push,
+                    }),
+                )
+                .send()
+                .await?
+            }
+            WebhookAction::Update {
+                id,
+                name,
+                provider,
+                repo_url,
+                package_name,
+                branch_pattern,
+                target,
+                secret,
+                status_token,
+                clear_status_token,
+                api_base_url,
+                scratch_on_pr,
+                scratch_on_push,
+                enabled,
+            } => {
+                let mut body = serde_json::Map::new();
+                if let Some(v) = name {
+                    body.insert("name".into(), json!(v));
+                }
+                if let Some(v) = provider {
+                    body.insert("provider".into(), json!(v));
+                }
+                if let Some(v) = repo_url {
+                    body.insert("repo_url".into(), json!(v));
+                }
+                if let Some(v) = package_name {
+                    body.insert("package_name".into(), json!(v));
+                }
+                if let Some(v) = branch_pattern {
+                    body.insert("branch_pattern".into(), json!(v));
+                }
+                if let Some(v) = target {
+                    body.insert("target_name".into(), json!(v));
+                }
+                if let Some(v) = secret {
+                    body.insert("secret".into(), json!(v));
+                }
+                if let Some(v) = status_token {
+                    body.insert("status_token".into(), json!(v));
+                }
+                if *clear_status_token {
+                    body.insert("clear_status_token".into(), json!(true));
+                }
+                if let Some(v) = api_base_url {
+                    body.insert("api_base_url".into(), json!(v));
+                }
+                if let Some(v) = scratch_on_pr {
+                    body.insert("scratch_on_pr".into(), json!(v));
+                }
+                if let Some(v) = scratch_on_push {
+                    body.insert("scratch_on_push".into(), json!(v));
+                }
+                if let Some(v) = enabled {
+                    body.insert("enabled".into(), json!(v));
+                }
+                send_patch(
+                    &format!("/api/v1/webhooks/{}", encode_path_segment(id)),
+                    serde_json::Value::Object(body),
+                )
+                .send()
+                .await?
+            }
+            WebhookAction::Delete { id } => {
+                send_delete(&format!("/api/v1/webhooks/{}", encode_path_segment(id)))
+                    .send()
+                    .await?
+            }
+        },
     };
 
     let status = resp.status();
@@ -926,6 +1111,51 @@ mod tests {
                 assert_eq!(source.as_deref(), Some("internal"));
             }
             _ => panic!("expected EnvPackages"),
+        }
+    }
+
+    #[test]
+    fn parses_webhook_subcommands() {
+        let cli = Cli::try_parse_from([
+            "buildit",
+            "webhook",
+            "create",
+            "--name",
+            "demo-hook",
+            "--provider",
+            "github",
+            "--repo-url",
+            "https://github.com/org/repo",
+            "--package-name",
+            "demo",
+            "--branch-pattern",
+            "main,release/*",
+            "--target",
+            "f44-release",
+            "--secret",
+            "s3cr3t",
+            "--formal-on-push",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Webhook {
+                action:
+                    WebhookAction::Create {
+                        name,
+                        provider,
+                        package_name,
+                        formal_on_pr,
+                        formal_on_push,
+                        ..
+                    },
+            } => {
+                assert_eq!(name, "demo-hook");
+                assert_eq!(provider, "github");
+                assert_eq!(package_name.as_deref(), Some("demo"));
+                assert!(!formal_on_pr);
+                assert!(formal_on_push);
+            }
+            _ => panic!("expected Webhook Create"),
         }
     }
 }
