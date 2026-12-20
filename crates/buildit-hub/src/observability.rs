@@ -56,8 +56,18 @@ pub async fn render_prometheus_metrics(state: &AppState) -> String {
         .iter()
         .filter(|w| w.is_online_at(now, stale_after))
         .count();
-    let queued_tasks = tasks.iter().filter(|t| t.state == "queued").count();
-    let leased_tasks = tasks.iter().filter(|t| t.state == "leased").count();
+    let queued_tasks = tasks
+        .iter()
+        .filter(|t| t.is_worker_build_task() && t.state == "queued")
+        .count();
+    let leased_tasks = tasks
+        .iter()
+        .filter(|t| t.is_worker_build_task() && matches!(t.state.as_str(), "leased" | "running"))
+        .count();
+    let mut active_tasks_by_kind: BTreeMap<String, usize> = BTreeMap::new();
+    for t in tasks.iter().filter(|t| !t.is_terminal()) {
+        *active_tasks_by_kind.entry(t.kind.clone()).or_default() += 1;
+    }
     let active_builds = builds.iter().filter(|b| !b.state.is_terminal()).count();
     let running_chains = chains.iter().filter(|c| c.state == "running").count();
     let running_mrs = mrs.iter().filter(|m| m.state == "running").count();
@@ -121,6 +131,14 @@ pub async fn render_prometheus_metrics(state: &AppState) -> String {
     out.push_str("# TYPE buildit_tasks_queue_depth gauge\n");
     out.push_str(&format!("buildit_tasks_queue_depth{{state=\"queued\"}} {queued_tasks}\n"));
     out.push_str(&format!("buildit_tasks_queue_depth{{state=\"leased\"}} {leased_tasks}\n"));
+
+    out.push_str("# HELP buildit_tasks_active Active non-terminal tasks grouped by kind.\n");
+    out.push_str("# TYPE buildit_tasks_active gauge\n");
+    for (kind, count) in active_tasks_by_kind {
+        out.push_str(&format!(
+            "buildit_tasks_active{{kind=\"{kind}\"}} {count}\n"
+        ));
+    }
 
     out.push_str("# HELP buildit_orchestration_running Active chain builds and mass rebuilds.\n");
     out.push_str("# TYPE buildit_orchestration_running gauge\n");

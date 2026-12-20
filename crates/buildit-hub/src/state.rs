@@ -122,16 +122,48 @@ pub struct PinnedEnvSnapshot {
     pub source_date_epoch: Option<i64>,
 }
 
+fn default_task_kind() -> String {
+    "build".into()
+}
+
+fn default_task_method() -> String {
+    "buildArch".into()
+}
+
+fn default_task_owner() -> String {
+    "system".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BuildTaskRecord {
     pub id: Uuid,
-    pub build_id: Uuid,
+    pub build_id: Option<Uuid>,
+    #[serde(default)]
+    pub parent_task_id: Option<Uuid>,
+    #[serde(default = "default_task_kind")]
+    pub kind: String,
+    #[serde(default = "default_task_method")]
+    pub method: String,
+    #[serde(default = "default_task_owner")]
+    pub owner: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub stage: Option<String>,
     pub arch: String,
-    pub state: String, // "queued" | "leased" | "succeeded" | "failed" | "canceled"
+    pub state: String, // "queued" | "leased" | "running" | "succeeded" | "failed" | "canceled"
     pub worker_id: Option<Uuid>,
     pub lease_expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub payload_json: serde_json::Value,
+    #[serde(default)]
+    pub result_json: serde_json::Value,
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub finished_at: Option<DateTime<Utc>>,
     pub extra_deps: Vec<String>,
     #[serde(default)]
     pub source_prep: Option<SourcePrepOverride>,
@@ -139,6 +171,16 @@ pub struct BuildTaskRecord {
     pub pinned_env: Option<PinnedEnvSnapshot>,
     #[serde(default)]
     pub skip_prep: bool,
+}
+
+impl BuildTaskRecord {
+    pub fn is_worker_build_task(&self) -> bool {
+        self.kind == "build" && self.build_id.is_some()
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.state.as_str(), "succeeded" | "failed" | "canceled")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,6 +385,7 @@ pub struct AppState {
     pub mass_rebuilds: Arc<RwLock<Vec<MassRebuildRecord>>>,
     pub mirrors: Arc<RwLock<Vec<MirrorRecord>>>,
     pub logs: Arc<RwLock<HashMap<Uuid, Vec<LogEntry>>>>,
+    pub task_logs: Arc<RwLock<HashMap<Uuid, Vec<LogEntry>>>>,
     pub log_channels: Arc<RwLock<HashMap<Uuid, broadcast::Sender<LogEntry>>>>,
 }
 
@@ -524,6 +567,7 @@ impl AppState {
             mass_rebuilds: Arc::new(RwLock::new(vec![])),
             mirrors: Arc::new(RwLock::new(vec![])),
             logs: Arc::new(RwLock::new(HashMap::new())),
+            task_logs: Arc::new(RwLock::new(HashMap::new())),
             log_channels: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -543,7 +587,7 @@ impl AppState {
     ) {
         let now = Utc::now();
         let db_id = if let Some(db) = &self.db {
-            db.insert_build_log(build_id, task_id, stage, stream, &line, now)
+            db.insert_build_log(Some(build_id), task_id, stage, stream, &line, now)
                 .await
                 .ok()
         } else {
@@ -568,9 +612,186 @@ impl AppState {
         entries.push(entry.clone());
         drop(logs);
 
+        if let Some(tid) = task_id {
+            let mut tlogs = self.task_logs.write().await;
+            tlogs.entry(tid).or_default().push(entry.clone());
+        }
+
         let chans = self.log_channels.read().await;
         if let Some(tx) = chans.get(&build_id) {
             let _ = tx.send(entry);
+        }
+    }
+
+    pub async fn append_standalone_task_log(
+        &self,
+        task_id: Uuid,
+        build_id: Option<Uuid>,
+        stage: &str,
+        stream: &str,
+        line: String,
+    ) {
+        if let Some(bid) = build_id {
+            self.append_task_log(bid, Some(task_id), stage, stream, line)
+                .await;
+            return;
+        }
+        let now = Utc::now();
+        let db_id = if let Some(db) = &self.db {
+            db.insert_build_log(None, Some(task_id), stage, stream, &line, now)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        let mut tlogs = self.task_logs.write().await;
+        let entries = tlogs.entry(task_id).or_default();
+        let id = db_id.unwrap_or_else(|| {
+            entries
+                .last()
+                .map(|e| e.id + 1)
+                .unwrap_or((entries.len() as u64) + 1)
+        });
+        entries.push(LogEntry {
+            id,
+            stage: stage.to_string(),
+            stream: stream.to_string(),
+            line,
+            timestamp: now,
+        });
+    }
+
+    pub async fn load_or_get_task_logs(&self, task_id: Uuid) -> Vec<LogEntry> {
+        {
+            let tlogs = self.task_logs.read().await;
+            if let Some(entries) = tlogs.get(&task_id)
+                && !entries.is_empty()
+            {
+                return entries.clone();
+            }
+        }
+        if let Some(db) = &self.db
+            && let Ok(persisted) = db.load_task_logs(task_id).await
+            && !persisted.is_empty()
+        {
+            let mut tlogs = self.task_logs.write().await;
+            let entries = tlogs.entry(task_id).or_default();
+            if entries.is_empty() {
+                *entries = persisted.clone();
+            }
+            return entries.clone();
+        }
+        Vec::new()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_hub_task(
+        &self,
+        kind: &str,
+        method: &str,
+        owner: &str,
+        label: String,
+        arch: &str,
+        build_id: Option<Uuid>,
+        parent_task_id: Option<Uuid>,
+        payload_json: serde_json::Value,
+    ) -> BuildTaskRecord {
+        let now = Utc::now();
+        let task = BuildTaskRecord {
+            id: Uuid::new_v4(),
+            build_id,
+            parent_task_id,
+            kind: kind.to_string(),
+            method: method.to_string(),
+            owner: owner.to_string(),
+            label,
+            stage: Some("running".into()),
+            arch: arch.to_string(),
+            state: "running".into(),
+            worker_id: None,
+            lease_expires_at: None,
+            payload_json,
+            result_json: serde_json::Value::Object(Default::default()),
+            error_message: None,
+            created_at: now,
+            started_at: Some(now),
+            finished_at: None,
+            extra_deps: Vec::new(),
+            source_prep: None,
+            pinned_env: None,
+            skip_prep: false,
+        };
+        self.tasks.write().await.push(task.clone());
+        if let Some(db) = &self.db
+            && let Err(e) = db.upsert_task(&task).await
+        {
+            tracing::warn!(task_id = %task.id, error = %e, "failed to persist started hub task");
+        }
+        task
+    }
+
+    pub async fn update_task_stage(&self, task_id: Uuid, stage: &str) {
+        let updated = {
+            let mut tasks = self.tasks.write().await;
+            if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id)
+                && !t.is_terminal()
+            {
+                if t.state == "leased" {
+                    t.state = "running".into();
+                }
+                if t.started_at.is_none() {
+                    t.started_at = Some(Utc::now());
+                }
+                t.stage = Some(stage.to_string());
+                Some(t.clone())
+            } else {
+                None
+            }
+        };
+        if let (Some(db), Some(t)) = (&self.db, updated) {
+            let _ = db.upsert_task(&t).await;
+        }
+    }
+
+    pub async fn finish_hub_task(&self, task_id: Uuid, result_json: serde_json::Value) {
+        let updated = {
+            let mut tasks = self.tasks.write().await;
+            if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
+                t.state = "succeeded".into();
+                t.stage = Some("done".into());
+                t.result_json = result_json;
+                t.finished_at = Some(Utc::now());
+                Some(t.clone())
+            } else {
+                None
+            }
+        };
+        if let (Some(db), Some(t)) = (&self.db, updated) {
+            let _ = db.upsert_task(&t).await;
+        }
+    }
+
+    pub async fn fail_hub_task(
+        &self,
+        task_id: Uuid,
+        error_message: String,
+        result_json: serde_json::Value,
+    ) {
+        let updated = {
+            let mut tasks = self.tasks.write().await;
+            if let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) {
+                t.state = "failed".into();
+                t.stage = Some("error".into());
+                t.error_message = Some(error_message);
+                t.result_json = result_json;
+                t.finished_at = Some(Utc::now());
+                Some(t.clone())
+            } else {
+                None
+            }
+        };
+        if let (Some(db), Some(t)) = (&self.db, updated) {
+            let _ = db.upsert_task(&t).await;
         }
     }
 

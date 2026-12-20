@@ -341,6 +341,26 @@ pub fn spawn_repo_snapshot_prober(state: AppState, interval_secs: u64) {
             ticker.tick().await;
             let targets = state.targets.read().await.clone();
             let profiles = state.profiles.read().await.clone();
+            if targets.is_empty() {
+                continue;
+            }
+            let task = state
+                .start_hub_task(
+                    "repo_refresh",
+                    "refreshSnapshot",
+                    "scheduler",
+                    format!("periodic probe ({} target(s))", targets.len()),
+                    "hub",
+                    None,
+                    None,
+                    serde_json::json!({
+                        "trigger": "scheduler",
+                        "target_count": targets.len(),
+                        "force_pinned": false,
+                    }),
+                )
+                .await;
+            let mut probed = 0usize;
             for target in &targets {
                 let Some(pdto) = profiles.iter().find(|p| p.id == target.distro_profile_id) else {
                     continue;
@@ -355,6 +375,19 @@ pub fn spawn_repo_snapshot_prober(state: AppState, interval_secs: u64) {
                         false,
                     )
                     .await;
+                    probed += 1;
+                    state
+                        .append_standalone_task_log(
+                            task.id,
+                            None,
+                            "probe",
+                            "system",
+                            format!(
+                                "[probe] target={} tag={} arch={} snapshot={}",
+                                target.name, target.build_tag, arch, snap.id
+                            ),
+                        )
+                        .await;
                     debug!(
                         target = %target.name,
                         arch = %arch,
@@ -363,6 +396,15 @@ pub fn spawn_repo_snapshot_prober(state: AppState, interval_secs: u64) {
                     );
                 }
             }
+            state
+                .finish_hub_task(
+                    task.id,
+                    serde_json::json!({
+                        "targets": targets.len(),
+                        "probed": probed,
+                    }),
+                )
+                .await;
         }
     });
 }

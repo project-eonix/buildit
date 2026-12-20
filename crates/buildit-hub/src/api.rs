@@ -128,14 +128,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/keys", get(list_keys))
         .route("/keys/{key_file}", get(export_public_key))
         .route("/api/v1/audit", get(list_audit_logs))
-        // Workers & real task lease queue
+        // Workers & unified task queue
         .route("/api/v1/workers", get(list_workers))
         .route("/api/v1/workers/{id}", delete(delete_worker))
         .route("/api/v1/workers/register", post(register_worker))
         .route("/api/v1/workers/{id}/heartbeat", post(worker_heartbeat))
         .route("/api/v1/workers/{id}/lease", post(lease_task))
-        .route("/api/v1/tasks/{id}/logs", post(push_task_log))
+        .route("/api/v1/tasks", get(list_tasks))
+        .route("/api/v1/tasks/{id}", get(get_task))
+        .route("/api/v1/tasks/{id}/logs", get(get_task_logs).post(push_task_log))
         .route("/api/v1/tasks/{id}/source", get(download_task_source))
+        .route("/api/v1/tasks/{id}/cancel", post(cancel_task))
         .route("/api/v1/tasks/{id}/artifacts", post(upload_task_artifact))
         .route("/api/v1/tasks/{id}/complete", post(complete_task))
         .route("/api/v1/tasks/{id}/fail", post(fail_task))
@@ -257,6 +260,13 @@ async fn overview(State(state): State<AppState>) -> Json<serde_json::Value> {
     let workers = state.workers.read().await;
     let profiles = state.profiles.read().await;
     let packages = state.packages.read().await;
+    let active_tasks = state
+        .tasks
+        .read()
+        .await
+        .iter()
+        .filter(|t| !t.is_terminal())
+        .count();
 
     let total_builds = builds.len();
     let succeeded = builds
@@ -286,6 +296,7 @@ async fn overview(State(state): State<AppState>) -> Json<serde_json::Value> {
         "total_builds": total_builds,
         "succeeded_builds": succeeded,
         "active_builds": active,
+        "active_tasks": active_tasks,
         "cache_hit_rate": (cache_hit_rate * 10.0).round() / 10.0,
         "env_image_count": envs.len(),
         "env_storage_bytes": total_env_bytes,
@@ -681,6 +692,32 @@ async fn promote_build(
     };
 
     // If real signed artifacts exist, copy them into the promoted tag repo and re-index.
+    let task = state
+        .start_hub_task(
+            "promote",
+            "tagBuild",
+            &p.subject,
+            format!("{} → {dest_tag}", snapshot.nvr),
+            snapshot.arches.first().map(String::as_str).unwrap_or("hub"),
+            Some(snapshot.id),
+            None,
+            json!({
+                "build_id": snapshot.id,
+                "nvr": snapshot.nvr,
+                "dest_tag": dest_tag,
+            }),
+        )
+        .await;
+    state
+        .append_standalone_task_log(
+            task.id,
+            None,
+            "promote",
+            "system",
+            format!("[promote] tagging {} into {dest_tag}", snapshot.nvr),
+        )
+        .await;
+
     let mut new_index_sha = None;
     if !snapshot.artifacts.is_empty()
         && let Some(profile_dto) = state
@@ -706,16 +743,31 @@ async fn promote_build(
                 .or_else(|| snapshot.artifacts.first().map(|a| a.arch.as_str()))
                 .or_else(|| profile_dto.arches.first().map(String::as_str))
             else {
-                return Err((
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({ "error": "cannot determine target architecture for promotion" })),
-                ));
+                let msg = "cannot determine target architecture for promotion".to_string();
+                state.fail_hub_task(task.id, msg.clone(), json!({})).await;
+                return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))));
             };
+            let repo_task = state
+                .start_hub_task(
+                    "repo",
+                    "newRepo",
+                    &p.subject,
+                    format!("{}/{dest_tag} ({arch})", snapshot.distro_profile_id),
+                    arch,
+                    Some(snapshot.id),
+                    Some(task.id),
+                    json!({
+                        "distro_profile_id": snapshot.distro_profile_id,
+                        "tag": dest_tag,
+                        "artifact_count": paths.len(),
+                    }),
+                )
+                .await;
             match sign_and_index_for_profile(&state, &profile_dto, &paths, &repo_root, arch).await {
                 Ok(res) => {
                     let prefix = format!("repo/{}/{dest_tag}", snapshot.distro_profile_id);
                     sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
-                    let _ = crate::repo_snapshot::resolve_or_refresh_snapshot(
+                    let snap = crate::repo_snapshot::resolve_or_refresh_snapshot(
                         &state,
                         &profile_dto.profile,
                         &dest_tag,
@@ -724,12 +776,48 @@ async fn promote_build(
                         false,
                     )
                     .await;
+                    state
+                        .append_standalone_task_log(
+                            repo_task.id,
+                            None,
+                            "repo",
+                            "system",
+                            format!(
+                                "[repo] indexed {} artifact(s) into {dest_tag} (index_sha256={}, snapshot={})",
+                                paths.len(),
+                                &res.index_sha256[..res.index_sha256.len().min(16)],
+                                snap.id
+                            ),
+                        )
+                        .await;
+                    state
+                        .finish_hub_task(
+                            repo_task.id,
+                            json!({
+                                "index_sha256": res.index_sha256,
+                                "snapshot_id": snap.id,
+                                "artifact_count": paths.len(),
+                            }),
+                        )
+                        .await;
                     new_index_sha = Some(res.index_sha256);
                 }
                 Err(e) => {
+                    let msg = format!("promote repo sign/index failed: {e}");
+                    state
+                        .append_standalone_task_log(
+                            repo_task.id,
+                            None,
+                            "repo",
+                            "stderr",
+                            format!("[repo] ERROR: {msg}"),
+                        )
+                        .await;
+                    state.fail_hub_task(repo_task.id, msg.clone(), json!({})).await;
+                    state.fail_hub_task(task.id, msg.clone(), json!({})).await;
                     return Err((
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({ "error": format!("promote repo sign/index failed: {e}") })),
+                        Json(json!({ "error": msg })),
                     ));
                 }
             }
@@ -740,11 +828,11 @@ async fn promote_build(
     let build = builds
         .iter_mut()
         .find(|b| b.id == req.build_id)
-        .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "build not found" }))))?;
+        .ok_or_else(|| (StatusCode::NOT_FOUND, Json(json!({ "error": "build not found" }))))?;
     if !build.tags.contains(&dest_tag) {
         build.tags.push(dest_tag.clone());
     }
-    if let Some(sha) = new_index_sha {
+    if let Some(sha) = new_index_sha.clone() {
         build.repo_index_sha256 = Some(sha);
     }
     let updated = build.clone();
@@ -752,6 +840,16 @@ async fn promote_build(
     if let Some(db) = &state.db {
         let _ = db.upsert_build(&updated).await;
     }
+    state
+        .finish_hub_task(
+            task.id,
+            json!({
+                "build_id": updated.id,
+                "dest_tag": dest_tag,
+                "repo_index_sha256": new_index_sha,
+            }),
+        )
+        .await;
     state
         .record_audit(
             &p.subject,
@@ -1378,15 +1476,38 @@ async fn enqueue_build(
         .await;
 
     // Enqueue real task for buildit-worker agent.
+    let task_now = Utc::now();
     let task = BuildTaskRecord {
         id: Uuid::new_v4(),
-        build_id,
+        build_id: Some(build_id),
+        parent_task_id: None,
+        kind: "build".into(),
+        method: if is_scratch {
+            "buildScratch".into()
+        } else {
+            "buildArch".into()
+        },
+        owner: actor.clone(),
+        label: format!("{nvr} ({primary_arch})"),
+        stage: Some("queued".into()),
         arch: primary_arch.clone(),
         state: "queued".into(),
         worker_id: None,
         lease_expires_at: None,
+        payload_json: json!({
+            "build_id": build_id,
+            "package_name": package_name,
+            "nvr": nvr,
+            "target_name": target_name,
+            "distro_profile_id": profile_dto.id,
+            "arch": primary_arch,
+            "is_scratch": is_scratch,
+        }),
+        result_json: json!({}),
         error_message: None,
-        created_at: Utc::now(),
+        created_at: task_now,
+        started_at: None,
+        finished_at: None,
         extra_deps: build_deps.clone(),
         source_prep,
         pinned_env,
@@ -1621,10 +1742,16 @@ async fn cancel_build(
         let _ = db.upsert_build(&out).await;
     }
     let canceled_tasks: Vec<BuildTaskRecord> = {
+        let now = Utc::now();
         let mut tasks = state.tasks.write().await;
         let mut changed = Vec::new();
-        for t in tasks.iter_mut().filter(|t| t.build_id == id && t.state == "queued") {
+        for t in tasks
+            .iter_mut()
+            .filter(|t| t.build_id == Some(id) && !t.is_terminal())
+        {
             t.state = "canceled".into();
+            t.stage = Some("canceled".into());
+            t.finished_at = Some(now);
             changed.push(t.clone());
         }
         changed
@@ -1969,8 +2096,37 @@ struct GcReq {
 
 async fn gc_env_images(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<GcReq>,
 ) -> Json<serde_json::Value> {
+    let owner = state
+        .auth
+        .authenticate(&headers)
+        .await
+        .ok()
+        .flatten()
+        .map(|p| p.subject)
+        .unwrap_or_else(|| "system".into());
+    let task = state
+        .start_hub_task(
+            "env_gc",
+            "gcEnv",
+            &owner,
+            if req.dry_run {
+                "env image GC (dry-run)".into()
+            } else {
+                "env image GC".into()
+            },
+            "hub",
+            None,
+            None,
+            json!({
+                "dry_run": req.dry_run,
+                "max_age_hours": req.max_age_hours,
+                "max_total_bytes": req.max_total_bytes,
+            }),
+        )
+        .await;
     let mut envs = state.env_images.write().await;
     let plan = plan_env_image_gc(&envs, Utc::now(), req.max_age_hours, req.max_total_bytes);
     if !req.dry_run {
@@ -1984,13 +2140,27 @@ async fn gc_env_images(
             let _ = db.delete_env_image(k).await;
         }
     }
-    Json(json!({
+    let res = json!({
         "dry_run": req.dry_run,
         "reclaimable_count": plan.evict_keys.len(),
         "reclaimable_bytes": plan.reclaimable_bytes,
         "retained_count": plan.retained_count,
         "keys": plan.evict_keys,
-    }))
+    });
+    state
+        .append_standalone_task_log(
+            task.id,
+            None,
+            "gc",
+            "system",
+            format!(
+                "[gc] dry_run={} reclaimable={} retained={}",
+                req.dry_run, plan.evict_keys.len(), plan.retained_count
+            ),
+        )
+        .await;
+    state.finish_hub_task(task.id, res.clone()).await;
+    Json(res)
 }
 
 #[derive(Deserialize, Default)]
@@ -2006,6 +2176,27 @@ async fn warm_env_images(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let p = require_principal(&state, &headers).await?;
     let req = body.map(|b| b.0).unwrap_or_default();
+    let warm_label = match (&req.distro_profile_id, &req.arch) {
+        (Some(d), Some(a)) => format!("{d} ({a})"),
+        (Some(d), None) => d.clone(),
+        (None, Some(a)) => format!("all profiles ({a})"),
+        (None, None) => "all profiles".into(),
+    };
+    let warm_task = state
+        .start_hub_task(
+            "env_warm",
+            "warmEnv",
+            &p.subject,
+            warm_label,
+            req.arch.as_deref().unwrap_or("hub"),
+            None,
+            None,
+            json!({
+                "distro_profile_id": req.distro_profile_id,
+                "arch": req.arch,
+            }),
+        )
+        .await;
     let profiles = state.profiles.read().await.clone();
     let mut warmed = Vec::new();
     for pdto in profiles {
@@ -2096,8 +2287,31 @@ async fn warm_env_images(
                 "base_env_key": base_key,
                 "oci_ref": base_ref,
             }));
+            state
+                .append_standalone_task_log(
+                    warm_task.id,
+                    None,
+                    "warm",
+                    "system",
+                    format!(
+                        "[warm] profile={} arch={} env_key={}",
+                        pdto.id,
+                        arch,
+                        &base_key[..base_key.len().min(16)]
+                    ),
+                )
+                .await;
         }
     }
+    state
+        .finish_hub_task(
+            warm_task.id,
+            json!({
+                "warmed_count": warmed.len(),
+                "warmed": warmed,
+            }),
+        )
+        .await;
     state
         .record_audit(&p.subject, "warm_env_images", "env_cache", &warmed.len().to_string())
         .await;
@@ -2271,30 +2485,39 @@ async fn lease_task(
     let now = Utc::now();
     let leased = {
         let mut tasks = state.tasks.write().await;
-        // Requeue expired leases before assigning next task.
+        // Requeue expired worker build leases before assigning next task.
         for t in tasks.iter_mut() {
-            if t.state == "leased" && t.lease_expires_at.is_some_and(|exp| exp < now) {
+            if t.is_worker_build_task()
+                && matches!(t.state.as_str(), "leased" | "running")
+                && t.lease_expires_at.is_some_and(|exp| exp < now)
+            {
                 t.state = "queued".into();
+                t.stage = Some("queued".into());
                 t.worker_id = None;
                 t.lease_expires_at = None;
             }
         }
         let Some(task) = tasks
             .iter_mut()
-            .find(|t| t.state == "queued" && t.arch == req.arch)
+            .find(|t| t.is_worker_build_task() && t.state == "queued" && t.arch == req.arch)
         else {
             return StatusCode::NO_CONTENT.into_response();
         };
         task.state = "leased".into();
+        task.stage = Some("preparing".into());
         task.worker_id = Some(worker_id);
+        task.started_at = Some(now);
         task.lease_expires_at =
             Some(now + chrono::Duration::seconds(state.cfg.task_lease_secs as i64));
         task.clone()
     };
 
+    let Some(leased_build_id) = leased.build_id else {
+        return StatusCode::NO_CONTENT.into_response();
+    };
     let build = {
         let mut builds = state.builds.write().await;
-        let Some(b) = builds.iter_mut().find(|b| b.id == leased.build_id) else {
+        let Some(b) = builds.iter_mut().find(|b| b.id == leased_build_id) else {
             return StatusCode::NO_CONTENT.into_response();
         };
         b.state = BuildState::Preparing;
@@ -2440,7 +2663,7 @@ async fn push_task_log(
         .iter()
         .find(|t| t.id == task_id)
         .map(|t| (t.build_id, t.worker_id));
-    let Some((bid, wid)) = task_meta else {
+    let Some((bid_opt, wid)) = task_meta else {
         return StatusCode::NOT_FOUND;
     };
     if let Some(worker_id) = wid {
@@ -2450,15 +2673,26 @@ async fn push_task_log(
             w.last_heartbeat_at = Utc::now();
         }
     }
+    let stage_label = match req.stage.as_str() {
+        "prep" => Some("preparing"),
+        "env" => Some("env_building"),
+        "build" => Some("building"),
+        "sign" => Some("signing"),
+        "repo" => Some("indexing"),
+        _ => None,
+    };
+    if let Some(st) = stage_label {
+        state.update_task_stage(task_id, st).await;
+    }
     state
-        .append_task_log(bid, Some(task_id), &req.stage, &req.stream, req.line)
+        .append_standalone_task_log(task_id, bid_opt, &req.stage, &req.stream, req.line)
         .await;
     let new_state = match req.stage.as_str() {
         "env" => Some(BuildState::EnvBuilding),
         "build" => Some(BuildState::Building),
         _ => None,
     };
-    if let Some(ns) = new_state {
+    if let (Some(bid), Some(ns)) = (bid_opt, new_state) {
         let mut builds = state.builds.write().await;
         if let Some(b) = builds.iter_mut().find(|b| b.id == bid)
             && !b.state.is_terminal()
@@ -2480,7 +2714,11 @@ async fn download_task_source(
         .iter()
         .find(|t| t.id == task_id)
         .map(|t| t.build_id)
-        .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?;
+        .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?
+        .ok_or((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "task is not linked to a build" })),
+        ))?;
     let source_uri = state
         .builds
         .read()
@@ -2533,7 +2771,7 @@ async fn upload_task_artifact(
     Path(task_id): Path<Uuid>,
     mut multipart: Multipart,
 ) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
-    let (build_id, task_arch) = state
+    let (build_id_opt, task_arch) = state
         .tasks
         .read()
         .await
@@ -2541,6 +2779,10 @@ async fn upload_task_artifact(
         .find(|t| t.id == task_id)
         .map(|t| (t.build_id, t.arch.clone()))
         .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?;
+    let build_id = build_id_opt.ok_or((
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "task is not linked to a build" })),
+    ))?;
 
     let mut arch = task_arch;
     let mut filename = String::new();
@@ -2639,15 +2881,28 @@ async fn complete_task(
     Path(task_id): Path<Uuid>,
     Json(req): Json<CompleteTaskReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let (build_id, worker_id, task_snap) = {
+    let (build_id_opt, worker_id, task_snap) = {
+        let now = Utc::now();
         let mut tasks = state.tasks.write().await;
         let t = tasks
             .iter_mut()
             .find(|t| t.id == task_id)
             .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?;
         t.state = "succeeded".into();
+        t.stage = Some("done".into());
+        t.finished_at = Some(now);
+        t.result_json = json!({
+            "env_key": req.manifest.env_key,
+            "env_cache_hit": req.manifest.env_cache_hit,
+            "base_cache_hit": req.manifest.base_cache_hit,
+            "source_commit": req.manifest.source_commit,
+        });
         (t.build_id, t.worker_id, t.clone())
     };
+    let build_id = build_id_opt.ok_or((
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": "task is not linked to a build" })),
+    ))?;
     if let Some(db) = &state.db {
         let _ = db.upsert_task(&task_snap).await;
     }
@@ -2867,6 +3122,23 @@ async fn complete_task(
                 )
                 .await;
 
+            let sign_task = state
+                .start_hub_task(
+                    "sign",
+                    "signBuild",
+                    &build_snap.created_by,
+                    format!("{} (scratch)", build_snap.nvr),
+                    &manifest.arch,
+                    Some(build_id),
+                    Some(task_id),
+                    json!({
+                        "build_id": build_id,
+                        "nvr": build_snap.nvr,
+                        "is_scratch": true,
+                        "artifact_count": artifact_paths.len(),
+                    }),
+                )
+                .await;
             let sign_res = sign_and_index_for_profile(
                 &state,
                 &pdto,
@@ -2888,14 +3160,21 @@ async fn complete_task(
                     let _ = tokio::fs::remove_dir_all(&repo_root).await;
                     info!(build_id = %build_id, count = signed.signed_files.len(), "isolated scratch signing complete");
                     state
-                        .append_log(
-                            build_id,
+                        .append_standalone_task_log(
+                            sign_task.id,
+                            Some(build_id),
                             "sign",
                             "system",
                             format!(
                                 "[signer] signed {} scratch artifact(s) (not published to any tag repo)",
                                 signed.signed_files.len()
                             ),
+                        )
+                        .await;
+                    state
+                        .finish_hub_task(
+                            sign_task.id,
+                            json!({ "signed_count": signed.signed_files.len() }),
                         )
                         .await;
                     let mut builds = state.builds.write().await;
@@ -2908,7 +3187,16 @@ async fn complete_task(
                     let _ = tokio::fs::remove_dir_all(&repo_root).await;
                     error!(build_id = %build_id, error = %e, "isolated scratch signing failed");
                     state
-                        .append_log(build_id, "sign", "stderr", format!("[signer] ERROR: {e}"))
+                        .append_standalone_task_log(
+                            sign_task.id,
+                            Some(build_id),
+                            "sign",
+                            "stderr",
+                            format!("[signer] ERROR: {e}"),
+                        )
+                        .await;
+                    state
+                        .fail_hub_task(sign_task.id, e.to_string(), json!({}))
                         .await;
                     let mut builds = state.builds.write().await;
                     if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
@@ -2951,6 +3239,23 @@ async fn complete_task(
                 )
                 .await;
 
+            let repo_task = state
+                .start_hub_task(
+                    "repo",
+                    "newRepo",
+                    &build_snap.created_by,
+                    format!("{} → {dest_tag}", build_snap.nvr),
+                    &manifest.arch,
+                    Some(build_id),
+                    Some(task_id),
+                    json!({
+                        "build_id": build_id,
+                        "distro_profile_id": build_snap.distro_profile_id,
+                        "dest_tag": dest_tag,
+                        "artifact_count": artifact_paths.len(),
+                    }),
+                )
+                .await;
             match sign_and_index_for_profile(
                 &state,
                 &pdto,
@@ -2973,18 +3278,21 @@ async fn complete_task(
                     sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
                     info!(build_id = %build_id, index_sha = %signed.index_sha256, "isolated sign & repo index complete");
                     state
-                        .append_log(
-                            build_id,
+                        .append_standalone_task_log(
+                            repo_task.id,
+                            Some(build_id),
                             "repo",
                             "system",
                             format!(
                                 "[repo] signed {} artifacts & indexed (sha256={})",
                                 signed.signed_files.len(),
-                                &signed.index_sha256[..16]
+                                &signed.index_sha256[..signed.index_sha256.len().min(16)]
                             ),
                         )
                         .await;
                     let dest_tag_for_snap = dest_tag.clone();
+                    let index_sha_for_task = signed.index_sha256.clone();
+                    let signed_count = signed.signed_files.len();
                     let mut builds = state.builds.write().await;
                     if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
                         b.state = BuildState::Succeeded;
@@ -2995,7 +3303,7 @@ async fn complete_task(
                     drop(builds);
                     // Refresh internal repo snapshot for the destination tag so downstream
                     // builds (including Chain Build nodes) immediately observe the new index.
-                    let _ = crate::repo_snapshot::resolve_or_refresh_snapshot(
+                    let snap = crate::repo_snapshot::resolve_or_refresh_snapshot(
                         &state,
                         &pdto.profile,
                         &dest_tag_for_snap,
@@ -3004,11 +3312,31 @@ async fn complete_task(
                         false,
                     )
                     .await;
+                    state
+                        .finish_hub_task(
+                            repo_task.id,
+                            json!({
+                                "dest_tag": dest_tag_for_snap,
+                                "signed_count": signed_count,
+                                "index_sha256": index_sha_for_task,
+                                "snapshot_id": snap.id,
+                            }),
+                        )
+                        .await;
                 }
                 Err(e) => {
                     error!(build_id = %build_id, error = %e, "isolated sign/index failed");
                     state
-                        .append_log(build_id, "sign", "stderr", format!("[signer] ERROR: {e}"))
+                        .append_standalone_task_log(
+                            repo_task.id,
+                            Some(build_id),
+                            "sign",
+                            "stderr",
+                            format!("[signer] ERROR: {e}"),
+                        )
+                        .await;
+                    state
+                        .fail_hub_task(repo_task.id, e.to_string(), json!({}))
                         .await;
                     let mut builds = state.builds.write().await;
                     if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
@@ -3109,12 +3437,15 @@ async fn fail_task(
     Path(task_id): Path<Uuid>,
     Json(req): Json<FailTaskReq>,
 ) -> StatusCode {
-    let (build_id, worker_id, task_snap) = {
+    let (build_id_opt, worker_id, task_snap) = {
+        let now = Utc::now();
         let mut tasks = state.tasks.write().await;
         let Some(t) = tasks.iter_mut().find(|t| t.id == task_id) else {
             return StatusCode::NOT_FOUND;
         };
         t.state = "failed".into();
+        t.stage = Some("error".into());
+        t.finished_at = Some(now);
         t.error_message = Some(req.error.clone());
         (t.build_id, t.worker_id, t.clone())
     };
@@ -3125,9 +3456,15 @@ async fn fail_task(
         }
     }
     state
-        .append_log(build_id, "error", "stderr", format!("[error] {}", req.error))
+        .append_standalone_task_log(
+            task_id,
+            build_id_opt,
+            "error",
+            "stderr",
+            format!("[error] {}", req.error),
+        )
         .await;
-    let failed_build = {
+    let failed_build = if let Some(build_id) = build_id_opt {
         let mut builds = state.builds.write().await;
         if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
             b.state = BuildState::Failed;
@@ -3137,6 +3474,8 @@ async fn fail_task(
         } else {
             None
         }
+    } else {
+        None
     };
     if let Some(db) = &state.db {
         let _ = db.upsert_task(&task_snap).await;
@@ -3144,7 +3483,9 @@ async fn fail_task(
             let _ = db.upsert_build(fb).await;
         }
     }
-    on_build_terminal(state.clone(), build_id, false).await;
+    if let Some(build_id) = build_id_opt {
+        on_build_terminal(state.clone(), build_id, false).await;
+    }
     StatusCode::NO_CONTENT
 }
 
@@ -3418,10 +3759,33 @@ async fn sync_mirror(
     Path(id): Path<Uuid>,
 ) -> Result<Json<MirrorRecord>, (StatusCode, Json<serde_json::Value>)> {
     let p = require_principal(&state, &headers).await?;
+    let mirror_name = state
+        .mirrors
+        .read()
+        .await
+        .iter()
+        .find(|m| m.id == id)
+        .map(|m| m.name.clone())
+        .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "mirror not found" }))))?;
+    let task = state
+        .start_hub_task(
+            "mirror_sync",
+            "syncMirror",
+            &p.subject,
+            mirror_name.clone(),
+            "hub",
+            None,
+            None,
+            json!({ "mirror_id": id, "mirror_name": mirror_name }),
+        )
+        .await;
     let repo_keys = state.store.list_prefix("repo").await.unwrap_or_default();
     let updated = {
         let mut mirrors = state.mirrors.write().await;
         let Some(m) = mirrors.iter_mut().find(|m| m.id == id) else {
+            state
+                .fail_hub_task(task.id, "mirror not found".into(), json!({}))
+                .await;
             return Err((StatusCode::NOT_FOUND, Json(json!({ "error": "mirror not found" }))));
         };
         m.last_synced_at = Some(Utc::now());
@@ -3431,6 +3795,25 @@ async fn sync_mirror(
     if let Some(db) = &state.db {
         let _ = db.upsert_mirror(&updated).await;
     }
+    state
+        .append_standalone_task_log(
+            task.id,
+            None,
+            "sync",
+            "system",
+            format!("[mirror] synced {} ({} repo objects)", updated.name, repo_keys.len()),
+        )
+        .await;
+    state
+        .finish_hub_task(
+            task.id,
+            json!({
+                "mirror_id": updated.id,
+                "mirror_name": updated.name,
+                "repo_objects": repo_keys.len(),
+            }),
+        )
+        .await;
     state
         .record_audit(&p.subject, "sync_mirror", "mirror", &updated.name)
         .await;
@@ -3643,6 +4026,32 @@ async fn merge_side_tag(
         .cloned()
         .collect();
 
+    let merge_task = state
+        .start_hub_task(
+            "merge_side_tag",
+            "mergeSideTag",
+            &p.subject,
+            format!("{name} → {dest_tag}"),
+            "hub",
+            None,
+            None,
+            json!({
+                "side_tag": name,
+                "dest_tag": dest_tag,
+                "build_count": to_merge.len(),
+            }),
+        )
+        .await;
+    state
+        .append_standalone_task_log(
+            merge_task.id,
+            None,
+            "merge",
+            "system",
+            format!("[merge] merging {} build(s) from {name} into {dest_tag}", to_merge.len()),
+        )
+        .await;
+
     // Re-index all merged artifacts into dest_tag in a single batch if present.
     let mut new_index_sha = None;
     if !to_merge.is_empty()
@@ -3666,33 +4075,88 @@ async fn merge_side_tag(
                 .join("repo")
                 .join(&side.distro_profile_id)
                 .join(&dest_tag);
-            let arch = to_merge[0]
+            let Some(arch) = to_merge[0]
                 .arches
                 .first()
                 .map(String::as_str)
                 .or_else(|| to_merge[0].artifacts.first().map(|a| a.arch.as_str()))
                 .or_else(|| profile_dto.arches.first().map(String::as_str))
-                .ok_or_else(|| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": "cannot determine target arch for side-tag merge" })),
-                    )
-                })?;
-            if let Ok(res) =
-                sign_and_index_for_profile(&state, &profile_dto, &all_paths, &repo_root, arch).await
-            {
-                let prefix = format!("repo/{}/{dest_tag}", side.distro_profile_id);
-                sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
-                let _ = crate::repo_snapshot::resolve_or_refresh_snapshot(
-                    &state,
-                    &profile_dto.profile,
-                    &dest_tag,
+            else {
+                let msg = "cannot determine target arch for side-tag merge".to_string();
+                state
+                    .fail_hub_task(merge_task.id, msg.clone(), json!({}))
+                    .await;
+                return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))));
+            };
+            let repo_task = state
+                .start_hub_task(
+                    "repo",
+                    "newRepo",
+                    &p.subject,
+                    format!("{}/{dest_tag} ({arch})", side.distro_profile_id),
                     arch,
-                    false,
-                    false,
+                    None,
+                    Some(merge_task.id),
+                    json!({
+                        "distro_profile_id": side.distro_profile_id,
+                        "tag": dest_tag,
+                        "artifact_count": all_paths.len(),
+                    }),
                 )
                 .await;
-                new_index_sha = Some(res.index_sha256);
+            match sign_and_index_for_profile(&state, &profile_dto, &all_paths, &repo_root, arch).await
+            {
+                Ok(res) => {
+                    let prefix = format!("repo/{}/{dest_tag}", side.distro_profile_id);
+                    sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
+                    let snap = crate::repo_snapshot::resolve_or_refresh_snapshot(
+                        &state,
+                        &profile_dto.profile,
+                        &dest_tag,
+                        arch,
+                        false,
+                        false,
+                    )
+                    .await;
+                    state
+                        .append_standalone_task_log(
+                            repo_task.id,
+                            None,
+                            "repo",
+                            "system",
+                            format!(
+                                "[repo] indexed {} artifact(s) into {dest_tag} (snapshot={})",
+                                all_paths.len(),
+                                snap.id
+                            ),
+                        )
+                        .await;
+                    state
+                        .finish_hub_task(
+                            repo_task.id,
+                            json!({
+                                "index_sha256": res.index_sha256,
+                                "snapshot_id": snap.id,
+                                "artifact_count": all_paths.len(),
+                            }),
+                        )
+                        .await;
+                    new_index_sha = Some(res.index_sha256);
+                }
+                Err(e) => {
+                    state
+                        .fail_hub_task(repo_task.id, e.to_string(), json!({}))
+                        .await;
+                    state
+                        .append_standalone_task_log(
+                            merge_task.id,
+                            None,
+                            "merge",
+                            "stderr",
+                            format!("[merge] repo re-index failed: {e}"),
+                        )
+                        .await;
+                }
             }
         }
     }
@@ -3730,6 +4194,17 @@ async fn merge_side_tag(
     if let (Some(db), Some(t)) = (&state.db, &updated_tag) {
         let _ = db.upsert_tag(t).await;
     }
+    state
+        .finish_hub_task(
+            merge_task.id,
+            json!({
+                "side_tag": name,
+                "merged_into": dest_tag,
+                "merged_build_count": merged_ids.len(),
+                "repo_index_sha256": new_index_sha,
+            }),
+        )
+        .await;
     state
         .record_audit(
             &p.subject,
@@ -4498,6 +4973,30 @@ async fn refresh_repo_snapshots(
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let p = require_principal(&state, &headers).await?;
     let req = body.map(|b| b.0).unwrap_or_default();
+    let refresh_label = match (&req.distro_profile_id, &req.tag_name, &req.arch) {
+        (Some(d), Some(t), Some(a)) => format!("{d}/{t} ({a})"),
+        (Some(d), Some(t), None) => format!("{d}/{t}"),
+        (Some(d), None, Some(a)) => format!("{d} ({a})"),
+        (Some(d), None, None) => d.clone(),
+        _ => "all profiles".into(),
+    };
+    let refresh_task = state
+        .start_hub_task(
+            "repo_refresh",
+            "refreshSnapshot",
+            &p.subject,
+            refresh_label,
+            req.arch.as_deref().unwrap_or("hub"),
+            None,
+            None,
+            json!({
+                "distro_profile_id": req.distro_profile_id,
+                "tag_name": req.tag_name,
+                "arch": req.arch,
+                "force_pinned": req.force_pinned,
+            }),
+        )
+        .await;
     let profiles = state.profiles.read().await.clone();
     let targets = state.targets.read().await.clone();
     let mut refreshed = Vec::new();
@@ -4530,9 +5029,30 @@ async fn refresh_repo_snapshots(
                 req.force_pinned,
             )
             .await;
+            state
+                .append_standalone_task_log(
+                    refresh_task.id,
+                    None,
+                    "probe",
+                    "system",
+                    format!(
+                        "[probe] profile={} tag={} arch={} snapshot={}",
+                        pdto.id, tag_name, arch, snap.id
+                    ),
+                )
+                .await;
             refreshed.push(snap);
         }
     }
+    state
+        .finish_hub_task(
+            refresh_task.id,
+            json!({
+                "refreshed": refreshed.len(),
+                "lazy_base_build": true,
+            }),
+        )
+        .await;
     state
         .record_audit(
             &p.subject,
@@ -4705,6 +5225,385 @@ async fn list_impacted_builds(
         "count": impacted.len(),
         "impacted_builds": impacted,
     }))
+}
+
+// ---- Unified Koji-style Tasks API ----
+
+#[derive(Debug, Default, Deserialize)]
+struct ListTasksQuery {
+    state: Option<String>,
+    kind: Option<String>,
+    method: Option<String>,
+    arch: Option<String>,
+    owner: Option<String>,
+    worker: Option<String>,
+    build_id: Option<Uuid>,
+    parent_task_id: Option<Uuid>,
+    q: Option<String>,
+    limit: Option<usize>,
+}
+
+fn task_state_rank(state: &str) -> u8 {
+    match state {
+        "running" => 0,
+        "leased" => 1,
+        "queued" => 2,
+        // Keep all terminal states in one chronological bucket (newest first).
+        "succeeded" | "failed" | "canceled" => 3,
+        _ => 4,
+    }
+}
+
+fn task_to_dto(
+    t: &BuildTaskRecord,
+    workers: &[WorkerRecord],
+    builds: &[BuildRecord],
+    child_count: usize,
+) -> serde_json::Value {
+    let worker_name = t
+        .worker_id
+        .and_then(|wid| workers.iter().find(|w| w.id == wid).map(|w| w.name.clone()));
+    let build = t
+        .build_id
+        .and_then(|bid| builds.iter().find(|b| b.id == bid));
+    let start = t.started_at.unwrap_or(t.created_at);
+    let effective_finished = if t.is_terminal() {
+        t.finished_at.or_else(|| build.and_then(|b| b.finished_at))
+    } else {
+        None
+    };
+    let duration_ms = if t.is_terminal() {
+        effective_finished.map(|end| (end - start).num_milliseconds().max(0))
+    } else {
+        Some((Utc::now() - start).num_milliseconds().max(0))
+    };
+    let label = if !t.label.is_empty() {
+        t.label.clone()
+    } else if let Some(b) = build {
+        format!("{} ({})", b.nvr, t.arch)
+    } else {
+        format!("{} ({})", t.method, t.arch)
+    };
+    json!({
+        "id": t.id,
+        "build_id": t.build_id,
+        "parent_task_id": t.parent_task_id,
+        "kind": t.kind,
+        "method": t.method,
+        "owner": t.owner,
+        "label": label,
+        "stage": t.stage,
+        "arch": t.arch,
+        "state": t.state,
+        "worker_id": t.worker_id,
+        "worker_name": worker_name,
+        "lease_expires_at": t.lease_expires_at,
+        "build_nvr": build.map(|b| b.nvr.clone()),
+        "package_name": build.map(|b| b.package_name.clone()),
+        "target_name": build.map(|b| b.target_name.clone()),
+        "distro_profile_id": build.map(|b| b.distro_profile_id.clone()),
+        "child_count": child_count,
+        "duration_ms": duration_ms,
+        "error_message": t.error_message,
+        "payload_json": t.payload_json,
+        "result_json": t.result_json,
+        "created_at": t.created_at,
+        "started_at": t.started_at,
+        "finished_at": effective_finished,
+    })
+}
+
+async fn list_tasks(
+    State(state): State<AppState>,
+    Query(q): Query<ListTasksQuery>,
+) -> Json<serde_json::Value> {
+    let tasks = state.tasks.read().await;
+    let workers = state.workers.read().await;
+    let builds = state.builds.read().await;
+
+    let mut child_counts: std::collections::HashMap<Uuid, usize> = std::collections::HashMap::new();
+    for t in tasks.iter() {
+        if let Some(pid) = t.parent_task_id {
+            *child_counts.entry(pid).or_default() += 1;
+        }
+    }
+
+    let mut counts_running = 0usize;
+    let mut counts_leased = 0usize;
+    let mut counts_queued = 0usize;
+    let mut counts_failed = 0usize;
+    let mut counts_succeeded = 0usize;
+    let mut counts_canceled = 0usize;
+    for t in tasks.iter() {
+        match t.state.as_str() {
+            "running" => counts_running += 1,
+            "leased" => counts_leased += 1,
+            "queued" => counts_queued += 1,
+            "failed" => counts_failed += 1,
+            "succeeded" => counts_succeeded += 1,
+            "canceled" => counts_canceled += 1,
+            _ => {}
+        }
+    }
+
+    let needle = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_lowercase);
+    let mut filtered: Vec<&BuildTaskRecord> = tasks
+        .iter()
+        .filter(|t| {
+            if let Some(ref st) = q.state
+                && !st.is_empty()
+            {
+                if st == "active" {
+                    if t.is_terminal() {
+                        return false;
+                    }
+                } else if t.state != *st {
+                    return false;
+                }
+            }
+            if let Some(ref k) = q.kind
+                && !k.is_empty()
+                && !k.split(',').any(|item| item.trim() == t.kind)
+            {
+                return false;
+            }
+            if let Some(ref m) = q.method
+                && !m.is_empty()
+                && t.method != *m
+            {
+                return false;
+            }
+            if let Some(ref a) = q.arch
+                && !a.is_empty()
+                && t.arch != *a
+            {
+                return false;
+            }
+            if let Some(ref o) = q.owner
+                && !o.is_empty()
+                && t.owner != *o
+            {
+                return false;
+            }
+            if let Some(bid) = q.build_id
+                && t.build_id != Some(bid)
+            {
+                return false;
+            }
+            if let Some(pid) = q.parent_task_id
+                && t.parent_task_id != Some(pid)
+            {
+                return false;
+            }
+            if let Some(ref wq) = q.worker
+                && !wq.is_empty()
+            {
+                let matches_worker = t
+                    .worker_id
+                    .and_then(|wid| workers.iter().find(|w| w.id == wid))
+                    .is_some_and(|w| w.name == *wq || w.id.to_string() == *wq);
+                if !matches_worker && !(*wq == "hub" && t.worker_id.is_none()) {
+                    return false;
+                }
+            }
+            if let Some(ref s) = needle {
+                let build_nvr = t
+                    .build_id
+                    .and_then(|bid| builds.iter().find(|b| b.id == bid))
+                    .map(|b| b.nvr.as_str())
+                    .unwrap_or("");
+                let hay = format!(
+                    "{} {} {} {} {} {} {} {}",
+                    t.id,
+                    t.method,
+                    t.kind,
+                    t.label,
+                    t.owner,
+                    t.arch,
+                    build_nvr,
+                    t.error_message.as_deref().unwrap_or("")
+                )
+                .to_lowercase();
+                if !hay.contains(s) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+
+    // Active tasks pinned first, then newest first.
+    filtered.sort_by(|a, b| {
+        task_state_rank(&a.state)
+            .cmp(&task_state_rank(&b.state))
+            .then_with(|| b.created_at.cmp(&a.created_at))
+    });
+
+    let total = filtered.len();
+    let limit = q.limit.unwrap_or(200).clamp(1, 500);
+    let items: Vec<serde_json::Value> = filtered
+        .into_iter()
+        .take(limit)
+        .map(|t| {
+            let children = child_counts.get(&t.id).copied().unwrap_or(0);
+            task_to_dto(t, &workers, &builds, children)
+        })
+        .collect();
+
+    Json(json!({
+        "tasks": items,
+        "total": total,
+        "counts": {
+            "active": counts_running + counts_leased + counts_queued,
+            "running": counts_running,
+            "leased": counts_leased,
+            "queued": counts_queued,
+            "failed": counts_failed,
+            "succeeded": counts_succeeded,
+            "canceled": counts_canceled,
+            "all": tasks.len(),
+        },
+    }))
+}
+
+async fn get_task(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let tasks = state.tasks.read().await;
+    let workers = state.workers.read().await;
+    let builds = state.builds.read().await;
+    let Some(task) = tasks.iter().find(|t| t.id == task_id) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    let children_vec: Vec<&BuildTaskRecord> = tasks
+        .iter()
+        .filter(|t| t.parent_task_id == Some(task_id))
+        .collect();
+    let mut children_sorted = children_vec;
+    children_sorted.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let children: Vec<serde_json::Value> = children_sorted
+        .into_iter()
+        .map(|c| {
+            let grand = tasks.iter().filter(|g| g.parent_task_id == Some(c.id)).count();
+            task_to_dto(c, &workers, &builds, grand)
+        })
+        .collect();
+    let parent = task
+        .parent_task_id
+        .and_then(|pid| tasks.iter().find(|t| t.id == pid))
+        .map(|p| {
+            let c = tasks.iter().filter(|x| x.parent_task_id == Some(p.id)).count();
+            task_to_dto(p, &workers, &builds, c)
+        });
+    let dto = task_to_dto(task, &workers, &builds, children.len());
+    drop(tasks);
+    drop(workers);
+    drop(builds);
+
+    let logs = if let Some(bid) = dto["build_id"].as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+        let task_specific = state.load_or_get_task_logs(task_id).await;
+        if task_specific.is_empty() {
+            state.load_or_get_build_logs(bid).await
+        } else {
+            task_specific
+        }
+    } else {
+        state.load_or_get_task_logs(task_id).await
+    };
+
+    Ok(Json(json!({
+        "task": dto,
+        "parent": parent,
+        "children": children,
+        "logs": logs,
+    })))
+}
+
+async fn get_task_logs(
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<Vec<buildit_core::LogEntry>>, StatusCode> {
+    let build_id_opt = state
+        .tasks
+        .read()
+        .await
+        .iter()
+        .find(|t| t.id == task_id)
+        .map(|t| t.build_id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let task_specific = state.load_or_get_task_logs(task_id).await;
+    if !task_specific.is_empty() {
+        return Ok(Json(task_specific));
+    }
+    if let Some(bid) = build_id_opt {
+        return Ok(Json(state.load_or_get_build_logs(bid).await));
+    }
+    Ok(Json(Vec::new()))
+}
+
+async fn cancel_task(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(task_id): Path<Uuid>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    let (build_id_opt, is_worker_build, is_term) = state
+        .tasks
+        .read()
+        .await
+        .iter()
+        .find(|t| t.id == task_id)
+        .map(|t| (t.build_id, t.is_worker_build_task(), t.is_terminal()))
+        .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?;
+
+    if is_term {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "task is already in a terminal state" })),
+        ));
+    }
+
+    if is_worker_build
+        && let Some(bid) = build_id_opt
+    {
+        let _ = cancel_build(State(state.clone()), Path(bid))
+            .await
+            .map_err(|sc| (sc, Json(json!({ "error": "build not found" }))))?;
+        let task = state
+            .tasks
+            .read()
+            .await
+            .iter()
+            .find(|t| t.id == task_id)
+            .cloned();
+        let workers = state.workers.read().await;
+        let builds = state.builds.read().await;
+        let dto = task.map(|t| task_to_dto(&t, &workers, &builds, 0));
+        return Ok(Json(json!({ "task": dto })));
+    }
+
+    let updated = {
+        let now = Utc::now();
+        let mut tasks = state.tasks.write().await;
+        let t = tasks
+            .iter_mut()
+            .find(|t| t.id == task_id)
+            .ok_or((StatusCode::NOT_FOUND, Json(json!({ "error": "task not found" }))))?;
+        t.state = "canceled".into();
+        t.stage = Some("canceled".into());
+        t.finished_at = Some(now);
+        t.clone()
+    };
+    if let Some(db) = &state.db {
+        let _ = db.upsert_task(&updated).await;
+    }
+    state
+        .record_audit(&p.subject, "cancel_task", "task", &task_id.to_string())
+        .await;
+    let workers = state.workers.read().await;
+    let builds = state.builds.read().await;
+    Ok(Json(json!({ "task": task_to_dto(&updated, &workers, &builds, 0) })))
 }
 
 #[allow(dead_code)]
@@ -5021,5 +5920,87 @@ mod tests {
         assert_eq!(pkgs.len(), 1);
         assert_eq!(pkgs[0].source, buildit_core::InstalledPackageSource::Internal);
         assert_eq!(pkgs[0].checksum.as_deref(), Some("sha256:abc"));
+    }
+
+    #[tokio::test]
+    async fn unified_tasks_track_hub_and_build_tasks_with_parent_child_tree() {
+        let state = AppState::bootstrap(
+            PathBuf::from("../../profiles"),
+            HubConfig {
+                registry: "127.0.0.1:5000".into(),
+                registry_insecure: false,
+                data_dir: std::env::temp_dir().join(format!("buildit-task-test-{}", Uuid::new_v4())),
+                signer: buildit_core::SignerFileConfig {
+                    public_keys_dir: PathBuf::from("../../.dev-secrets"),
+                    secrets_dir: Some(PathBuf::from("../../.dev-secrets")),
+                    ..Default::default()
+                },
+                runtime: buildit_core::RuntimeConfig::default(),
+                public_base_url: None,
+                internal_repo_base_url: "http://127.0.0.1:8080".into(),
+                task_lease_secs: 1800,
+                worker_stale_after_secs: 90,
+                auth_required: false,
+                real_workers: true,
+                s3: None,
+                oidc: None,
+                sso_user_header: None,
+                sso_groups_header: "x-remote-groups".into(),
+                proxy: buildit_core::ProxyConfig::default(),
+            },
+            "bi_test".into(),
+            None,
+        );
+
+        let parent = state
+            .start_hub_task(
+                "promote",
+                "tagBuild",
+                "admin",
+                "demo-1.0-1 → f44-release".into(),
+                "x86_64",
+                None,
+                None,
+                json!({ "dest_tag": "f44-release" }),
+            )
+            .await;
+        let child = state
+            .start_hub_task(
+                "repo",
+                "newRepo",
+                "admin",
+                "fedora-44/f44-release (x86_64)".into(),
+                "x86_64",
+                None,
+                Some(parent.id),
+                json!({ "tag": "f44-release" }),
+            )
+            .await;
+        state
+            .append_standalone_task_log(child.id, None, "repo", "system", "[repo] indexed".into())
+            .await;
+        state
+            .finish_hub_task(child.id, json!({ "artifact_count": 2 }))
+            .await;
+
+        let Json(active_res) = list_tasks(
+            State(state.clone()),
+            Query(ListTasksQuery {
+                state: Some("active".into()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(active_res["total"], 1);
+        assert_eq!(active_res["tasks"][0]["id"], parent.id.to_string());
+        assert_eq!(active_res["tasks"][0]["child_count"], 1);
+
+        let Json(detail) = get_task(State(state.clone()), Path(parent.id)).await.unwrap();
+        assert_eq!(detail["children"].as_array().unwrap().len(), 1);
+        assert_eq!(detail["children"][0]["id"], child.id.to_string());
+
+        let Json(child_logs) = get_task_logs(State(state), Path(child.id)).await.unwrap();
+        assert_eq!(child_logs.len(), 1);
+        assert_eq!(child_logs[0].line, "[repo] indexed");
     }
 }

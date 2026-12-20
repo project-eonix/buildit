@@ -36,6 +36,7 @@ const MIGRATION_0005: &str =
     include_str!("../../../migrations/0005_build_logs_and_worker_cleanup.sql");
 const MIGRATION_0006: &str =
     include_str!("../../../migrations/0006_generic_source_prep_and_webhooks.sql");
+const MIGRATION_0007: &str = include_str!("../../../migrations/0007_unified_tasks.sql");
 
 #[derive(Clone)]
 pub struct Db {
@@ -62,6 +63,7 @@ impl Db {
             ("0004_repo_snapshots_and_inventory.sql", MIGRATION_0004),
             ("0005_build_logs_and_worker_cleanup.sql", MIGRATION_0005),
             ("0006_generic_source_prep_and_webhooks.sql", MIGRATION_0006),
+            ("0007_unified_tasks.sql", MIGRATION_0007),
         ] {
             if let Err(e) = sqlx::raw_sql(sql).execute(&self.pool).await {
                 warn!(migration = name, error = %e, "migration execution returned error");
@@ -128,7 +130,7 @@ impl Db {
 
     pub async fn insert_build_log(
         &self,
-        build_id: Uuid,
+        build_id: Option<Uuid>,
         task_id: Option<Uuid>,
         stage: &str,
         stream: &str,
@@ -155,6 +157,30 @@ impl Db {
         .fetch_one(&self.pool)
         .await?;
         Ok(row.get::<i64, _>("id").max(0) as u64)
+    }
+
+    pub async fn load_task_logs(&self, task_id: Uuid) -> Result<Vec<LogEntry>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, stage, stream, line, created_at
+            FROM task_logs
+            WHERE task_id = $1
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(task_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| LogEntry {
+                id: r.get::<i64, _>("id").max(0) as u64,
+                stage: r.get("stage"),
+                stream: r.get("stream"),
+                line: r.get("line"),
+                timestamp: r.get("created_at"),
+            })
+            .collect())
     }
 
     pub async fn load_build_logs(&self, build_id: Uuid) -> Result<Vec<LogEntry>, sqlx::Error> {
@@ -636,29 +662,55 @@ impl Db {
     }
 
     pub async fn upsert_task(&self, t: &BuildTaskRecord) -> Result<(), sqlx::Error> {
-        let payload_json = serde_json::json!({
-            "source_prep": t.source_prep,
-            "pinned_env": t.pinned_env,
-            "skip_prep": t.skip_prep,
-        });
+        let mut payload_json = match &t.payload_json {
+            serde_json::Value::Object(map) => serde_json::Value::Object(map.clone()),
+            _ => serde_json::json!({}),
+        };
+        if let serde_json::Value::Object(map) = &mut payload_json {
+            if let Some(sp) = &t.source_prep {
+                map.insert("source_prep".into(), serde_json::to_value(sp).unwrap_or_default());
+            }
+            if let Some(pe) = &t.pinned_env {
+                map.insert("pinned_env".into(), serde_json::to_value(pe).unwrap_or_default());
+            }
+            if t.skip_prep {
+                map.insert("skip_prep".into(), serde_json::Value::Bool(true));
+            }
+        }
         sqlx::query(
             r#"
             INSERT INTO tasks (
-                id, build_id, kind, arch, state, assigned_worker_id,
-                lease_expires_at, error_message, extra_deps, payload_json, created_at, updated_at
+                id, build_id, parent_task_id, kind, method, owner, label, stage, arch, state,
+                assigned_worker_id, lease_expires_at, error_message, extra_deps,
+                payload_json, result_json, created_at, started_at, finished_at, updated_at
             )
-            VALUES ($1, $2, 'build', $3, $4, $5, $6, $7, $8, $9, $10, now())
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, now())
             ON CONFLICT (id) DO UPDATE SET
+                parent_task_id = EXCLUDED.parent_task_id,
+                kind = EXCLUDED.kind,
+                method = EXCLUDED.method,
+                owner = EXCLUDED.owner,
+                label = EXCLUDED.label,
+                stage = EXCLUDED.stage,
                 state = EXCLUDED.state,
                 assigned_worker_id = EXCLUDED.assigned_worker_id,
                 lease_expires_at = EXCLUDED.lease_expires_at,
                 error_message = EXCLUDED.error_message,
                 payload_json = EXCLUDED.payload_json,
+                result_json = EXCLUDED.result_json,
+                started_at = EXCLUDED.started_at,
+                finished_at = EXCLUDED.finished_at,
                 updated_at = now()
             "#,
         )
         .bind(t.id)
         .bind(t.build_id)
+        .bind(t.parent_task_id)
+        .bind(&t.kind)
+        .bind(&t.method)
+        .bind(&t.owner)
+        .bind(&t.label)
+        .bind(&t.stage)
         .bind(&t.arch)
         .bind(&t.state)
         .bind(t.worker_id)
@@ -666,7 +718,10 @@ impl Db {
         .bind(&t.error_message)
         .bind(&t.extra_deps)
         .bind(payload_json)
+        .bind(&t.result_json)
         .bind(t.created_at)
+        .bind(t.started_at)
+        .bind(t.finished_at)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -962,8 +1017,9 @@ impl Db {
     pub async fn load_tasks(&self) -> Result<Vec<BuildTaskRecord>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
-            SELECT id, build_id, arch, state, assigned_worker_id, lease_expires_at,
-                   error_message, extra_deps, payload_json, created_at
+            SELECT id, build_id, parent_task_id, kind, method, owner, label, stage, arch, state,
+                   assigned_worker_id, lease_expires_at, error_message, extra_deps,
+                   payload_json, result_json, created_at, started_at, finished_at
             FROM tasks
             ORDER BY created_at ASC
             "#,
@@ -974,6 +1030,7 @@ impl Db {
             .into_iter()
             .map(|r| {
                 let payload: serde_json::Value = r.get("payload_json");
+                let result_json: serde_json::Value = r.get("result_json");
                 let source_prep = payload
                     .get("source_prep")
                     .cloned()
@@ -989,12 +1046,22 @@ impl Db {
                 BuildTaskRecord {
                     id: r.get("id"),
                     build_id: r.get("build_id"),
+                    parent_task_id: r.get("parent_task_id"),
+                    kind: r.get("kind"),
+                    method: r.get("method"),
+                    owner: r.get("owner"),
+                    label: r.get("label"),
+                    stage: r.get("stage"),
                     arch: r.get("arch"),
                     state: r.get("state"),
                     worker_id: r.get("assigned_worker_id"),
                     lease_expires_at: r.get("lease_expires_at"),
+                    payload_json: payload,
+                    result_json,
                     error_message: r.get("error_message"),
                     created_at: r.get("created_at"),
+                    started_at: r.get("started_at"),
+                    finished_at: r.get("finished_at"),
                     extra_deps: r.get("extra_deps"),
                     source_prep,
                     pinned_env,
