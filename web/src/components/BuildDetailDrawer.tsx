@@ -33,6 +33,7 @@ export function BuildDetailDrawer({
 }) {
   const [tab, setTab] = useState<DrawerTab>("logs");
   const [logs, setLogs] = useState<LogEntry[]>([]);
+  const [logsLoading, setLogsLoading] = useState(true);
   const [diag, setDiag] = useState<BuildDiagnostics | null>(null);
   const [repros, setRepros] = useState<ReproReport[]>([]);
   const [fallbackPackages, setFallbackPackages] = useState<InstalledPackage[] | null>(null);
@@ -60,23 +61,52 @@ export function BuildDetailDrawer({
     }
   }, [promotableTags, promoteTag]);
 
+  const isActive = !TERMINAL_STATES.has(build.state);
+
   useEffect(() => {
+    let cancelled = false;
     setLogs([]);
+    setLogsLoading(true);
     setFallbackPackages(null);
     setPkgLayer("buildroot");
+
+    api
+      .buildLogs(build.id)
+      .then((entries) => {
+        if (!cancelled) setLogs(entries);
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLogsLoading(false);
+      });
+
     api.diagnostics(build.id).then(setDiag).catch(() => {});
     api.reproReports(build.id).then(setRepros).catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [build.id]);
+
+  // Open SSE live stream only while the build is still active.
+  useEffect(() => {
+    if (!isActive) return;
     const es = new EventSource(`/api/v1/builds/${encodeURIComponent(build.id)}/logs/stream`);
     es.onmessage = (evt) => {
       try {
         const entry = JSON.parse(evt.data) as LogEntry;
         setLogs((prev) => (prev.some((l) => l.id === entry.id) ? prev : [...prev, entry]));
+        setLogsLoading(false);
       } catch {
         // ignore malformed line
       }
     };
+    es.addEventListener("done", () => {
+      setLogsLoading(false);
+      es.close();
+    });
     return () => es.close();
-  }, [build.id]);
+  }, [build.id, isActive]);
 
   // If manifest has no inline installed_packages yet but build has an env_key,
   // lazily load the package inventory from /api/v1/env-images/{env_key}/packages.
@@ -113,7 +143,6 @@ export function BuildDetailDrawer({
   };
 
   const canPromote = !build.is_scratch && build.state === "succeeded" && promotableTags.length > 0;
-  const isActive = !TERMINAL_STATES.has(build.state);
 
   return (
     <div
@@ -226,14 +255,14 @@ export function BuildDetailDrawer({
         </div>
 
         {/* Tabs */}
-        <div className="px-4 sm:px-6 border-b border-gray-200 flex gap-4 sm:gap-5 overflow-x-auto bg-white">
+        <div className="px-4 sm:px-6 border-b border-gray-200 flex flex-wrap sm:flex-nowrap gap-x-4 gap-y-0.5 sm:gap-5 sm:overflow-x-auto bg-white">
           {(
             [
-              ["logs", "Logs"],
-              ["snapshots", "Snapshots & Manifest"],
+              ["logs", isActive ? "Live Logs" : "Logs"],
+              ["snapshots", "Snapshots"],
               ["packages", `Packages (${buildrootPackages.length})`],
               ["artifacts", `Artifacts (${build.artifacts.length})`],
-              ["supply_chain", "SBOM / Repro / Diag"],
+              ["supply_chain", "Supply Chain"],
               ["dockerfiles", "Dockerfiles"],
             ] as const
           ).map(([key, label]) => (
@@ -241,7 +270,7 @@ export function BuildDetailDrawer({
               key={key}
               type="button"
               onClick={() => setTab(key)}
-              className={`py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
+              className={`py-2 sm:py-2.5 text-xs font-medium border-b-2 transition-colors whitespace-nowrap ${
                 tab === key
                   ? "border-blue-600 text-blue-600"
                   : "border-transparent text-gray-500 hover:text-gray-900"
@@ -261,8 +290,14 @@ export function BuildDetailDrawer({
                   {build.error_summary}
                 </div>
               )}
-              {logs.length === 0 ? (
-                <div className="text-gray-400">Waiting for logs...</div>
+              {logsLoading ? (
+                <div className="text-gray-400">Loading logs...</div>
+              ) : logs.length === 0 ? (
+                <div className="text-gray-500">
+                  {isActive
+                    ? "Waiting for live build logs..."
+                    : "No persisted logs recorded for this build."}
+                </div>
               ) : (
                 logs.map((l) => (
                   <div key={l.id} className="whitespace-pre-wrap break-words text-gray-800">

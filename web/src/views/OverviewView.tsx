@@ -10,7 +10,7 @@ function MetricCard({ label, value, sub }: { label: string; value: string; sub?:
         {value}
       </div>
       {sub && (
-        <div className="mt-1 text-xs text-gray-500 truncate" title={sub}>
+        <div className="mt-1 text-xs text-gray-500 break-words leading-relaxed" title={sub}>
           {sub}
         </div>
       )}
@@ -35,7 +35,9 @@ export function OverviewView({
   onSelectBuild: (b: BuildRecord) => void;
   onNewBuild: () => void;
 }) {
-  const uniqueWorkerArches = Array.from(new Set(workers.map((w) => w.arch)));
+  const uniqueWorkerArches = Array.from(
+    new Set(workers.filter((w) => w.status === "online").map((w) => w.arch))
+  );
   const profileSummary =
     profiles.length === 0
       ? "No profiles loaded"
@@ -102,7 +104,7 @@ export function OverviewView({
                     <div className="font-mono text-xs font-medium text-gray-900 break-all">
                       {b.nvr}
                       {b.is_scratch && (
-                        <span className="ml-1.5 text-[10px] font-sans px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                        <span className="ml-1.5 inline-block whitespace-nowrap text-[10px] font-sans px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
                           scratch
                         </span>
                       )}

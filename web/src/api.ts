@@ -8,6 +8,7 @@ import type {
   EnvImageRecord,
   ImpactedBuildsResponse,
   InstalledPackage,
+  LogEntry,
   MassRebuildRecord,
   MirrorRecord,
   OverviewStats,
@@ -40,6 +41,9 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
       // ignore non-json error
     }
     throw new Error(msg);
+  }
+  if (res.status === 204) {
+    return undefined as T;
   }
   return res.json() as Promise<T>;
 }
@@ -84,6 +88,7 @@ export const api = {
     }),
   builds: (params?: string) => req<BuildRecord[]>(`/api/v1/builds${params ? `?${params}` : ""}`),
   build: (id: string) => req<BuildRecord>(`/api/v1/builds/${encodeURIComponent(id)}`),
+  buildLogs: (id: string) => req<LogEntry[]>(`/api/v1/builds/${encodeURIComponent(id)}/logs`),
   submitBuild: (body: {
     target_name: string;
     package_name: string;
@@ -184,6 +189,8 @@ export const api = {
     req<MirrorRecord>(`/api/v1/mirrors/${encodeURIComponent(id)}/sync`, { method: "POST" }),
   keys: () => req<PublicKeyMeta[]>("/api/v1/keys"),
   workers: () => req<WorkerRecord[]>("/api/v1/workers"),
+  deleteWorker: (id: string) =>
+    req<void>(`/api/v1/workers/${encodeURIComponent(id)}`, { method: "DELETE" }),
   webhooks: () => req<WebhookRecord[]>("/api/v1/webhooks"),
   createWebhook: (body: {
     name: string;

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { api } from "../api";
+import { Trash2 } from "lucide-react";
+import { api, formatTimestamp } from "../api";
 import type { AuditLogEntry, TargetRecord, WebhookRecord, WorkerRecord } from "../types";
 
 export function WorkersHooksView({
@@ -80,8 +81,11 @@ export function WorkersHooksView({
                     runtime: {w.runtime_kind} · concurrency: {w.concurrency} · active:{" "}
                     {w.active_tasks}
                   </div>
+                  <div className="font-mono text-[11px] text-gray-400 mt-0.5">
+                    last heartbeat: {formatTimestamp(w.last_heartbeat_at)}
+                  </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <span className="font-mono px-2 py-0.5 rounded bg-gray-100 text-gray-700">
                     {w.arch}
                   </span>
@@ -94,6 +98,25 @@ export function WorkersHooksView({
                   >
                     {w.status}
                   </span>
+                  {w.status !== "online" && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await api.deleteWorker(w.id);
+                          onNotify(`Removed offline worker ${w.name}`);
+                          onRefresh();
+                        } catch (err) {
+                          onNotify((err as Error).message);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-gray-200 text-rose-600 hover:bg-rose-50"
+                      title="Remove offline worker"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Remove
+                    </button>
+                  )}
                 </div>
               </div>
             ))
