@@ -35,7 +35,7 @@ export function OrchestrationView({
   const [mirrorName, setMirrorName] = useState("");
   const [mirrorRegion, setMirrorRegion] = useState("");
   const [mirrorUrl, setMirrorUrl] = useState("");
-  const [mirrorSyncMode, setMirrorSyncMode] = useState("cdn");
+  const [mirrorSyncMode, setMirrorSyncMode] = useState("pull");
 
   useEffect(() => {
     if (tags.length > 0 && !tags.some((t) => t.name === baseTag)) {
@@ -255,9 +255,9 @@ export function OrchestrationView({
             onChange={(e) => setMirrorSyncMode(e.target.value)}
             className="border border-gray-200 rounded-md px-2.5 py-1.5 text-xs font-mono bg-white"
           >
+            <option value="pull">pull</option>
+            <option value="push">push</option>
             <option value="cdn">cdn</option>
-            <option value="rsync">rsync</option>
-            <option value="s3">s3</option>
           </select>
           <button
             type="button"

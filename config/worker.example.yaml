@@ -4,10 +4,23 @@
 
 hub_url: "http://127.0.0.1:8080"
 name: "worker-local"
+# Target architecture (defaults to host CPU architecture if omitted).
 arch: "x86_64"
 registry: "127.0.0.1:5000"
+registry_insecure: true
 work_dir: ".buildit-worker-work"
 concurrency: 1
+# Optional fallback sandbox image for Stage 0 prep/dep extraction if a profile
+# does not define buildroot.bootstrap_image.
+# default_sandbox_image: "docker.io/library/alpine:3.24"
+
+limits:
+  stage0_memory_mb: 1024
+  stage0_timeout_secs: 300
+  stage1_build_timeout_secs: 1800
+  stage2_memory_mb: 4096
+  stage2_timeout_secs: 1800
+  stage2_pids_limit: 512
 
 compile_cache:
   tool: "sccache"

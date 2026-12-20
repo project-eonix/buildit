@@ -111,6 +111,7 @@ export interface PackageSummary {
 }
 
 export interface OverviewStats {
+  version?: string;
   total_builds: number;
   succeeded_builds: number;
   active_builds: number;

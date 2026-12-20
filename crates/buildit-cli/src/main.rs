@@ -39,6 +39,41 @@ enum Commands {
         default_ref: String,
         #[arg(long, default_value = "admin")]
         owner: String,
+        /// Optional JSON map of distro/family source prep overrides
+        /// (e.g. '{"rpm":{"prep_cmd":"...","recipe_subdir":"..."}}').
+        #[arg(long)]
+        source_prep_json: Option<String>,
+    },
+    /// List configured tags.
+    Tags,
+    /// Create or update a build/release tag.
+    CreateTag {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        distro: String,
+        #[arg(long, value_delimiter = ',')]
+        parent_tags: Vec<String>,
+        #[arg(long)]
+        locked: bool,
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// List configured build targets.
+    Targets,
+    /// Create or update a build target.
+    CreateTarget {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        distro: String,
+        #[arg(long)]
+        build_tag: String,
+        #[arg(long)]
+        dest_tag: String,
+        /// Target architectures (comma-separated; omit to inherit from distro profile).
+        #[arg(long, value_delimiter = ',')]
+        arches: Vec<String>,
     },
     /// Allow or block a package in a tag (Koji add-pkg).
     AddPkg {
@@ -85,6 +120,12 @@ enum Commands {
         /// Compile cache mode: "strict" (default) or "fast".
         #[arg(long, default_value = "strict")]
         compile_cache: String,
+        /// Optional Stage 0 sandboxed prep command override.
+        #[arg(long)]
+        prep_cmd: Option<String>,
+        /// Optional subdirectory containing packaging recipe files.
+        #[arg(long)]
+        recipe_subdir: Option<String>,
     },
     /// Promote a succeeded build into a release tag.
     Promote {
@@ -267,7 +308,12 @@ async fn main() -> Result<()> {
             repo_url,
             default_ref,
             owner,
+            source_prep_json,
         } => {
+            let source_prep: serde_json::Value = match source_prep_json {
+                Some(raw) => serde_json::from_str(&raw)?,
+                None => json!({}),
+            };
             send_post(
                 "/api/v1/packages",
                 json!({
@@ -276,6 +322,49 @@ async fn main() -> Result<()> {
                     "upstream_repo_url": repo_url,
                     "default_ref": default_ref,
                     "owner": owner,
+                    "source_prep": source_prep,
+                }),
+            )
+            .send()
+            .await?
+        }
+        Commands::Tags => send_get("/api/v1/tags").send().await?,
+        Commands::CreateTag {
+            name,
+            distro,
+            parent_tags,
+            locked,
+            description,
+        } => {
+            send_post(
+                "/api/v1/tags",
+                json!({
+                    "name": name,
+                    "distro_profile_id": distro,
+                    "parent_tags": parent_tags,
+                    "locked": locked,
+                    "description": description,
+                }),
+            )
+            .send()
+            .await?
+        }
+        Commands::Targets => send_get("/api/v1/targets").send().await?,
+        Commands::CreateTarget {
+            name,
+            distro,
+            build_tag,
+            dest_tag,
+            arches,
+        } => {
+            send_post(
+                "/api/v1/targets",
+                json!({
+                    "name": name,
+                    "distro_profile_id": distro,
+                    "build_tag": build_tag,
+                    "dest_tag": dest_tag,
+                    "enabled_arches": arches,
                 }),
             )
             .send()
@@ -432,7 +521,17 @@ async fn main() -> Result<()> {
             arch,
             scratch,
             compile_cache,
+            prep_cmd,
+            recipe_subdir,
         } => {
+            let source_prep = if prep_cmd.is_some() || recipe_subdir.is_some() {
+                Some(json!({
+                    "prep_cmd": prep_cmd,
+                    "recipe_subdir": recipe_subdir,
+                }))
+            } else {
+                None
+            };
             send_post(
                 "/api/v1/builds",
                 json!({
@@ -445,6 +544,7 @@ async fn main() -> Result<()> {
                     "build_deps": deps,
                     "is_scratch": scratch,
                     "compile_cache_mode": compile_cache,
+                    "source_prep": source_prep,
                 }),
             )
             .send()
@@ -605,16 +705,73 @@ mod tests {
             "--arch",
             "x86_64",
             "--tag",
-            "f44-build",
+            "demo-build",
         ])
         .unwrap();
         match cli.command {
             Commands::RepoSnapshots { distro, arch, tag } => {
                 assert_eq!(distro.as_deref(), Some("fedora-44"));
                 assert_eq!(arch.as_deref(), Some("x86_64"));
-                assert_eq!(tag.as_deref(), Some("f44-build"));
+                assert_eq!(tag.as_deref(), Some("demo-build"));
             }
             _ => panic!("expected RepoSnapshots"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "buildit",
+            "create-tag",
+            "--name",
+            "demo-build",
+            "--distro",
+            "fedora-44",
+            "--parent-tags",
+            "demo-release,demo-updates",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::CreateTag {
+                name,
+                distro,
+                parent_tags,
+                ..
+            } => {
+                assert_eq!(name, "demo-build");
+                assert_eq!(distro, "fedora-44");
+                assert_eq!(parent_tags, vec!["demo-release", "demo-updates"]);
+            }
+            _ => panic!("expected CreateTag"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "buildit",
+            "create-target",
+            "--name",
+            "demo-target",
+            "--distro",
+            "fedora-44",
+            "--build-tag",
+            "demo-build",
+            "--dest-tag",
+            "demo-candidate",
+            "--arches",
+            "x86_64,aarch64",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::CreateTarget {
+                name,
+                distro,
+                build_tag,
+                dest_tag,
+                arches,
+            } => {
+                assert_eq!(name, "demo-target");
+                assert_eq!(distro, "fedora-44");
+                assert_eq!(build_tag, "demo-build");
+                assert_eq!(dest_tag, "demo-candidate");
+                assert_eq!(arches, vec!["x86_64", "aarch64"]);
+            }
+            _ => panic!("expected CreateTarget"),
         }
 
         let cli = Cli::try_parse_from([

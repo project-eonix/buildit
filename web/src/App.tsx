@@ -180,7 +180,9 @@ export function App() {
           b
         </div>
         <span className="font-semibold tracking-tight text-gray-900">buildit</span>
-        <span className="ml-auto text-[11px] font-mono text-gray-400">v0.1</span>
+        {stats?.version && (
+          <span className="ml-auto text-[11px] font-mono text-gray-400">v{stats.version}</span>
+        )}
         <button
           type="button"
           onClick={() => setMobileNavOpen(false)}

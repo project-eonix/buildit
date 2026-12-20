@@ -118,7 +118,21 @@ export const api = {
       body: JSON.stringify({ yaml }),
     }),
   tags: () => req<TagRecord[]>("/api/v1/tags"),
+  createTag: (body: {
+    name: string;
+    distro_profile_id: string;
+    parent_tags: string[];
+    locked?: boolean;
+    description: string;
+  }) => req<TagRecord>("/api/v1/tags", { method: "POST", body: JSON.stringify(body) }),
   targets: () => req<TargetRecord[]>("/api/v1/targets"),
+  createTarget: (body: {
+    name: string;
+    distro_profile_id: string;
+    build_tag: string;
+    dest_tag: string;
+    enabled_arches: string[];
+  }) => req<TargetRecord>("/api/v1/targets", { method: "POST", body: JSON.stringify(body) }),
   repoSnapshots: (filters?: { distro?: string; arch?: string; tag?: string }) =>
     req<RepoSnapshotsResponse>(
       `/api/v1/repo-snapshots${buildQuery({

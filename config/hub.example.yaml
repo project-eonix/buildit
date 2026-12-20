@@ -1,24 +1,42 @@
 # buildit-hub YAML configuration (non-sensitive settings only).
 # Sensitive credentials MUST be passed via environment variables:
-#   BUILDIT_ADMIN_TOKEN
+#   BUILDIT_ADMIN_TOKEN (required when auth_required: true without OIDC/SSO)
 #   BUILDIT_DATABASE_URL
-#   BUILDIT_S3_ACCESS_KEY / BUILDIT_S3_SECRET_KEY
+#   BUILDIT_S3_ACCESS_KEY / BUILDIT_S3_SECRET_KEY (required when s3 is enabled)
 #   BUILDIT_OIDC_HS256_SECRET
 
 bind: "0.0.0.0:8080"
 profiles_dir: "profiles"
 data_dir: ".buildit-data"
 registry: "127.0.0.1:5000"
+internal_repo_base_url: "http://127.0.0.1:8080"
+# Public base URL used for mirrorlists, SBOM/SLSA URIs, and VCS commit statuses.
+# public_base_url: "https://buildit.example.com"
+# Path to built Web UI assets (defaults to "web/dist").
+web_dist_dir: "web/dist"
 auth_required: false
 real_workers: true
+task_lease_secs: 1800
+worker_stale_after_secs: 120
+
+# Optional SSO reverse-proxy headers:
+# sso_user_header: "x-forwarded-user"
+# sso_groups_header: "x-forwarded-groups"
 
 signer:
+  # Image containing rpm-sign, createrepo_c, and gpg for RPM repo signing.
   rpm_image: "buildit-signer:dev"
   # Directory containing ONLY public keys for API/UI discovery.
   public_keys_dir: ".dev-secrets"
   # Docker mode: local directory containing signing private keys (mounted
   # read-only only into ephemeral signer containers).
   secrets_dir: ".dev-secrets"
+  # Optional explicit abuild RSA key filename (auto-discovered if omitted).
+  # abuild_key_name: "release.rsa"
+  # Optional env var name holding GPG passphrase inside the signer container.
+  # gpg_passphrase_env: "BUILDIT_GPG_PASSPHRASE"
+  memory_limit_mb: 1024
+  timeout_secs: 300
   # Kubernetes mode: Secret names mounted ONLY into ephemeral Signer Pods.
   # gpg_secret_name: "buildit-signer-gpg"
   # abuild_secret_name: "buildit-signer-abuild"

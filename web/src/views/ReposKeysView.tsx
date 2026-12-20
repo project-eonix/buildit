@@ -131,8 +131,8 @@ export function ReposKeysView({
         <div className="divide-y divide-gray-200">
           {keys.length === 0 ? (
             <div className="px-4 sm:px-5 py-4 text-xs text-gray-500">
-              No public keys discovered. Run <code>./scripts/gen-dev-keys.sh</code> or configure
-              signing keys in <code>buildit-signer</code>.
+              No public keys discovered. Mount or place public key files in the configured{" "}
+              <code>signer.public_keys_dir</code> directory.
             </div>
           ) : (
             keys.map((k) => (

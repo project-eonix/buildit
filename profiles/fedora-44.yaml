@@ -8,6 +8,8 @@ arches:
 buildroot:
   mode: repo-scratch
   bootstrap_image: "docker.io/library/fedora:44"
+  package_manager: "dnf5"
+  build_uid: 1000
   base_image_digests: {}
   base_packages:
     - fedora-release
@@ -26,21 +28,36 @@ buildroot:
     - xz
 repositories:
   - name: fedora
-    url_template: "https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/{version}/Everything/{arch}/os/"
+    url_template: "https://dl.fedoraproject.org/pub/fedora/linux/releases/{version}/Everything/{arch}/os/"
+    # Optional mirror override example:
+    # url_template: "https://mirrors.tuna.tsinghua.edu.cn/fedora/releases/{version}/Everything/{arch}/os/"
     enabled: true
     mutability: immutable
     sync_policy: pinned
   - name: updates
-    url_template: "https://mirrors.tuna.tsinghua.edu.cn/fedora/updates/{version}/Everything/{arch}/"
+    url_template: "https://dl.fedoraproject.org/pub/fedora/linux/updates/{version}/Everything/{arch}/"
+    # Optional mirror override example:
+    # url_template: "https://mirrors.tuna.tsinghua.edu.cn/fedora/updates/{version}/Everything/{arch}/"
     enabled: true
     mutability: mutable
     sync_policy: tracking
 source:
   recipe_file: "*.spec"
-  dep_extract_cmd: "rpmspec -q --buildrequires --srpm *.spec"
+  dep_extract_cmd: 'sh -c ''SPEC=$(find . -maxdepth 2 -name "*.spec" | head -n 1); [ -n "$SPEC" ] && rpmspec -q --buildrequires --srpm "$SPEC"'''
 build:
   user: "mockbuild"
-  cmd: "rpmbuild --rebuild *.src.rpm"
+  cmd: >-
+    sh -c 'if ls *.src.rpm >/dev/null 2>&1; then
+      rpmbuild --define "_topdir $RPMBUILD_TOPDIR" --rebuild *.src.rpm;
+    else
+      [ -d SOURCES ] && cp -a SOURCES/. "$RPMBUILD_TOPDIR/SOURCES/" || true;
+      [ -d SPECS ] && cp -a SPECS/. "$RPMBUILD_TOPDIR/SPECS/" || true;
+      cp -a ./*.spec "$RPMBUILD_TOPDIR/SPECS/" 2>/dev/null || true;
+      find . -maxdepth 1 -type f ! -name "*.spec" -exec cp -a {} "$RPMBUILD_TOPDIR/SOURCES/" \; ;
+      SPEC=$(find "$RPMBUILD_TOPDIR/SPECS" -maxdepth 1 -name "*.spec" | head -n 1);
+      [ -n "$SPEC" ] || { echo "no .spec file found in source directory" >&2; exit 1; };
+      rpmbuild --define "_topdir $RPMBUILD_TOPDIR" --define "_sourcedir $RPMBUILD_TOPDIR/SOURCES" -ba "$SPEC";
+    fi'
   artifact_globs:
     - "RPMS/**/*.rpm"
     - "SRPMS/**/*.rpm"
