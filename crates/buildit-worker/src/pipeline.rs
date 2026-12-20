@@ -114,6 +114,7 @@ pub struct PipelineExecutionRequest {
     pub source_uri: String,
     pub source_ref: String,
     pub source_commit: Option<String>,
+    pub source_date_epoch: Option<i64>,
     pub source_sha256: Option<String>,
     pub source_dir: PathBuf,
     pub output_dir: PathBuf,
@@ -371,6 +372,12 @@ pub async fn run_build_pipeline(
     };
     let mut step = driver.build_package_plan(&ctx, &req.profile);
     step.network_enabled = false; // hard invariant
+    step.env.entry("TZ".into()).or_insert_with(|| "UTC".into());
+    if let Some(epoch) = req.source_date_epoch {
+        step.env
+            .entry("SOURCE_DATE_EPOCH".into())
+            .or_insert_with(|| epoch.to_string());
+    }
 
     let mut mounts = vec![
         BindMount {
@@ -656,6 +663,7 @@ mod tests {
             source_uri: "https://git.example.com/org/sample-pkg".into(),
             source_ref: "v0.1.0".into(),
             source_commit: Some("6c312cf".into()),
+            source_date_epoch: Some(1_700_000_000),
             source_sha256: None,
             source_dir: tmp.join("src"),
             output_dir: tmp.join("out"),

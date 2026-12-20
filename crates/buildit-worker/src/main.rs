@@ -210,6 +210,7 @@ async fn main() -> Result<()> {
                     recipe_subdir,
                 },
             );
+            let source_date_epoch = cloned.commit_timestamp;
             let prep = prepare_source_sandboxed(
                 &rt,
                 &sandbox_img,
@@ -241,6 +242,7 @@ async fn main() -> Result<()> {
                 source_uri,
                 source_ref,
                 source_commit: prep.commit_sha,
+                source_date_epoch,
                 source_sha256: Some(prep.source_sha256),
                 source_dir: prep.recipe_dir,
                 output_dir: out_dir.clone(),
@@ -560,6 +562,7 @@ async fn execute_leased_task(
         Vec::new()
     };
 
+    let source_date_epoch = cloned.commit_timestamp;
     // Stage 0 sandboxed source preparation (`.buildit.yaml`, package override, or profile prep_cmd).
     let prep = prepare_source_sandboxed(
         runtime,
@@ -612,6 +615,7 @@ async fn execute_leased_task(
         source_uri: task.source_uri.clone(),
         source_ref: task.source_ref.clone(),
         source_commit: prep.commit_sha,
+        source_date_epoch,
         source_sha256: Some(prep.source_sha256),
         source_dir: prep.recipe_dir,
         output_dir: out_dir.clone(),

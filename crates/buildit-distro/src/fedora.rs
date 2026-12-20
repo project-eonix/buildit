@@ -228,10 +228,21 @@ LABEL org.buildit.layer="base" \
         // Offline RPM build invariants:
         // 1. /workspace/src is mounted read-only; prepare writable /tmp/rpmbuild.
         // 2. Always execute profile.build.cmd so behavior is strictly profile-driven.
-        // 3. Copy built RPMs/SRPMs from /tmp/rpmbuild to /workspace/out if present.
+        // 3. Configure deterministic RPM metadata (%_buildhost and SOURCE_DATE_EPOCH macros).
+        // 4. Copy built RPMs/SRPMs from /tmp/rpmbuild to /workspace/out if present.
         let cmd = format!(
-            "set -eu; mkdir -p /workspace/out /tmp/rpmbuild/{{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}}; \
-             export RPMBUILD_TOPDIR=/tmp/rpmbuild OUT_DIR=/workspace/out; \
+            "set -eu; mkdir -p /workspace/out /tmp/rpmbuild/{{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}} /tmp/buildit-home; \
+             if [ -f \"${{HOME:-/nonexistent}}/.rpmmacros\" ] && [ \"${{HOME:-}}\" != \"/tmp/buildit-home\" ]; then \
+               cp \"${{HOME}}/.rpmmacros\" /tmp/buildit-home/.rpmmacros; \
+             fi; \
+             if [ -n \"${{BUILDIT_BUILDHOST:-}}\" ]; then \
+               printf '%%_buildhost %s\\n' \"$BUILDIT_BUILDHOST\" >> /tmp/buildit-home/.rpmmacros; \
+             fi; \
+             if [ -n \"${{SOURCE_DATE_EPOCH:-}}\" ]; then \
+               export SOURCE_DATE_EPOCH; \
+               printf '%%clamp_mtime_to_source_date_epoch 1\\n%%use_source_date_epoch_as_buildtime 1\\n%%source_date_epoch_from_changelog 0\\n' >> /tmp/buildit-home/.rpmmacros; \
+             fi; \
+             export HOME=/tmp/buildit-home RPMBUILD_TOPDIR=/tmp/rpmbuild OUT_DIR=/workspace/out; \
              cd /workspace/src; \
              {}; \
              cp -a /tmp/rpmbuild/RPMS /tmp/rpmbuild/SRPMS /workspace/out/ 2>/dev/null || true",
@@ -240,6 +251,9 @@ LABEL org.buildit.layer="base" \
         let mut env = profile.build.env.clone();
         env.insert("RPMBUILD_TOPDIR".into(), "/tmp/rpmbuild".into());
         env.insert("OUT_DIR".into(), "/workspace/out".into());
+        env.entry("BUILDIT_BUILDHOST".into())
+            .or_insert_with(|| "buildit".into());
+        env.entry("TZ".into()).or_insert_with(|| "UTC".into());
         ContainerStep {
             name: format!("build-{}", ctx.package_name),
             command: vec!["bash".into(), "-lc".into(), cmd],
@@ -356,5 +370,36 @@ LABEL org.buildit.layer="base" \
             ],
             env: BTreeMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_package_plan_sets_deterministic_rpm_metadata() {
+        let profile: DistroProfile =
+            serde_yaml::from_str(include_str!("../../../profiles/fedora-44.yaml")).unwrap();
+        let ctx = BuildContext {
+            build_id: "b1".into(),
+            arch: "x86_64".into(),
+            package_name: "demo".into(),
+            source_dir: "/workspace/src".into(),
+            output_dir: "/workspace/out".into(),
+            repo_snapshot_id: "snap-1".into(),
+        };
+        let step = RpmDriver.build_package_plan(&ctx, &profile);
+        assert_eq!(
+            step.env.get("BUILDIT_BUILDHOST").map(String::as_str),
+            Some("buildit")
+        );
+        assert_eq!(step.env.get("TZ").map(String::as_str), Some("UTC"));
+        assert!(!step.network_enabled);
+        let script = step.command.join(" ");
+        assert!(script.contains("%_buildhost"));
+        assert!(script.contains("%clamp_mtime_to_source_date_epoch 1"));
+        assert!(script.contains("%use_source_date_epoch_as_buildtime 1"));
+        assert!(script.contains("%source_date_epoch_from_changelog 0"));
     }
 }

@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 pub struct ClonedSource {
     pub repo_dir: PathBuf,
     pub commit_sha: Option<String>,
+    pub commit_timestamp: Option<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -25,8 +26,10 @@ pub struct PreparedSource {
     pub extracted_deps: Vec<String>,
 }
 
-/// Clone a Git repository (locking the exact commit SHA) without executing any
-/// repository build scripts or Makefiles on the worker host.
+/// Clone a Git repository with full history and tags (locking the exact commit
+/// SHA) without executing any repository build scripts or Makefiles on the
+/// worker host. Always performing a full clone ensures branch, tag, and commit
+/// SHA refs expose identical Git metadata (such as tags for `git describe`).
 pub async fn clone_git_source_with_proxy(
     source_uri: &str,
     source_ref: &str,
@@ -42,47 +45,34 @@ pub async fn clone_git_source_with_proxy(
         .map(|p| p.env_pairs(extra_no_proxy))
         .unwrap_or_default();
 
-    let mut clone = Command::new("git");
-    clone.env("GIT_TERMINAL_PROMPT", "0");
+    let mut full_clone = Command::new("git");
+    full_clone.env("GIT_TERMINAL_PROMPT", "0");
     for (k, v) in &proxy_envs {
-        clone.env(k, v);
+        full_clone.env(k, v);
     }
-    clone.args(["clone", "--depth", "1"]);
-    if !source_ref.is_empty() && source_ref != "HEAD" {
-        clone.args(["--branch", source_ref]);
+    let o1 = full_clone
+        .args(["clone", "--tags", source_uri])
+        .arg(&repo_dir)
+        .output()
+        .await
+        .context("failed to run git clone")?;
+    if !o1.status.success() {
+        bail!(
+            "git clone failed: {}",
+            String::from_utf8_lossy(&o1.stderr).trim()
+        );
     }
-    clone.arg(source_uri).arg(&repo_dir);
-    let out = clone.output().await.context("failed to run git clone")?;
-    if !out.status.success() {
-        // Retry with full fetch+checkout for bare commit SHAs.
-        let _ = tokio::fs::remove_dir_all(&repo_dir).await;
-        let mut full_clone = Command::new("git");
-        full_clone.env("GIT_TERMINAL_PROMPT", "0");
-        for (k, v) in &proxy_envs {
-            full_clone.env(k, v);
-        }
-        let o1 = full_clone
-            .args(["clone", source_uri])
-            .arg(&repo_dir)
+    let trimmed_ref = source_ref.trim();
+    if !trimmed_ref.is_empty() && trimmed_ref != "HEAD" {
+        let o2 = Command::new("git")
+            .args(["-C", &repo_dir.to_string_lossy(), "checkout", trimmed_ref])
             .output()
             .await?;
-        if !o1.status.success() {
+        if !o2.status.success() {
             bail!(
-                "git clone failed: {}",
-                String::from_utf8_lossy(&o1.stderr).trim()
+                "git checkout '{trimmed_ref}' failed: {}",
+                String::from_utf8_lossy(&o2.stderr).trim()
             );
-        }
-        if !source_ref.is_empty() {
-            let o2 = Command::new("git")
-                .args(["-C", &repo_dir.to_string_lossy(), "checkout", source_ref])
-                .output()
-                .await?;
-            if !o2.status.success() {
-                bail!(
-                    "git checkout '{source_ref}' failed: {}",
-                    String::from_utf8_lossy(&o2.stderr).trim()
-                );
-            }
         }
     }
 
@@ -95,9 +85,32 @@ pub async fn clone_git_source_with_proxy(
         .success()
         .then(|| String::from_utf8_lossy(&rev.stdout).trim().to_string());
 
+    let ts = Command::new("git")
+        .args([
+            "-C",
+            &repo_dir.to_string_lossy(),
+            "show",
+            "-s",
+            "--format=%ct",
+            "HEAD",
+        ])
+        .output()
+        .await?;
+    let commit_timestamp = ts
+        .status
+        .success()
+        .then(|| {
+            String::from_utf8_lossy(&ts.stdout)
+                .trim()
+                .parse::<i64>()
+                .ok()
+        })
+        .flatten();
+
     Ok(ClonedSource {
         repo_dir,
         commit_sha,
+        commit_timestamp,
     })
 }
 
@@ -195,6 +208,10 @@ pub async fn prepare_source_sandboxed(
         );
         let mut env = BTreeMap::new();
         env.insert("HOME".into(), "/tmp".into());
+        env.insert("TZ".into(), "UTC".into());
+        if let Some(epoch) = cloned.commit_timestamp {
+            env.insert("SOURCE_DATE_EPOCH".into(), epoch.to_string());
+        }
         env.insert("GIT_CONFIG_COUNT".into(), "1".into());
         env.insert("GIT_CONFIG_KEY_0".into(), "safe.directory".into());
         env.insert("GIT_CONFIG_VALUE_0".into(), "*".into());
@@ -700,5 +717,71 @@ distros:
         assert_eq!(deps, vec!["cmake", "libfoo-dev"]);
         let cmds = rt.commands.lock().unwrap();
         assert!(cmds[0].contains("cat BUILD.deps"));
+    }
+
+    #[tokio::test]
+    async fn clone_git_source_preserves_tags_and_timestamp_for_branch_and_sha() {
+        let base = std::env::temp_dir().join(format!("buildit-clone-test-{}", uuid::Uuid::new_v4()));
+        let origin = base.join("origin");
+        std::fs::create_dir_all(&origin).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&origin)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_AUTHOR_DATE", "1700000000 +0000")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_DATE", "1700000000 +0000")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(origin.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "initial"]);
+        run_git(&["tag", "v0.1.0"]);
+        let sha = run_git(&["rev-parse", "HEAD"]);
+
+        let uri = format!("file://{}", origin.display());
+        let branch_clone =
+            clone_git_source_with_proxy(&uri, "main", &base.join("w-branch"), None, &[])
+                .await
+                .unwrap();
+        let sha_clone =
+            clone_git_source_with_proxy(&uri, &sha, &base.join("w-sha"), None, &[])
+                .await
+                .unwrap();
+
+        assert_eq!(branch_clone.commit_sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(sha_clone.commit_sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(branch_clone.commit_timestamp, Some(1_700_000_000));
+        assert_eq!(sha_clone.commit_timestamp, Some(1_700_000_000));
+
+        let describe = |dir: &Path| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["describe", "--tags", "--exact-match"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        assert_eq!(describe(&branch_clone.repo_dir), "v0.1.0");
+        assert_eq!(describe(&sha_clone.repo_dir), "v0.1.0");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
