@@ -769,12 +769,51 @@ async fn sign_and_index_for_profile(
 ) -> Result<buildit_signer::SignedRepoResult, buildit_signer::SignerError> {
     match profile_dto.profile.family {
         DistroFamily::Apk => {
-            let apk_image = state.cfg.signer.apk_image.clone().unwrap_or_else(|| {
-                format!(
-                    "{}/buildit-env/alpine-3.24/aarch64:base-test",
-                    state.cfg.registry
-                )
-            });
+            let apk_image = match state
+                .cfg
+                .signer
+                .apk_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(img) => img.to_string(),
+                None => {
+                    let registry_prefix = format!("{}/", state.cfg.registry.trim_end_matches('/'));
+                    let imgs = state.env_images.read().await;
+                    imgs.iter()
+                        .filter(|i| {
+                            i.distro_profile_id == profile_dto.id
+                                && i.arch == arch
+                                && i.oci_ref.starts_with(&registry_prefix)
+                        })
+                        .max_by_key(|i| {
+                            (
+                                i.layer_kind == buildit_core::EnvLayerKind::Base,
+                                i.last_used_at,
+                            )
+                        })
+                        .or_else(|| {
+                            imgs.iter()
+                                .filter(|i| {
+                                    i.distro_profile_id == profile_dto.id && i.arch == arch
+                                })
+                                .max_by_key(|i| {
+                                    (
+                                        i.layer_kind == buildit_core::EnvLayerKind::Base,
+                                        i.last_used_at,
+                                    )
+                                })
+                        })
+                        .map(|i| i.oci_ref.clone())
+                        .unwrap_or_else(|| {
+                            format!(
+                                "{}/buildit-env/{}/{}:base-test",
+                                state.cfg.registry, profile_dto.id, arch
+                            )
+                        })
+                }
+            };
             let key_mount = SecretMount {
                 k8s_secret_name: state
                     .cfg
