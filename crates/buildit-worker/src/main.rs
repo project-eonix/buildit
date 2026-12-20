@@ -11,8 +11,9 @@ use buildit_runtime::{DockerBuildKitRuntime, build_runtime};
 use buildit_storage::OciRegistryClient;
 use buildit_worker::{
     PipelineExecutionRequest, build_pipeline_plan, build_pipeline_plan_with_repos,
-    classify_artifact_kind, clone_and_prepare_git_source, collect_installed_packages,
-    collect_package_artifacts, extract_deps_sandboxed, run_build_pipeline, sha256_file,
+    classify_artifact_kind, clone_and_prepare_git_source,
+    clone_and_prepare_git_source_with_proxy, collect_installed_packages, collect_package_artifacts,
+    extract_deps_sandboxed, run_build_pipeline, sha256_file,
 };
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -104,6 +105,24 @@ fn sandbox_image_for(profile: &DistroProfile) -> String {
         .bootstrap_image
         .clone()
         .unwrap_or_else(|| "docker.io/library/alpine:3.24".into())
+}
+
+fn extract_host_for_no_proxy(endpoint: &str) -> Option<String> {
+    let without_scheme = endpoint
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(endpoint);
+    let host_port = without_scheme.split('/').next()?;
+    let host = host_port
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(host_port);
+    let bare = if host.starts_with('[') {
+        host.split(']').next().map(|s| s.trim_start_matches('['))
+    } else {
+        host.split(':').next()
+    }?;
+    (!bare.is_empty()).then(|| bare.to_string())
 }
 
 #[tokio::main]
@@ -204,7 +223,12 @@ async fn main() -> Result<()> {
 }
 
 async fn run_agent(cfg: WorkerFileConfig, token: Option<String>) -> Result<()> {
-    let client = reqwest::Client::new();
+    if cfg.proxy.is_configured() {
+        info!(proxy = %cfg.proxy.redacted_summary(), "configured outbound proxy for external fetches");
+    }
+
+    // Worker <-> Hub communication must stay direct and never route through external proxies.
+    let client = reqwest::Client::builder().no_proxy().build()?;
     let base = cfg.hub_url.trim_end_matches('/').to_string();
     let reg_url = format!("{base}/api/v1/workers/register");
 
@@ -370,9 +394,24 @@ async fn execute_leased_task(
         format!("[stage0] cloning {} (ref={})", task.source_uri, task.source_ref),
     )
     .await;
-    let prep =
-        clone_and_prepare_git_source(&task.source_uri, &task.source_ref, &profile, &job_dir)
-            .await?;
+    let hub_host = extract_host_for_no_proxy(&cfg.hub_url);
+    let registry_host = extract_host_for_no_proxy(&cfg.registry);
+    let mut bypass: Vec<&str> = Vec::new();
+    if let Some(h) = hub_host.as_deref() {
+        bypass.push(h);
+    }
+    if let Some(r) = registry_host.as_deref() {
+        bypass.push(r);
+    }
+    let prep = clone_and_prepare_git_source_with_proxy(
+        &task.source_uri,
+        &task.source_ref,
+        &profile,
+        &job_dir,
+        cfg.proxy.is_configured().then_some(&cfg.proxy),
+        &bypass,
+    )
+    .await?;
 
     // Stream runtime logs to hub
     let (log_tx, mut log_rx) = mpsc::channel::<RuntimeLogLine>(256);

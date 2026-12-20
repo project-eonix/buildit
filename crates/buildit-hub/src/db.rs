@@ -1302,6 +1302,7 @@ mod tests {
             s3: None,
             oidc: None,
             sso_user_header: None,
+            proxy: buildit_core::ProxyConfig::default(),
         };
         let state = AppState::bootstrap(PathBuf::from("../../profiles"), cfg, "bi_test".into(), Some(db.clone()));
         state.hydrate_from_db().await;

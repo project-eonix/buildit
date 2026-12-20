@@ -206,11 +206,11 @@ pub async fn resolve_or_refresh_snapshot(
 ) -> RepoSnapshotRecord {
     let distro_profile_id = profile.profile_key();
     let existing_snapshots = state.repo_snapshots.read().await.clone();
-    let client = reqwest::Client::builder()
-        .user_agent("buildit-hub/0.1")
-        .timeout(Duration::from_secs(15))
-        .build()
-        .unwrap_or_default();
+    let client = crate::state::build_outbound_http_client(
+        &state.cfg.proxy,
+        Duration::from_secs(15),
+        "buildit-hub/0.1",
+    );
 
     let mut external_repos = Vec::new();
     for repo in profile.repositories.iter().filter(|r| r.enabled) {

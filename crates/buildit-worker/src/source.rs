@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use buildit_core::{
-    BindMount, ContainerRuntime, ContainerStep, DistroFamily, DistroProfile, RunOptions,
-    RuntimeLogLine,
+    BindMount, ContainerRuntime, ContainerStep, DistroFamily, DistroProfile, ProxyConfig,
+    RunOptions, RuntimeLogLine,
 };
 use sha2::{Digest, Sha256};
 use tokio::process::Command;
@@ -29,11 +29,33 @@ pub async fn clone_and_prepare_git_source(
     profile: &DistroProfile,
     work_dir: &Path,
 ) -> Result<PreparedSource> {
+    clone_and_prepare_git_source_with_proxy(source_uri, source_ref, profile, work_dir, None, &[])
+        .await
+}
+
+/// Clone a Git repository using an optional outbound proxy configuration and
+/// normalize its recipe directory.
+pub async fn clone_and_prepare_git_source_with_proxy(
+    source_uri: &str,
+    source_ref: &str,
+    profile: &DistroProfile,
+    work_dir: &Path,
+    proxy: Option<&ProxyConfig>,
+    extra_no_proxy: &[&str],
+) -> Result<PreparedSource> {
     let repo_dir = work_dir.join("git-repo");
     let _ = tokio::fs::remove_dir_all(&repo_dir).await;
     tokio::fs::create_dir_all(work_dir).await?;
 
+    let proxy_envs = proxy
+        .map(|p| p.env_pairs(extra_no_proxy))
+        .unwrap_or_default();
+
     let mut clone = Command::new("git");
+    clone.env("GIT_TERMINAL_PROMPT", "0");
+    for (k, v) in &proxy_envs {
+        clone.env(k, v);
+    }
     clone.args(["clone", "--depth", "1"]);
     if !source_ref.is_empty() && source_ref != "HEAD" {
         clone.args(["--branch", source_ref]);
@@ -43,7 +65,12 @@ pub async fn clone_and_prepare_git_source(
     if !out.status.success() {
         // Retry with full fetch+checkout for bare commit SHAs
         let _ = tokio::fs::remove_dir_all(&repo_dir).await;
-        let o1 = Command::new("git")
+        let mut full_clone = Command::new("git");
+        full_clone.env("GIT_TERMINAL_PROMPT", "0");
+        for (k, v) in &proxy_envs {
+            full_clone.env(k, v);
+        }
+        let o1 = full_clone
             .args(["clone", source_uri])
             .arg(&repo_dir)
             .output()
@@ -77,7 +104,7 @@ pub async fn clone_and_prepare_git_source(
         .success()
         .then(|| String::from_utf8_lossy(&rev.stdout).trim().to_string());
 
-    let recipe_dir = prepare_recipe_layout(&repo_dir, profile).await?;
+    let recipe_dir = prepare_recipe_layout(&repo_dir, profile, &proxy_envs).await?;
     let source_sha256 = hash_dir_contents(&recipe_dir)?;
 
     Ok(PreparedSource {
@@ -89,14 +116,22 @@ pub async fn clone_and_prepare_git_source(
     })
 }
 
-async fn prepare_recipe_layout(repo_dir: &Path, profile: &DistroProfile) -> Result<PathBuf> {
+async fn prepare_recipe_layout(
+    repo_dir: &Path,
+    profile: &DistroProfile,
+    proxy_envs: &[(&'static str, String)],
+) -> Result<PathBuf> {
     match profile.family {
         DistroFamily::Apk => {
             if repo_dir.join("APKBUILD").exists() {
                 return Ok(repo_dir.to_path_buf());
             }
             if repo_dir.join("dist/Makefile").exists() {
-                let out = Command::new("make")
+                let mut cmd = Command::new("make");
+                for (k, v) in proxy_envs {
+                    cmd.env(k, v);
+                }
+                let out = cmd
                     .args(["-C", &repo_dir.join("dist").to_string_lossy(), "alpine-prep"])
                     .output()
                     .await?;
@@ -115,7 +150,11 @@ async fn prepare_recipe_layout(repo_dir: &Path, profile: &DistroProfile) -> Resu
                 return Ok(repo_dir.to_path_buf());
             }
             if repo_dir.join("dist/Makefile").exists() {
-                let out = Command::new("make")
+                let mut cmd = Command::new("make");
+                for (k, v) in proxy_envs {
+                    cmd.env(k, v);
+                }
+                let out = cmd
                     .args(["-C", &repo_dir.join("dist").to_string_lossy(), "fedora-prep"])
                     .output()
                     .await?;

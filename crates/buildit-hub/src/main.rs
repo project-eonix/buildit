@@ -131,6 +131,10 @@ async fn main() -> Result<()> {
         }
     });
 
+    if file_cfg.proxy.is_configured() {
+        info!(proxy = %file_cfg.proxy.redacted_summary(), "configured outbound proxy for external hub requests");
+    }
+
     let cfg = HubConfig {
         registry: file_cfg.registry.clone(),
         data_dir: file_cfg.data_dir.clone(),
@@ -142,6 +146,7 @@ async fn main() -> Result<()> {
         s3,
         oidc,
         sso_user_header: file_cfg.sso_user_header.clone(),
+        proxy: file_cfg.proxy.clone(),
     };
     let state = AppState::bootstrap(file_cfg.profiles_dir.clone(), cfg, admin_token, db);
     state.ensure_storage_ready().await;

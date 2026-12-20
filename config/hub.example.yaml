@@ -37,3 +37,9 @@ runtime:
   #   work_pvc: "buildit-hub-data"
   #   work_dir: "/var/lib/buildit"
   #   pvc_access_mode: RWO
+
+# Optional outbound proxy for external repo metadata probes and webhook status
+# write-backs (supports http://, https://, socks5://, socks5h://).
+# proxy:
+#   all_proxy: "socks5://proxy.internal:10801"
+#   no_proxy: "localhost,127.0.0.1,.svc,.cluster.local"

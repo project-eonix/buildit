@@ -28,3 +28,11 @@ runtime:
   #   work_dir: "/var/lib/buildit-worker"
   #   pvc_access_mode: RWO
   #   buildkit_addr: "tcp://buildkitd.buildit.svc.cluster.local:1234"
+
+# Optional outbound proxy for Stage 0 Git clones and external source fetches
+# (supports http://, https://, socks5://, socks5h://). Hub, registry, and
+# cluster-internal hosts automatically bypass the proxy. Stage 2 builds stay
+# strictly offline (--network=none).
+# proxy:
+#   all_proxy: "socks5://proxy.internal:10801"
+#   no_proxy: "localhost,127.0.0.1,.svc,.cluster.local"

@@ -3622,8 +3622,9 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                     &desc,
                     &format!("http://127.0.0.1:8080/builds/{build_id}"),
                 ) {
+                    let proxy = state.cfg.proxy.clone();
                     tokio::spawn(async move {
-                        let _ = send_commit_status(req).await;
+                        let _ = send_commit_status(req, &proxy).await;
                     });
                 }
             }
@@ -4073,6 +4074,7 @@ mod tests {
                 s3: None,
                 oidc: None,
                 sso_user_header: None,
+                proxy: buildit_core::ProxyConfig::default(),
             },
             "bi_test_admin".into(),
             None,

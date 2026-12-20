@@ -104,8 +104,15 @@ pub fn build_commit_status_request(
 }
 
 /// Send commit/PR status write-back asynchronously.
-pub async fn send_commit_status(req: CommitStatusRequest) -> Result<(), String> {
-    let client = reqwest::Client::new();
+pub async fn send_commit_status(
+    req: CommitStatusRequest,
+    proxy: &buildit_core::ProxyConfig,
+) -> Result<(), String> {
+    let client = crate::state::build_outbound_http_client(
+        proxy,
+        std::time::Duration::from_secs(15),
+        "buildit-hub/0.1.0",
+    );
     let resp = client
         .post(&req.url)
         .header("User-Agent", "buildit-hub/0.1.0")

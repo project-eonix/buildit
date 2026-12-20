@@ -7,5 +7,6 @@ pub use pipeline::{
 };
 pub use source::{
     PreparedSource, classify_artifact_kind, clone_and_prepare_git_source,
-    collect_package_artifacts, extract_deps_sandboxed, sha256_file,
+    clone_and_prepare_git_source_with_proxy, collect_package_artifacts, extract_deps_sandboxed,
+    sha256_file,
 };

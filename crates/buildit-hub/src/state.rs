@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use buildit_core::{
     AuthProvider, BuildManifest, BuildState, CompileCacheMode, ContainerRuntime, DistroProfile,
-    EnvImageRecord, LogEntry, RepoSnapshotRecord, Role, RuntimeConfig, SignerFileConfig,
-    SourceType,
+    EnvImageRecord, LogEntry, ProxyConfig, RepoSnapshotRecord, Role, RuntimeConfig,
+    SignerFileConfig, SourceType,
 };
 use buildit_distro::load_profiles_dir;
 use buildit_runtime::{DockerBuildKitRuntime, build_runtime};
@@ -255,6 +255,34 @@ pub struct HubConfig {
     pub s3: Option<S3StoreSettings>,
     pub oidc: Option<OidcConfig>,
     pub sso_user_header: Option<String>,
+    pub proxy: ProxyConfig,
+}
+
+/// Build an outbound `reqwest::Client` honoring `ProxyConfig` (`all_proxy`,
+/// `http_proxy`, `https_proxy`, `no_proxy`) for external repo metadata probes
+/// and webhook callbacks.
+pub fn build_outbound_http_client(
+    proxy: &ProxyConfig,
+    timeout: std::time::Duration,
+    user_agent: &str,
+) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .timeout(timeout);
+    if proxy.is_configured() {
+        let no_proxy = reqwest::NoProxy::from_string(&proxy.effective_no_proxy(&[]));
+        if let Some(http_url) = proxy.effective_http_proxy()
+            && let Ok(p) = reqwest::Proxy::http(http_url)
+        {
+            builder = builder.proxy(p.no_proxy(no_proxy.clone()));
+        }
+        if let Some(https_url) = proxy.effective_https_proxy()
+            && let Ok(p) = reqwest::Proxy::https(https_url)
+        {
+            builder = builder.proxy(p.no_proxy(no_proxy));
+        }
+    }
+    builder.build().unwrap_or_default()
 }
 
 #[derive(Clone)]

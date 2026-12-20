@@ -156,6 +156,7 @@ mod tests {
                 s3: None,
                 oidc: None,
                 sso_user_header: None,
+                proxy: buildit_core::ProxyConfig::default(),
             },
             "bi_test".into(),
             None,

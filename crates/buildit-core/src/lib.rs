@@ -10,8 +10,8 @@ pub mod runtime;
 pub use auth::{AuthError, AuthProvider, Principal, Role};
 pub use config::{
     ConfigError, DockerMountMode, DockerRuntimeConfig, HubFileConfig, KubernetesRuntimeConfig,
-    OidcFileConfig, PvcAccessMode, RuntimeConfig, RuntimeKind, S3FileConfig, SignerFileConfig,
-    WorkerCompileCacheConfig, WorkerFileConfig, expand_pod_template,
+    OidcFileConfig, ProxyConfig, PvcAccessMode, RuntimeConfig, RuntimeKind, S3FileConfig,
+    SignerFileConfig, WorkerCompileCacheConfig, WorkerFileConfig, expand_pod_template,
 };
 pub use driver::{
     BuildContext, ContainerStep, DistroDriver, DriverError, RenderedCommand, RepoIndexRequest,

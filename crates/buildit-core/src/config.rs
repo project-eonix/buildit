@@ -266,6 +266,148 @@ impl Default for SignerFileConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    /// Fallback proxy URL for outbound connections (`http://`, `https://`,
+    /// `socks5://`, or `socks5h://`).
+    #[serde(default)]
+    pub all_proxy: Option<String>,
+    /// Optional HTTP-specific proxy URL override.
+    #[serde(default)]
+    pub http_proxy: Option<String>,
+    /// Optional HTTPS-specific proxy URL override.
+    #[serde(default)]
+    pub https_proxy: Option<String>,
+    /// Comma-separated hosts, domain suffixes, or CIDRs that bypass the proxy.
+    #[serde(default)]
+    pub no_proxy: Option<String>,
+}
+
+impl ProxyConfig {
+    fn non_empty(val: &Option<String>) -> Option<&str> {
+        val.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    pub fn is_configured(&self) -> bool {
+        Self::non_empty(&self.all_proxy).is_some()
+            || Self::non_empty(&self.http_proxy).is_some()
+            || Self::non_empty(&self.https_proxy).is_some()
+    }
+
+    pub fn effective_all_proxy(&self) -> Option<&str> {
+        Self::non_empty(&self.all_proxy)
+    }
+
+    pub fn effective_http_proxy(&self) -> Option<&str> {
+        Self::non_empty(&self.http_proxy).or_else(|| self.effective_all_proxy())
+    }
+
+    pub fn effective_https_proxy(&self) -> Option<&str> {
+        Self::non_empty(&self.https_proxy).or_else(|| self.effective_all_proxy())
+    }
+
+    /// Merge built-in local/cluster bypass entries, caller-supplied internal
+    /// hosts (such as hub or registry hostnames), and user `no_proxy` entries.
+    pub fn effective_no_proxy(&self, extra_bypass: &[&str]) -> String {
+        let mut entries: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !entries.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                entries.push(trimmed.to_string());
+            }
+        };
+        for base in ["localhost", "127.0.0.1", "::1", ".svc", ".cluster.local"] {
+            push_unique(base);
+        }
+        for extra in extra_bypass {
+            for part in extra.split(',') {
+                push_unique(part);
+            }
+        }
+        if let Some(user_np) = Self::non_empty(&self.no_proxy) {
+            for part in user_np.split(',') {
+                push_unique(part);
+            }
+        }
+        entries.join(",")
+    }
+
+    /// Build uppercase and lowercase proxy environment variables for outbound
+    /// subprocesses such as `git`.
+    pub fn env_pairs(&self, extra_bypass: &[&str]) -> Vec<(&'static str, String)> {
+        if !self.is_configured() {
+            return Vec::new();
+        }
+        let mut envs = Vec::new();
+        if let Some(all) = self.effective_all_proxy() {
+            envs.push(("ALL_PROXY", all.to_string()));
+            envs.push(("all_proxy", all.to_string()));
+        }
+        if let Some(http) = self.effective_http_proxy() {
+            envs.push(("HTTP_PROXY", http.to_string()));
+            envs.push(("http_proxy", http.to_string()));
+        }
+        if let Some(https) = self.effective_https_proxy() {
+            envs.push(("HTTPS_PROXY", https.to_string()));
+            envs.push(("https_proxy", https.to_string()));
+        }
+        let no_proxy = self.effective_no_proxy(extra_bypass);
+        if !no_proxy.is_empty() {
+            envs.push(("NO_PROXY", no_proxy.clone()));
+            envs.push(("no_proxy", no_proxy));
+        }
+        envs
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        for (field, val) in [
+            ("proxy.all_proxy", &self.all_proxy),
+            ("proxy.http_proxy", &self.http_proxy),
+            ("proxy.https_proxy", &self.https_proxy),
+        ] {
+            if let Some(url) = Self::non_empty(val) {
+                let valid_scheme = url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url.starts_with("socks5://")
+                    || url.starts_with("socks5h://");
+                if !valid_scheme {
+                    return Err(ConfigError::Invalid(format!(
+                        "{field} must start with http://, https://, socks5://, or socks5h://"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Return a log-safe summary with any embedded `user:pass@` stripped.
+    pub fn redacted_summary(&self) -> String {
+        fn redact(u: &str) -> String {
+            if let Some(scheme_end) = u.find("://") {
+                let rest = &u[scheme_end + 3..];
+                if let Some(at) = rest.find('@') {
+                    return format!("{}***@{}", &u[..scheme_end + 3], &rest[at + 1..]);
+                }
+            }
+            u.to_string()
+        }
+        let mut parts = Vec::new();
+        if let Some(v) = self.effective_all_proxy() {
+            parts.push(format!("all={}", redact(v)));
+        }
+        if let Some(v) = Self::non_empty(&self.http_proxy) {
+            parts.push(format!("http={}", redact(v)));
+        }
+        if let Some(v) = Self::non_empty(&self.https_proxy) {
+            parts.push(format!("https={}", redact(v)));
+        }
+        if let Some(v) = Self::non_empty(&self.no_proxy) {
+            parts.push(format!("no_proxy={v}"));
+        }
+        parts.join(", ")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HubFileConfig {
     #[serde(default = "default_bind")]
@@ -296,6 +438,8 @@ pub struct HubFileConfig {
     pub signer: SignerFileConfig,
     #[serde(default)]
     pub runtime: RuntimeConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
 }
 
 impl Default for HubFileConfig {
@@ -315,6 +459,7 @@ impl Default for HubFileConfig {
             oidc: None,
             signer: SignerFileConfig::default(),
             runtime: RuntimeConfig::default(),
+            proxy: ProxyConfig::default(),
         }
     }
 }
@@ -337,6 +482,7 @@ impl HubFileConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.proxy.validate()?;
         if self.runtime.kind == RuntimeKind::Kubernetes {
             if self.runtime.kubernetes.work_pvc.trim().is_empty() {
                 return Err(ConfigError::Invalid(
@@ -414,6 +560,8 @@ pub struct WorkerFileConfig {
     pub compile_cache: WorkerCompileCacheConfig,
     #[serde(default)]
     pub runtime: RuntimeConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
 }
 
 impl Default for WorkerFileConfig {
@@ -427,6 +575,7 @@ impl Default for WorkerFileConfig {
             concurrency: default_concurrency(),
             compile_cache: WorkerCompileCacheConfig::default(),
             runtime: RuntimeConfig::default(),
+            proxy: ProxyConfig::default(),
         }
     }
 }
@@ -450,6 +599,7 @@ impl WorkerFileConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.proxy.validate()?;
         if self.runtime.kind == RuntimeKind::Kubernetes {
             if self.runtime.kubernetes.work_pvc.trim().is_empty() {
                 return Err(ConfigError::Invalid(
@@ -544,5 +694,31 @@ signer:
         assert_eq!(cfg.runtime.kind, RuntimeKind::Docker);
         assert_eq!(cfg.runtime.docker.mount_mode, DockerMountMode::Auto);
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn proxy_config_parses_validates_and_builds_env_pairs() {
+        let yaml = r#"
+hub_url: http://buildit-hub.buildit.svc.cluster.local
+proxy:
+  all_proxy: socks5://proxy.example.internal:10801
+  no_proxy: .example.internal,mirrors.tuna.tsinghua.edu.cn
+"#;
+        let cfg: WorkerFileConfig = serde_yaml::from_str(yaml).unwrap();
+        assert!(cfg.proxy.is_configured());
+        assert!(cfg.validate().is_ok());
+        let pairs = cfg.proxy.env_pairs(&["registry.example.internal"]);
+        assert!(pairs
+            .iter()
+            .any(|(k, v)| *k == "HTTPS_PROXY" && v == "socks5://proxy.example.internal:10801"));
+        assert!(pairs
+            .iter()
+            .any(|(k, v)| *k == "NO_PROXY" && v.contains("registry.example.internal") && v.contains(".svc")));
+
+        let bad = ProxyConfig {
+            all_proxy: Some("ftp://invalid:21".into()),
+            ..Default::default()
+        };
+        assert!(bad.validate().is_err());
     }
 }
