@@ -309,7 +309,7 @@ impl KubernetesPodRuntime {
         log_tx: Option<mpsc::Sender<RuntimeLogLine>>,
     ) -> Result<(), RuntimeError> {
         let wait_fut = async {
-            let mut log_task: Option<tokio::task::JoinHandle<()>> = None;
+            let mut log_task: Option<tokio::task::JoinHandle<bool>> = None;
 
             loop {
                 let pod = pods.get(pod_name).await.map_err(|e| {
@@ -355,11 +355,9 @@ impl KubernetesPodRuntime {
                     }
                 }
 
-                // Start live log stream as soon as the container is running or finished.
-                if log_task.is_none()
-                    && matches!(phase, "Running" | "Succeeded" | "Failed")
-                    && log_tx.is_some()
-                {
+                // Start live follow log stream ONLY while Running (avoid kubelet fsnotify
+                // watcher errors on already-terminated Pods).
+                if log_task.is_none() && phase == "Running" && log_tx.is_some() {
                     let pods_clone = pods.clone();
                     let name_clone = pod_name.to_string();
                     let tx_clone = log_tx.clone().unwrap();
@@ -374,6 +372,10 @@ impl KubernetesPodRuntime {
                                 while let Ok(Some(line)) =
                                     futures_util::TryStreamExt::try_next(&mut lines).await
                                 {
+                                    if line.contains("failed to create fsnotify watcher") {
+                                        warn!(pod = %name_clone, "kubelet fsnotify limit hit on follow stream; will fetch full logs on exit");
+                                        return false;
+                                    }
                                     let _ = tx_clone
                                         .send(RuntimeLogLine {
                                             stream: "stdout".into(),
@@ -381,9 +383,11 @@ impl KubernetesPodRuntime {
                                         })
                                         .await;
                                 }
+                                true
                             }
                             Err(e) => {
                                 warn!(pod = %name_clone, error = %e, "pod log stream ended with error");
+                                false
                             }
                         }
                     }));
@@ -391,14 +395,53 @@ impl KubernetesPodRuntime {
 
                 match phase {
                     "Succeeded" => {
-                        if let Some(handle) = log_task.take() {
-                            let _ = timeout(Duration::from_secs(10), handle).await;
+                        let streamed_ok = if let Some(handle) = log_task.take() {
+                            timeout(Duration::from_secs(10), handle)
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if !streamed_ok
+                            && let Some(tx) = &log_tx
+                            && let Ok(full_logs) = pods.logs(pod_name, &LogParams::default()).await
+                        {
+                            for line in full_logs.lines() {
+                                let _ = tx
+                                    .send(RuntimeLogLine {
+                                        stream: "stdout".into(),
+                                        line: line.to_string(),
+                                    })
+                                    .await;
+                            }
                         }
                         return Ok(());
                     }
                     "Failed" => {
-                        if let Some(handle) = log_task.take() {
-                            let _ = timeout(Duration::from_secs(10), handle).await;
+                        let streamed_ok = if let Some(handle) = log_task.take() {
+                            timeout(Duration::from_secs(10), handle)
+                                .await
+                                .ok()
+                                .and_then(|r| r.ok())
+                                .unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        let full_logs = pods
+                            .logs(pod_name, &LogParams::default())
+                            .await
+                            .unwrap_or_default();
+                        if !streamed_ok && let Some(tx) = &log_tx {
+                            for line in full_logs.lines() {
+                                let _ = tx
+                                    .send(RuntimeLogLine {
+                                        stream: "stdout".into(),
+                                        line: line.to_string(),
+                                    })
+                                    .await;
+                            }
                         }
                         let exit_code = pod
                             .status
@@ -408,16 +451,15 @@ impl KubernetesPodRuntime {
                             .and_then(|cs| cs.state.as_ref())
                             .and_then(|st| st.terminated.as_ref())
                             .map(|t| t.exit_code);
-                        let tail = pods
-                            .logs(
-                                pod_name,
-                                &LogParams {
-                                    tail_lines: Some(25),
-                                    ..Default::default()
-                                },
-                            )
-                            .await
-                            .unwrap_or_default();
+                        let tail: String = full_logs
+                            .lines()
+                            .rev()
+                            .take(25)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<Vec<_>>()
+                            .join("\n");
                         return Err(RuntimeError::ExecFailed {
                             code: exit_code.or(Some(1)),
                             message: if tail.trim().is_empty() {

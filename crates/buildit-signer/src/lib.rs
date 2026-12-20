@@ -290,6 +290,7 @@ pub async fn sign_and_index_rpm_repo(
         } else {
             arch_dir.join(fname)
         };
+        let _ = tokio::fs::remove_file(&dest).await;
         tokio::fs::copy(src, &dest).await?;
         #[cfg(unix)]
         {

@@ -303,10 +303,10 @@ async fn run_agent(cfg: WorkerFileConfig, token: Option<String>) -> Result<()> {
         .await;
 
         if let Err(err) = res {
-            error!(task_id = %task.task_id, error = %err, "build task failed");
+            error!(task_id = %task.task_id, error = %format!("{err:#}"), "build task failed");
             let mut fail_req = client
                 .post(format!("{base}/api/v1/tasks/{}/fail", task.task_id))
-                .json(&json!({ "error": err.to_string() }));
+                .json(&json!({ "error": format!("{err:#}") }));
             if let Some(tok) = &token {
                 fail_req = fail_req.bearer_auth(tok);
             }

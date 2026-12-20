@@ -65,6 +65,7 @@ impl OciRegistryClient {
         Self {
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
+                .danger_accept_invalid_certs(insecure_http)
                 .build()
                 .unwrap_or_default(),
             scheme: if insecure_http { "http" } else { "https" }.into(),
@@ -74,31 +75,52 @@ impl OciRegistryClient {
     /// HEAD manifest check returning `Some(digest)` on cache hit, `None` on miss.
     pub async fn head_manifest(&self, image_ref: &str) -> Result<Option<String>, StorageError> {
         let parsed = parse_image_ref(image_ref)?;
-        let url = format!(
-            "{}://{}/v2/{}/manifests/{}",
-            self.scheme, parsed.registry, parsed.repository, parsed.reference
-        );
-        debug!(url = %url, "probing OCI registry cache");
-        let resp = self
-            .http
-            .head(&url)
-            .header(
-                ACCEPT,
-                "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
-            )
-            .send()
-            .await?;
-        if resp.status().is_success() {
-            let digest = resp
-                .headers()
-                .get("docker-content-digest")
-                .and_then(|v| v.to_str().ok())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "present".into());
-            return Ok(Some(digest));
+        let schemes: &[&str] = if self.scheme == "http" {
+            // Try HTTP first for local/port-based registries, HTTPS first for domain registries.
+            if parsed.registry.contains(':') || parsed.registry.starts_with("127.") || parsed.registry == "localhost" {
+                &["http", "https"]
+            } else {
+                &["https", "http"]
+            }
+        } else {
+            &["https"]
+        };
+
+        let mut last_err = None;
+        for scheme in schemes {
+            let url = format!(
+                "{scheme}://{}/v2/{}/manifests/{}",
+                parsed.registry, parsed.repository, parsed.reference
+            );
+            debug!(url = %url, "probing OCI registry cache");
+            match self
+                .http
+                .head(&url)
+                .header(
+                    ACCEPT,
+                    "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json",
+                )
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    let digest = resp
+                        .headers()
+                        .get("docker-content-digest")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "present".into());
+                    return Ok(Some(digest));
+                }
+                Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => return Ok(None),
+                Ok(_) => continue,
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
         }
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+        if let Some(e) = last_err {
+            return Err(StorageError::Http(e));
         }
         Ok(None)
     }

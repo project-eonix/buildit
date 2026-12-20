@@ -153,23 +153,38 @@ pub async fn extract_deps_sandboxed(
     profile: &DistroProfile,
 ) -> Result<Vec<String>> {
     let driver = buildit_distro::driver_for_family(profile.family);
-    let script = match profile.family {
+    let inner_script = match profile.family {
         DistroFamily::Rpm => {
-            "set -eu; if [ -d /specs/SPECS ]; then rpmspec -q --buildrequires --srpm /specs/SPECS/*.spec; else rpmspec -q --buildrequires --srpm /specs/*.spec; fi"
+            "if [ -d /specs/SPECS ]; then rpmspec -q --buildrequires --srpm /specs/SPECS/*.spec; else rpmspec -q --buildrequires --srpm /specs/*.spec; fi"
         }
         DistroFamily::Apk => {
-            "set -eu; if [ -f /specs/APKBUILD ]; then sh -c '. /specs/APKBUILD && printf \"%s\\n\" ${makedepends:-} ${checkdepends:-}'; fi"
+            "if [ -f /specs/APKBUILD ]; then sh -c '. /specs/APKBUILD && printf \"%s\\n\" ${makedepends:-} ${checkdepends:-}'; fi"
         }
         DistroFamily::Custom => "true",
     };
+    let script = format!(
+        "set -eu; echo __BUILDIT_DEPS_BEGIN__; {inner_script}; echo __BUILDIT_DEPS_END__"
+    );
 
     let (tx, mut rx) = mpsc::channel::<RuntimeLogLine>(256);
     let collect = tokio::spawn(async move {
+        let mut inside = false;
         let mut stdout = String::new();
         while let Some(item) = rx.recv().await {
             if item.stream == "stdout" {
-                stdout.push_str(&item.line);
-                stdout.push('\n');
+                let trimmed = item.line.trim();
+                if trimmed == "__BUILDIT_DEPS_BEGIN__" {
+                    inside = true;
+                    continue;
+                }
+                if trimmed == "__BUILDIT_DEPS_END__" {
+                    inside = false;
+                    continue;
+                }
+                if inside {
+                    stdout.push_str(&item.line);
+                    stdout.push('\n');
+                }
             }
         }
         stdout
@@ -183,7 +198,7 @@ pub async fn extract_deps_sandboxed(
                     name: "stage0-deps".into(),
                     workdir: "/specs".into(),
                     user: Some("65534:65534".into()),
-                    command: vec!["sh".into(), "-c".into(), script.into()],
+                    command: vec!["sh".into(), "-c".into(), script],
                     env: BTreeMap::new(),
                     network_enabled: false,
                 },
