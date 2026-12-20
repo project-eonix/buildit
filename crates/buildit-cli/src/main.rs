@@ -9,6 +9,12 @@ struct Cli {
     hub: String,
     #[arg(long, env = "BUILDIT_TOKEN")]
     token: Option<String>,
+    /// Optional path to a custom PEM CA certificate bundle for internal HTTPS hubs.
+    #[arg(long, env = "BUILDIT_CA_CERT")]
+    ca_cert: Option<std::path::PathBuf>,
+    /// Skip TLS certificate verification (use only for dev/internal hubs).
+    #[arg(long, env = "BUILDIT_INSECURE")]
+    insecure: bool,
     #[command(subcommand)]
     command: Commands,
 }
@@ -47,6 +53,11 @@ enum Commands {
     },
     /// List recent builds.
     Builds,
+    /// Inspect a single build (manifest, snapshots, internal repos, installed packages).
+    Build {
+        /// Build UUID.
+        build_id: String,
+    },
     /// Submit a build from a Git repository.
     Submit {
         #[arg(long)]
@@ -125,6 +136,51 @@ enum Commands {
     },
     /// List cached images (base / buildroot).
     Env,
+    /// List installed packages captured inside a cached env image.
+    EnvPackages {
+        /// Environment image key (`env_key`).
+        env_key: String,
+        /// Optional package origin filter: "external" or "internal".
+        #[arg(long)]
+        source: Option<String>,
+        /// Optional case-insensitive substring filter on name, version, release, or checksum.
+        #[arg(long)]
+        search: Option<String>,
+    },
+    /// List recorded repository metadata snapshots.
+    RepoSnapshots {
+        #[arg(long)]
+        distro: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Lazily probe external and internal repo metadata without eager base builds.
+    RefreshSnapshots {
+        #[arg(long)]
+        distro: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        /// Also re-probe pinned / immutable repositories.
+        #[arg(long)]
+        force_pinned: bool,
+    },
+    /// Reverse-lookup builds impacted by a specific installed dependency package.
+    ImpactedBuilds {
+        /// Installed package name (e.g. glibc, openssl-libs, musl).
+        pkg_name: String,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        release: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long)]
+        distro: Option<String>,
+    },
     /// Pre-warm base images for active profiles.
     WarmEnv {
         #[arg(long)]
@@ -150,7 +206,16 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let client = reqwest::Client::new();
+    let mut client_builder = reqwest::Client::builder();
+    if let Some(ca_path) = &cli.ca_cert {
+        let pem = std::fs::read(ca_path)?;
+        let cert = reqwest::Certificate::from_pem(&pem)?;
+        client_builder = client_builder.add_root_certificate(cert);
+    }
+    if cli.insecure {
+        client_builder = client_builder.danger_accept_invalid_certs(true);
+    }
+    let client = client_builder.build()?;
     let base = cli.hub.trim_end_matches('/');
 
     let send_get = |path: &str| {
@@ -168,6 +233,8 @@ async fn main() -> Result<()> {
         }
         req
     };
+
+    let mut env_pkg_filter: Option<(Option<String>, Option<String>)> = None;
 
     let resp = match cli.command {
         Commands::Overview => send_get("/api/v1/overview").send().await?,
@@ -200,7 +267,7 @@ async fn main() -> Result<()> {
             blocked,
         } => {
             send_post(
-                &format!("/api/v1/tags/{tag}/packages"),
+                &format!("/api/v1/tags/{}/packages", encode_path_segment(&tag)),
                 json!({
                     "package_name": package,
                     "owner": owner,
@@ -211,7 +278,87 @@ async fn main() -> Result<()> {
             .await?
         }
         Commands::Builds => send_get("/api/v1/builds").send().await?,
+        Commands::Build { build_id } => {
+            send_get(&format!("/api/v1/builds/{}", encode_path_segment(&build_id)))
+                .send()
+                .await?
+        }
         Commands::Env => send_get("/api/v1/env-images").send().await?,
+        Commands::EnvPackages {
+            env_key,
+            source,
+            search,
+        } => {
+            env_pkg_filter = Some((source, search));
+            send_get(&format!(
+                "/api/v1/env-images/{}/packages",
+                encode_path_segment(&env_key)
+            ))
+            .send()
+            .await?
+        }
+        Commands::RepoSnapshots { distro, arch, tag } => {
+            let mut params: Vec<(&str, String)> = Vec::new();
+            if let Some(d) = distro {
+                params.push(("distro", d));
+            }
+            if let Some(a) = arch {
+                params.push(("arch", a));
+            }
+            if let Some(t) = tag {
+                params.push(("tag", t));
+            }
+            send_get("/api/v1/repo-snapshots")
+                .query(&params)
+                .send()
+                .await?
+        }
+        Commands::RefreshSnapshots {
+            distro,
+            tag,
+            arch,
+            force_pinned,
+        } => {
+            send_post(
+                "/api/v1/repo-snapshots/refresh",
+                json!({
+                    "distro_profile_id": distro,
+                    "tag_name": tag,
+                    "arch": arch,
+                    "force_pinned": force_pinned,
+                }),
+            )
+            .send()
+            .await?
+        }
+        Commands::ImpactedBuilds {
+            pkg_name,
+            version,
+            release,
+            arch,
+            distro,
+        } => {
+            let mut params: Vec<(&str, String)> = Vec::new();
+            if let Some(v) = version {
+                params.push(("version", v));
+            }
+            if let Some(r) = release {
+                params.push(("release", r));
+            }
+            if let Some(a) = arch {
+                params.push(("arch", a));
+            }
+            if let Some(d) = distro {
+                params.push(("distro", d));
+            }
+            send_get(&format!(
+                "/api/v1/packages/{}/impacted-builds",
+                encode_path_segment(&pkg_name)
+            ))
+            .query(&params)
+            .send()
+            .await?
+        }
         Commands::WarmEnv { distro, arch } => {
             send_post(
                 "/api/v1/env-images/warm",
@@ -321,7 +468,12 @@ async fn main() -> Result<()> {
 
     let status = resp.status();
     let text = resp.text().await?;
-    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) {
+    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&text) {
+        if let Some((source_filter, search_filter)) = env_pkg_filter
+            && (source_filter.is_some() || search_filter.is_some())
+        {
+            filter_env_packages_json(&mut val, source_filter.as_deref(), search_filter.as_deref());
+        }
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
         println!("{text}");
@@ -330,4 +482,195 @@ async fn main() -> Result<()> {
         anyhow::bail!("request failed with HTTP {status}");
     }
     Ok(())
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        let is_unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn filter_env_packages_json(
+    val: &mut serde_json::Value,
+    source: Option<&str>,
+    search: Option<&str>,
+) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    let Some(pkgs) = obj
+        .get("installed_packages")
+        .and_then(|v| v.as_array())
+        .cloned()
+    else {
+        return;
+    };
+    let source_lc = source.map(|s| s.trim().to_ascii_lowercase());
+    let search_lc = search.map(|s| s.trim().to_ascii_lowercase());
+    let filtered: Vec<serde_json::Value> = pkgs
+        .into_iter()
+        .filter(|p| {
+            if let Some(ref src) = source_lc {
+                let psrc = p
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("external")
+                    .to_ascii_lowercase();
+                if &psrc != src {
+                    return false;
+                }
+            }
+            if let Some(ref q) = search_lc
+                && !q.is_empty()
+            {
+                let haystack = [
+                    p.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                    p.get("version").and_then(|v| v.as_str()).unwrap_or(""),
+                    p.get("release").and_then(|v| v.as_str()).unwrap_or(""),
+                    p.get("arch").and_then(|v| v.as_str()).unwrap_or(""),
+                    p.get("checksum").and_then(|v| v.as_str()).unwrap_or(""),
+                ]
+                .join(" ")
+                .to_ascii_lowercase();
+                if !haystack.contains(q) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    let count = filtered.len();
+    obj.insert("count".to_string(), json!(count));
+    obj.insert("installed_packages".to_string(), json!(filtered));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_new_snapshot_and_inventory_subcommands() {
+        let cli = Cli::try_parse_from([
+            "buildit",
+            "repo-snapshots",
+            "--distro",
+            "fedora-44",
+            "--arch",
+            "x86_64",
+            "--tag",
+            "f44-build",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::RepoSnapshots { distro, arch, tag } => {
+                assert_eq!(distro.as_deref(), Some("fedora-44"));
+                assert_eq!(arch.as_deref(), Some("x86_64"));
+                assert_eq!(tag.as_deref(), Some("f44-build"));
+            }
+            _ => panic!("expected RepoSnapshots"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "buildit",
+            "refresh-snapshots",
+            "--distro",
+            "alpine-3.24",
+            "--force-pinned",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::RefreshSnapshots {
+                distro,
+                force_pinned,
+                ..
+            } => {
+                assert_eq!(distro.as_deref(), Some("alpine-3.24"));
+                assert!(force_pinned);
+            }
+            _ => panic!("expected RefreshSnapshots"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "buildit",
+            "env-packages",
+            "abc123",
+            "--source",
+            "internal",
+            "--search",
+            "glibc",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::EnvPackages {
+                env_key,
+                source,
+                search,
+            } => {
+                assert_eq!(env_key, "abc123");
+                assert_eq!(source.as_deref(), Some("internal"));
+                assert_eq!(search.as_deref(), Some("glibc"));
+            }
+            _ => panic!("expected EnvPackages"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "buildit",
+            "impacted-builds",
+            "libstdc++",
+            "--version",
+            "15.1.0",
+            "--release",
+            "1.fc44",
+            "--arch",
+            "x86_64",
+            "--distro",
+            "fedora-44",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::ImpactedBuilds {
+                pkg_name,
+                version,
+                release,
+                arch,
+                distro,
+            } => {
+                assert_eq!(pkg_name, "libstdc++");
+                assert_eq!(version.as_deref(), Some("15.1.0"));
+                assert_eq!(release.as_deref(), Some("1.fc44"));
+                assert_eq!(arch.as_deref(), Some("x86_64"));
+                assert_eq!(distro.as_deref(), Some("fedora-44"));
+            }
+            _ => panic!("expected ImpactedBuilds"),
+        }
+    }
+
+    #[test]
+    fn encodes_special_chars_in_package_names() {
+        assert_eq!(encode_path_segment("libstdc++"), "libstdc%2B%2B");
+        assert_eq!(encode_path_segment("openssl-libs_1.0"), "openssl-libs_1.0");
+    }
+
+    #[test]
+    fn filters_env_packages_payload_by_source_and_search() {
+        let mut payload = json!({
+            "env_key": "k1",
+            "count": 2,
+            "installed_packages": [
+                { "name": "glibc", "version": "2.43", "source": "external" },
+                { "name": "my-lib", "version": "1.0.0", "source": "internal" }
+            ]
+        });
+        filter_env_packages_json(&mut payload, Some("internal"), Some("my-"));
+        assert_eq!(payload["count"], 1);
+        assert_eq!(payload["installed_packages"][0]["name"], "my-lib");
+    }
 }
