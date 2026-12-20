@@ -6,6 +6,7 @@ import {
   Keyboard,
   KeyRound,
   Layers,
+  ListTodo,
   Menu,
   Package,
   Plus,
@@ -16,6 +17,7 @@ import {
 import { api } from "./api";
 import { BuildDetailDrawer } from "./components/BuildDetailDrawer";
 import { ShortcutHelpModal } from "./components/ShortcutHelpModal";
+import { TaskDetailDrawer } from "./components/TaskDetailDrawer";
 import { isTypingTarget } from "./hooks/useKeyboardShortcuts";
 import {
   type AppRoute,
@@ -34,6 +36,7 @@ import { OverviewView } from "./views/OverviewView";
 import { type ImpactLookupSeed, PackagesView } from "./views/PackagesView";
 import { ReposKeysView } from "./views/ReposKeysView";
 import { SubmitView } from "./views/SubmitView";
+import { TasksView } from "./views/TasksView";
 import { WorkersHooksView } from "./views/WorkersHooksView";
 import type {
   AuditLogEntry,
@@ -51,12 +54,15 @@ import type {
   SubmitPrefill,
   TagRecord,
   TargetRecord,
+  TaskCounts,
+  TaskRecord,
   WebhookRecord,
   WorkerRecord,
 } from "./types";
 
 const NAV_ITEMS: { key: NavKey; label: string; icon: typeof Activity }[] = [
   { key: "overview", label: "Overview", icon: Activity },
+  { key: "tasks", label: "Tasks", icon: ListTodo },
   { key: "packages", label: "Packages", icon: Box },
   { key: "builds", label: "Builds", icon: Package },
   { key: "submit", label: "Submit Build", icon: Plus },
@@ -81,6 +87,9 @@ export function App() {
   const [selectedTag, setSelectedTag] = useState<string | null>(initialRoute.current.selectedTag);
   const [selectedTarget, setSelectedTarget] = useState<string | null>(
     initialRoute.current.selectedTarget
+  );
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(
+    initialRoute.current.selectedTask
   );
   const [submitPrefill, setSubmitPrefill] = useState<SubmitPrefill | null>(() => {
     const r = initialRoute.current;
@@ -115,6 +124,8 @@ export function App() {
   const [stats, setStats] = useState<OverviewStats | null>(null);
   const [packages, setPackages] = useState<PackageSummary[]>([]);
   const [builds, setBuilds] = useState<BuildRecord[]>([]);
+  const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  const [taskCounts, setTaskCounts] = useState<TaskCounts | null>(null);
   const [profiles, setProfiles] = useState<DistroProfileDto[]>([]);
   const [tags, setTags] = useState<TagRecord[]>([]);
   const [targets, setTargets] = useState<TargetRecord[]>([]);
@@ -138,6 +149,7 @@ export function App() {
     setDistrosTab(r.distrosTab);
     setSelectedTag(r.selectedTag);
     setSelectedTarget(r.selectedTarget);
+    setSelectedTaskId(r.selectedTask);
     if (r.nav === "packages" && r.packagesTab === "impact" && r.impactQuery?.pkg) {
       setImpactSeed({
         pkgName: r.impactQuery.pkg,
@@ -169,11 +181,12 @@ export function App() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [ov, pkgs, bs, ps, ts, tgs, es, snapsRes, ws, ks, whs, au, sts, chs, mrs, mirs] =
+      const [ov, pkgs, bs, tasksRes, ps, ts, tgs, es, snapsRes, ws, ks, whs, au, sts, chs, mrs, mirs] =
         await Promise.all([
           api.overview(),
           api.packages(),
           api.builds(),
+          api.tasks({ limit: 200 }).catch(() => ({ tasks: [], total: 0, counts: null })),
           api.profiles(),
           api.tags(),
           api.targets(),
@@ -191,6 +204,8 @@ export function App() {
       setStats(ov);
       setPackages(pkgs);
       setBuilds(bs);
+      setTasks(tasksRes.tasks ?? []);
+      setTaskCounts(tasksRes.counts ?? null);
       setProfiles(ps);
       setTags(ts);
       setTargets(tgs);
@@ -249,6 +264,9 @@ export function App() {
         setSelectedTag(null);
         setSelectedTarget(null);
         pushHash(buildHashRoute({ nav: "distros", distrosTab }));
+      } else if (key === "tasks") {
+        setSelectedTaskId(null);
+        pushHash(buildHashRoute({ nav: "tasks", selectedTask: null }));
       } else {
         pushHash(buildHashRoute({ nav: key }));
       }
@@ -371,6 +389,9 @@ export function App() {
         if (key === "o") {
           e.preventDefault();
           handleSelectNav("overview");
+        } else if (key === "k") {
+          e.preventDefault();
+          handleSelectNav("tasks");
         } else if (key === "p") {
           e.preventDefault();
           navigateToPackagesTab("list");
@@ -431,6 +452,38 @@ export function App() {
   })();
 
   const onlineWorkers = workers.filter((w) => w.status === "online").length;
+  const activeTaskCount = taskCounts?.active ?? stats?.active_tasks ?? 0;
+
+  const openTaskById = useCallback((id: string) => {
+    setSelectedTaskId(id);
+    if (nav === "tasks") {
+      pushHash(buildHashRoute({ nav: "tasks", selectedTask: id }));
+    }
+  }, [nav]);
+
+  const closeTaskDrawer = useCallback(() => {
+    setSelectedTaskId(null);
+    if (nav === "tasks") {
+      pushHash(buildHashRoute({ nav: "tasks", selectedTask: null }));
+    }
+  }, [nav]);
+
+  const openBuildById = useCallback(
+    async (buildId: string) => {
+      const local = builds.find((b) => b.id === buildId);
+      if (local) {
+        setSelectedBuild(local);
+        return;
+      }
+      try {
+        const fetched = await api.build(buildId);
+        setSelectedBuild(fetched);
+      } catch (e) {
+        flash((e as Error).message);
+      }
+    },
+    [builds, flash]
+  );
 
   const sidebarContent = (
     <div className="h-full flex flex-col bg-white">
@@ -467,6 +520,11 @@ export function App() {
             >
               <Icon className="w-4 h-4 shrink-0" />
               <span className="truncate">{label}</span>
+              {key === "tasks" && activeTaskCount > 0 && (
+                <span className="ml-auto px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-blue-100 text-blue-700 font-semibold">
+                  {activeTaskCount}
+                </span>
+              )}
             </button>
           );
         })}
@@ -556,6 +614,16 @@ export function App() {
               snapshotCount={snapshots.length}
               onSelectBuild={setSelectedBuild}
               onNewBuild={() => navigateToSubmit()}
+            />
+          )}
+          {nav === "tasks" && (
+            <TasksView
+              tasks={tasks}
+              counts={taskCounts}
+              onSelectTask={(t) => openTaskById(t.id)}
+              onOpenBuild={openBuildById}
+              onRefresh={loadAll}
+              onNotify={flash}
             />
           )}
           {nav === "packages" && (
@@ -682,6 +750,20 @@ export function App() {
             <X className="w-3.5 h-3.5" />
           </button>
         </div>
+      )}
+
+      {selectedTaskId && (
+        <TaskDetailDrawer
+          taskId={selectedTaskId}
+          initialTask={tasks.find((t) => t.id === selectedTaskId) ?? null}
+          onClose={closeTaskDrawer}
+          onSelectTask={openTaskById}
+          onOpenBuild={(bid) => {
+            openBuildById(bid);
+          }}
+          onRefresh={loadAll}
+          onNotify={flash}
+        />
       )}
 
       {selectedBuild && (

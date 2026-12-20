@@ -5,6 +5,7 @@ const SHORTCUT_GROUPS: { title: string; items: { keys: string[]; label: string }
     title: "Navigation (Go to)",
     items: [
       { keys: ["g", "o"], label: "Overview" },
+      { keys: ["g", "k"], label: "Tasks" },
       { keys: ["g", "p"], label: "Packages" },
       { keys: ["g", "i"], label: "Impact Lookup" },
       { keys: ["g", "b"], label: "Builds" },

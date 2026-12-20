@@ -1,5 +1,6 @@
 export type NavKey =
   | "overview"
+  | "tasks"
   | "packages"
   | "builds"
   | "submit"
@@ -26,6 +27,7 @@ export interface AppRoute {
   distrosTab: DistrosTab;
   selectedTag: string | null;
   selectedTarget: string | null;
+  selectedTask: string | null;
   submitTarget: string | null;
   submitPackage: string | null;
 }
@@ -38,6 +40,7 @@ export const DEFAULT_ROUTE: AppRoute = {
   distrosTab: "targets",
   selectedTag: null,
   selectedTarget: null,
+  selectedTask: null,
   submitTarget: null,
   submitPackage: null,
 };
@@ -125,6 +128,14 @@ export function parseHashRoute(rawHash: string): AppRoute {
     };
   }
 
+  if (head === "tasks") {
+    return {
+      ...DEFAULT_ROUTE,
+      nav: "tasks",
+      selectedTask: parts[1] ? parts.slice(1).join("/") : null,
+    };
+  }
+
   if (head === "submit") {
     return {
       ...DEFAULT_ROUTE,
@@ -169,6 +180,11 @@ export function buildHashRoute(route: Partial<AppRoute> & { nav: NavKey }): stri
       if (route.distrosTab === "tags") return "#/tags";
       if (route.distrosTab === "profiles") return "#/profiles";
       return "#/targets";
+    }
+    case "tasks": {
+      return route.selectedTask
+        ? `#/tasks/${encodeURIComponent(route.selectedTask)}`
+        : "#/tasks";
     }
     case "submit": {
       const sp = new URLSearchParams();

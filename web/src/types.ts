@@ -147,6 +147,7 @@ export interface OverviewStats {
   total_builds: number;
   succeeded_builds: number;
   active_builds: number;
+  active_tasks?: number;
   cache_hit_rate: number;
   env_image_count: number;
   env_storage_bytes: number;
@@ -416,4 +417,58 @@ export interface BuildDiagnostics {
   last_good_nvr: string | null;
   deps_added: string[];
   deps_removed: string[];
+}
+
+export type TaskState = "queued" | "leased" | "running" | "succeeded" | "failed" | "canceled";
+
+export interface TaskRecord {
+  id: string;
+  build_id: string | null;
+  parent_task_id: string | null;
+  kind: string;
+  method: string;
+  owner: string;
+  label: string;
+  stage: string | null;
+  arch: string;
+  state: TaskState;
+  worker_id: string | null;
+  worker_name: string | null;
+  lease_expires_at: string | null;
+  build_nvr: string | null;
+  package_name: string | null;
+  target_name: string | null;
+  distro_profile_id: string | null;
+  child_count: number;
+  duration_ms: number | null;
+  error_message: string | null;
+  payload_json: Record<string, unknown>;
+  result_json: Record<string, unknown>;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface TaskCounts {
+  active: number;
+  running: number;
+  leased: number;
+  queued: number;
+  failed: number;
+  succeeded: number;
+  canceled: number;
+  all: number;
+}
+
+export interface TasksResponse {
+  tasks: TaskRecord[];
+  total: number;
+  counts: TaskCounts;
+}
+
+export interface TaskDetailResponse {
+  task: TaskRecord;
+  parent: TaskRecord | null;
+  children: TaskRecord[];
+  logs: LogEntry[];
 }

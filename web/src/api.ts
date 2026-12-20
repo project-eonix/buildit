@@ -22,6 +22,8 @@ import type {
   TagPackageRecord,
   TagRecord,
   TargetRecord,
+  TaskDetailResponse,
+  TasksResponse,
   WebhookRecord,
   WorkerRecord,
 } from "./types";
@@ -222,6 +224,36 @@ export const api = {
     scratch_on_pr: boolean;
   }) => req<WebhookRecord>("/api/v1/webhooks", { method: "POST", body: JSON.stringify(body) }),
   audit: () => req<AuditLogEntry[]>("/api/v1/audit"),
+  tasks: (filters?: {
+    state?: string;
+    kind?: string;
+    method?: string;
+    arch?: string;
+    owner?: string;
+    worker?: string;
+    build_id?: string;
+    q?: string;
+    limit?: number;
+  }) =>
+    req<TasksResponse>(
+      `/api/v1/tasks${buildQuery({
+        state: filters?.state,
+        kind: filters?.kind,
+        method: filters?.method,
+        arch: filters?.arch,
+        owner: filters?.owner,
+        worker: filters?.worker,
+        build_id: filters?.build_id,
+        q: filters?.q,
+        limit: filters?.limit ? String(filters.limit) : undefined,
+      })}`
+    ),
+  task: (id: string) => req<TaskDetailResponse>(`/api/v1/tasks/${encodeURIComponent(id)}`),
+  taskLogs: (id: string) => req<LogEntry[]>(`/api/v1/tasks/${encodeURIComponent(id)}/logs`),
+  cancelTask: (id: string) =>
+    req<{ task: unknown }>(`/api/v1/tasks/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+    }),
 };
 
 export function formatBytes(bytes: number): string {
@@ -261,4 +293,17 @@ export function formatTimestamp(ts: string | null | undefined): string {
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return ts;
   return d.toLocaleString();
+}
+
+export function formatDuration(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || Number.isNaN(ms) || ms < 0) return "—";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSecs = Math.floor(ms / 1000);
+  if (totalSecs < 60) return `${totalSecs}s`;
+  const mins = Math.floor(totalSecs / 60);
+  const secs = totalSecs % 60;
+  if (mins < 60) return `${mins}m ${secs}s`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return `${hours}h ${remMins}m`;
 }
