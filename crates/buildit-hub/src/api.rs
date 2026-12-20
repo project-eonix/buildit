@@ -2139,11 +2139,9 @@ async fn complete_task(
         b.base_cache_hit = Some(manifest.base_cache_hit);
         b.source_commit = manifest.source_commit.clone();
         b.manifest = Some(manifest.clone());
-        b.state = if b.is_scratch {
-            BuildState::Succeeded
-        } else {
-            BuildState::Signing
-        };
+        if !b.is_scratch {
+            b.state = BuildState::Signing;
+        }
         b.clone()
     };
 
@@ -2283,11 +2281,15 @@ async fn complete_task(
         let saved_br = envs.iter().find(|e| e.env_key == manifest.env_key).cloned();
         drop(envs);
         if let Some(db) = &state.db {
-            if let Some(bi) = &saved_base {
-                let _ = db.upsert_env_image(bi).await;
+            if let Some(bi) = &saved_base
+                && let Err(e) = db.upsert_env_image(bi).await
+            {
+                tracing::warn!(env_key = %bi.env_key, error = %e, "failed to upsert base env_image");
             }
-            if let Some(br) = &saved_br {
-                let _ = db.upsert_env_image(br).await;
+            if let Some(br) = &saved_br
+                && let Err(e) = db.upsert_env_image(br).await
+            {
+                tracing::warn!(env_key = %br.env_key, error = %e, "failed to upsert buildroot env_image");
             }
         }
 
@@ -2410,8 +2412,10 @@ async fn complete_task(
         .find(|b| b.id == build_id)
         .cloned();
     if let Some(fb) = &final_build {
-        if let Some(db) = &state.db {
-            let _ = db.upsert_build(fb).await;
+        if let Some(db) = &state.db
+            && let Err(e) = db.upsert_build(fb).await
+        {
+            tracing::warn!(build_id = %fb.id, error = %e, "failed to upsert completed build");
         }
         // Persist SPDX SBOM, CycloneDX SBOM, and SLSA v1.0 Provenance attestations.
         if let Ok(bytes) = serde_json::to_vec_pretty(&generate_spdx_sbom(fb)) {

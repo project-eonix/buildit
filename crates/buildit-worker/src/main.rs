@@ -512,6 +512,63 @@ async fn execute_leased_task(
     if manifest.base_installed_packages.is_empty() && !prebuilt_base_pkgs.is_empty() {
         manifest.base_installed_packages = prebuilt_base_pkgs;
     }
+    // Self-heal base & buildroot inventory if an OCI cache hit has no stored inventory on hub yet.
+    if manifest.base_installed_packages.is_empty() {
+        let base_inv_url = format!("{base}/api/v1/env-images/{}/packages", manifest.base_env_key);
+        let mut req_inv = client.get(&base_inv_url);
+        if let Some(t) = token {
+            req_inv = req_inv.bearer_auth(t);
+        }
+        let hub_has_base_inv = match req_inv.send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("count").and_then(|c| c.as_u64()))
+                .unwrap_or(0)
+                > 0,
+            _ => false,
+        };
+        if !hub_has_base_inv {
+            let driver = driver_for_family(profile.family);
+            manifest.base_installed_packages = collect_installed_packages(
+                runtime,
+                &base_plan.base_image_ref,
+                driver.as_ref(),
+                &profile,
+                None,
+            )
+            .await;
+        }
+    }
+    if manifest.installed_packages.is_empty() {
+        let inv_url = format!("{base}/api/v1/env-images/{}/packages", manifest.env_key);
+        let mut req_inv = client.get(&inv_url);
+        if let Some(t) = token {
+            req_inv = req_inv.bearer_auth(t);
+        }
+        let hub_has_inv = match req_inv.send().await {
+            Ok(resp) if resp.status().is_success() => resp
+                .json::<serde_json::Value>()
+                .await
+                .ok()
+                .and_then(|v| v.get("count").and_then(|c| c.as_u64()))
+                .unwrap_or(0)
+                > 0,
+            _ => false,
+        };
+        if !hub_has_inv {
+            let driver = driver_for_family(profile.family);
+            manifest.installed_packages = collect_installed_packages(
+                runtime,
+                &manifest.env_image_ref,
+                driver.as_ref(),
+                &profile,
+                None,
+            )
+            .await;
+        }
+    }
     let _ = log_pump.await;
 
     // Upload built artifacts (.apk / .rpm / .src.rpm) to hub

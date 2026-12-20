@@ -9,8 +9,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use buildit_core::{
-    DistroFamily, DistroProfile, ExternalRepoDigest, InternalRepoDef, RepoMutability,
-    RepoSnapshotRecord, RepoSyncPolicy, RepositoryDef,
+    DistroFamily, DistroProfile, ExternalRepoDigest, InternalRepoDef, RepoSnapshotRecord,
+    RepoSyncPolicy, RepositoryDef,
 };
 use chrono::Utc;
 use sha2::{Digest, Sha256};
@@ -207,6 +207,7 @@ pub async fn resolve_or_refresh_snapshot(
     let distro_profile_id = profile.profile_key();
     let existing_snapshots = state.repo_snapshots.read().await.clone();
     let client = reqwest::Client::builder()
+        .user_agent("buildit-hub/0.1")
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap_or_default();
@@ -381,6 +382,7 @@ pub fn tag_internal_package_names(state_builds: &[crate::state::BuildRecord], ta
 mod tests {
     use super::*;
     use crate::state::TagRecord;
+    use buildit_core::RepoMutability;
 
     #[test]
     fn resolves_tag_inheritance_chain_in_priority_order_and_breaks_cycles() {

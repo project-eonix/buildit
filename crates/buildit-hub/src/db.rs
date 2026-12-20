@@ -325,12 +325,12 @@ impl Db {
             r#"
             INSERT INTO env_images (
                 env_key, layer_kind, parent_env_key, distro_profile_id, arch,
-                buildroot_mode, repo_snapshot_id, oci_ref, oci_digest, deps_json,
+                buildroot_mode, env_repo_snapshot_id, oci_ref, oci_digest, deps_json,
                 installed_packages_json, size_bytes, hit_count, pinned, last_used_at, created_at
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
             ON CONFLICT (env_key) DO UPDATE SET
-                repo_snapshot_id = COALESCE(EXCLUDED.repo_snapshot_id, env_images.repo_snapshot_id),
+                env_repo_snapshot_id = COALESCE(EXCLUDED.env_repo_snapshot_id, env_images.env_repo_snapshot_id),
                 oci_digest = COALESCE(EXCLUDED.oci_digest, env_images.oci_digest),
                 installed_packages_json = CASE
                     WHEN jsonb_array_length(EXCLUDED.installed_packages_json) > 0
@@ -413,7 +413,7 @@ impl Db {
             serde_json::to_value(&snap.internal_repos).unwrap_or_else(|_| serde_json::json!([]));
         sqlx::query(
             r#"
-            INSERT INTO repo_snapshots (
+            INSERT INTO env_repo_snapshots (
                 id, base_snapshot_id, distro_profile_id, tag_name, arch,
                 external_repos_json, internal_repos_json, created_at
             )
@@ -439,7 +439,7 @@ impl Db {
             r#"
             SELECT id, base_snapshot_id, distro_profile_id, tag_name, arch,
                    external_repos_json, internal_repos_json, created_at
-            FROM repo_snapshots
+            FROM env_repo_snapshots
             ORDER BY created_at DESC
             "#,
         )
@@ -753,7 +753,7 @@ impl Db {
         let rows = sqlx::query(
             r#"
             SELECT env_key, layer_kind, parent_env_key, distro_profile_id, arch,
-                   buildroot_mode, repo_snapshot_id, oci_ref, oci_digest, deps_json,
+                   buildroot_mode, env_repo_snapshot_id, oci_ref, oci_digest, deps_json,
                    installed_packages_json, size_bytes, hit_count, pinned, last_used_at, created_at
             FROM env_images
             ORDER BY last_used_at DESC
@@ -786,7 +786,7 @@ impl Db {
                     } else {
                         BuildrootMode::RepoScratch
                     },
-                    repo_snapshot_id: r.get("repo_snapshot_id"),
+                    repo_snapshot_id: r.get("env_repo_snapshot_id"),
                     oci_ref: r.get("oci_ref"),
                     oci_digest: r.get("oci_digest"),
                     deps,
