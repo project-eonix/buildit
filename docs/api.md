@@ -96,6 +96,10 @@ JWTs, or configured SSO proxy headers) when `BUILDIT_AUTH_REQUIRED=1`.
 - `GET / POST /api/v1/mirrors` - List or register multi-region mirrors / CDN
 - `DELETE /api/v1/mirrors/{id}` - Remove a mirror
 - `POST /api/v1/mirrors/{id}/sync` - Trigger mirror sync
+- `GET /repo/`, `GET /repo/{distro}/`, `GET /repo/{distro}/{tag}/` - Directory
+  listing for published repositories (HTML for browsers, plain text otherwise;
+  returns `404` for unknown paths)
 - `GET /repo/{distro}/{tag}/mirrorlist` - Plain-text mirrorlist for dnf/apk
-- `GET /repo/{distro}/{tag}/{*path}` - Serve signed packages and repo indexes
-  with CDN `Cache-Control` and `ETag`
+- `GET /repo/{distro}/{tag}/{*path}` - Serve signed packages, repo indexes
+  (with CDN `Cache-Control` and `ETag`), and subdirectory listings; returns
+  `404` when missing
