@@ -1,3 +1,6 @@
+{{- $hasProxy := or .Values.proxy.allProxy .Values.proxy.httpProxy .Values.proxy.httpsProxy .Values.proxy.noProxy -}}
+{{- $workerSecret := .Values.worker.existingSecret | default .Values.hub.existingSecret -}}
+{{- $workerTokenKey := .Values.worker.workerTokenSecretKey | default .Values.hub.adminTokenSecretKey -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -30,12 +33,23 @@ metadata:
   name: {{ .Release.Name }}-worker-config
 data:
   worker.yaml: |
-    hub_url: "http://{{ .Release.Name }}-hub:{{ .Values.hub.service.port }}"
+    hub_url: "http://{{ .Release.Name }}-hub.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.hub.service.port }}"
     name: "worker-{{ .Values.worker.arch }}-${POD_NAME}"
     arch: {{ .Values.worker.arch | quote }}
     registry: {{ .Values.hub.registry | quote }}
+    registry_insecure: {{ .Values.worker.registryInsecure }}
     work_dir: "/var/lib/buildit-worker"
-    concurrency: 1
+    concurrency: {{ .Values.worker.concurrency }}
+    {{- if .Values.worker.defaultSandboxImage }}
+    default_sandbox_image: {{ .Values.worker.defaultSandboxImage | quote }}
+    {{- end }}
+    limits:
+      stage0_memory_mb: {{ .Values.worker.limits.stage0MemoryMb }}
+      stage0_timeout_secs: {{ .Values.worker.limits.stage0TimeoutSecs }}
+      stage1_build_timeout_secs: {{ .Values.worker.limits.stage1BuildTimeoutSecs }}
+      stage2_memory_mb: {{ .Values.worker.limits.stage2MemoryMb }}
+      stage2_timeout_secs: {{ .Values.worker.limits.stage2TimeoutSecs }}
+      stage2_pids_limit: {{ .Values.worker.limits.stage2PidsLimit }}
     runtime:
       kind: kubernetes
       kubernetes:
@@ -47,7 +61,22 @@ data:
         work_pvc: "work-${POD_NAME}"
         work_dir: "/var/lib/buildit-worker"
         pvc_access_mode: {{ .Values.worker.pvc.accessMode }}
-        buildkit_addr: "tcp://{{ .Release.Name }}-buildkitd:{{ .Values.buildkit.port }}"
+        buildkit_addr: "tcp://{{ .Release.Name }}-buildkitd.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.buildkit.port }}"
+    {{- if $hasProxy }}
+    proxy:
+      {{- if .Values.proxy.allProxy }}
+      all_proxy: {{ .Values.proxy.allProxy | quote }}
+      {{- end }}
+      {{- if .Values.proxy.httpProxy }}
+      http_proxy: {{ .Values.proxy.httpProxy | quote }}
+      {{- end }}
+      {{- if .Values.proxy.httpsProxy }}
+      https_proxy: {{ .Values.proxy.httpsProxy | quote }}
+      {{- end }}
+      {{- if .Values.proxy.noProxy }}
+      no_proxy: {{ .Values.proxy.noProxy | quote }}
+      {{- end }}
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -65,7 +94,13 @@ spec:
       labels:
         app.kubernetes.io/name: buildit-worker
         app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        checksum/config: {{ printf "%s|%s|%s" (toJson .Values.worker) (toJson .Values.hub.registry) (toJson .Values.proxy) | sha256sum }}
     spec:
+      {{- with .Values.worker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       serviceAccountName: {{ .Values.worker.serviceAccount }}
       securityContext:
         fsGroup: 1000
@@ -83,7 +118,13 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            {{- if .Values.hub.adminToken }}
+            {{- if and $workerSecret $workerTokenKey }}
+            - name: BUILDIT_WORKER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $workerSecret | quote }}
+                  key: {{ $workerTokenKey | quote }}
+            {{- else if .Values.hub.adminToken }}
             - name: BUILDIT_WORKER_TOKEN
               value: {{ .Values.hub.adminToken | quote }}
             {{- end }}

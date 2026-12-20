@@ -12,6 +12,7 @@
 !.dev-secrets/.gitkeep
 
 # env & local state
+/.local/
 .env
 .env.local
 .DS_Store

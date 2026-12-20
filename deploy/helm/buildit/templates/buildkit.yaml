@@ -1,15 +1,21 @@
 {{- if .Values.buildkit.enabled }}
+{{- $buildkitToml := "" -}}
+{{- range $upstream, $mirrors := .Values.buildkit.registryMirrors }}
+{{- $buildkitToml = printf "%s[registry.%q]\n  mirrors = [%s]\n\n" $buildkitToml $upstream (include "buildit.quoteList" $mirrors) -}}
+{{- end }}
+{{- range .Values.buildkit.insecureRegistries }}
+{{- $buildkitToml = printf "%s[registry.%q]\n  http = true\n  insecure = true\n\n" $buildkitToml . -}}
+{{- end }}
+{{- range .Values.buildkit.insecureTlsRegistries }}
+{{- $buildkitToml = printf "%s[registry.%q]\n  insecure = true\n\n" $buildkitToml . -}}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ .Release.Name }}-buildkitd-config
 data:
   buildkitd.toml: |
-    {{- range .Values.buildkit.insecureRegistries }}
-    [registry.{{ . | quote }}]
-      http = true
-      insecure = true
-    {{- end }}
+{{- $buildkitToml | nindent 4 }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -26,7 +32,13 @@ spec:
       labels:
         app.kubernetes.io/name: buildkitd
         app.kubernetes.io/instance: {{ .Release.Name }}
+      annotations:
+        checksum/config: {{ $buildkitToml | sha256sum }}
     spec:
+      {{- with .Values.buildkit.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: buildkitd
           image: {{ .Values.buildkit.image | quote }}

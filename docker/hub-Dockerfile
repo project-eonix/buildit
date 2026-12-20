@@ -22,9 +22,12 @@ RUN --mount=type=cache,id=buildit-cargo-registry,target=/usr/local/cargo/registr
     && cp /src/target/release/buildit-hub /out/buildit-hub
 
 FROM ${RUNTIME_BASE}
-RUN sed -e 's|^metalink=|#metalink=|g' \
-        -e 's|^#baseurl=http://download.example/pub/fedora/linux|baseurl=https://mirrors.tuna.tsinghua.edu.cn/fedora|g' \
-        -i /etc/yum.repos.d/fedora.repo /etc/yum.repos.d/fedora-updates.repo \
+ARG FEDORA_MIRROR=""
+RUN if [ -n "${FEDORA_MIRROR}" ]; then \
+        sed -e 's|^metalink=|#metalink=|g' \
+            -e "s|^#baseurl=http://download.example/pub/fedora/linux|baseurl=${FEDORA_MIRROR}|g" \
+            -i /etc/yum.repos.d/fedora.repo /etc/yum.repos.d/fedora-updates.repo; \
+    fi \
     && dnf5 install -y --setopt=install_weak_deps=False \
         ca-certificates curl openssl docker-cli \
     && dnf5 clean all

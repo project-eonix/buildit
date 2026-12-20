@@ -1,3 +1,15 @@
+{{- $hasInlineProfiles := gt (len .Values.hub.profiles) 0 -}}
+{{- $useCustomProfiles := or $hasInlineProfiles (ne .Values.hub.profilesConfigMap "") -}}
+{{- $profilesDir := "/opt/buildit/profiles" -}}
+{{- if $useCustomProfiles -}}
+{{- $profilesDir = "/etc/buildit/profiles" -}}
+{{- end -}}
+{{- $internalRepoUrl := .Values.hub.internalRepoBaseUrl -}}
+{{- if not $internalRepoUrl -}}
+{{- $internalRepoUrl = printf "http://%s-hub.%s.svc.cluster.local:%v" .Release.Name .Release.Namespace .Values.hub.service.port -}}
+{{- end -}}
+{{- $hasProxy := or .Values.proxy.allProxy .Values.proxy.httpProxy .Values.proxy.httpsProxy .Values.proxy.noProxy -}}
+{{- $hubYaml := printf "bind: \"0.0.0.0:8080\"\nprofiles_dir: %q\ndata_dir: \"/var/lib/buildit\"\nregistry: %q\ninternal_repo_base_url: %q\nrepo_probe_interval_secs: %v\ntask_lease_secs: %v\nworker_stale_after_secs: %v\nauth_required: %v\nreal_workers: true\n" $profilesDir .Values.hub.registry $internalRepoUrl .Values.hub.repoProbeIntervalSecs .Values.hub.taskLeaseSecs .Values.hub.workerStaleAfterSecs .Values.hub.authRequired -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -42,6 +54,18 @@ spec:
   resources:
     requests:
       storage: {{ .Values.hub.pvc.storage }}
+{{- if $hasInlineProfiles }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-hub-profiles
+data:
+  {{- range $name, $content := .Values.hub.profiles }}
+  {{ $name }}: |
+    {{- $content | nindent 4 }}
+  {{- end }}
+{{- end }}
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -50,11 +74,24 @@ metadata:
 data:
   hub.yaml: |
     bind: "0.0.0.0:8080"
-    profiles_dir: "/opt/buildit/profiles"
+    profiles_dir: {{ $profilesDir | quote }}
     data_dir: "/var/lib/buildit"
     registry: {{ .Values.hub.registry | quote }}
+    internal_repo_base_url: {{ $internalRepoUrl | quote }}
+    {{- if .Values.hub.publicBaseUrl }}
+    public_base_url: {{ .Values.hub.publicBaseUrl | quote }}
+    {{- end }}
+    repo_probe_interval_secs: {{ .Values.hub.repoProbeIntervalSecs }}
+    task_lease_secs: {{ .Values.hub.taskLeaseSecs }}
+    worker_stale_after_secs: {{ .Values.hub.workerStaleAfterSecs }}
     auth_required: {{ .Values.hub.authRequired }}
     real_workers: true
+    {{- if .Values.hub.ssoUserHeader }}
+    sso_user_header: {{ .Values.hub.ssoUserHeader | quote }}
+    {{- end }}
+    {{- if .Values.hub.ssoGroupsHeader }}
+    sso_groups_header: {{ .Values.hub.ssoGroupsHeader | quote }}
+    {{- end }}
     {{- if .Values.hub.s3.endpoint }}
     s3:
       endpoint: {{ .Values.hub.s3.endpoint | quote }}
@@ -74,6 +111,14 @@ data:
       public_keys_dir: "/etc/buildit/pubkeys"
       gpg_secret_name: {{ .Values.hub.signer.gpgSecretName | quote }}
       abuild_secret_name: {{ .Values.hub.signer.abuildSecretName | quote }}
+      {{- if .Values.hub.signer.abuildKeyName }}
+      abuild_key_name: {{ .Values.hub.signer.abuildKeyName | quote }}
+      {{- end }}
+      {{- if .Values.hub.signer.gpgPassphraseEnv }}
+      gpg_passphrase_env: {{ .Values.hub.signer.gpgPassphraseEnv | quote }}
+      {{- end }}
+      memory_limit_mb: {{ .Values.hub.signer.memoryLimitMb }}
+      timeout_secs: {{ .Values.hub.signer.timeoutSecs }}
     runtime:
       kind: kubernetes
       kubernetes:
@@ -82,6 +127,21 @@ data:
         work_pvc: {{ printf "%s-hub-data" .Release.Name | quote }}
         work_dir: "/var/lib/buildit"
         pvc_access_mode: {{ .Values.hub.pvc.accessMode }}
+    {{- if $hasProxy }}
+    proxy:
+      {{- if .Values.proxy.allProxy }}
+      all_proxy: {{ .Values.proxy.allProxy | quote }}
+      {{- end }}
+      {{- if .Values.proxy.httpProxy }}
+      http_proxy: {{ .Values.proxy.httpProxy | quote }}
+      {{- end }}
+      {{- if .Values.proxy.httpsProxy }}
+      https_proxy: {{ .Values.proxy.httpsProxy | quote }}
+      {{- end }}
+      {{- if .Values.proxy.noProxy }}
+      no_proxy: {{ .Values.proxy.noProxy | quote }}
+      {{- end }}
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -105,9 +165,14 @@ spec:
         app.kubernetes.io/instance: {{ .Release.Name }}
       annotations:
         prometheus.io/scrape: "true"
-        prometheus.io/port: "{{ .Values.hub.service.port }}"
+        prometheus.io/port: "8080"
         prometheus.io/path: "/metrics"
+        checksum/config: {{ printf "%s|%s|%s" $hubYaml (toJson .Values.hub) (toJson .Values.proxy) | sha256sum }}
     spec:
+      {{- with .Values.hub.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       serviceAccountName: {{ .Values.hub.serviceAccount }}
       securityContext:
         fsGroup: 1000
@@ -118,18 +183,59 @@ spec:
           args: ["--config", "/etc/buildit/hub.yaml"]
           ports:
             - containerPort: 8080
+              name: http
           env:
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            {{- if .Values.hub.databaseUrl }}
+            {{- if and .Values.hub.existingSecret .Values.hub.databaseUrlSecretKey }}
+            - name: BUILDIT_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hub.existingSecret | quote }}
+                  key: {{ .Values.hub.databaseUrlSecretKey | quote }}
+            {{- else if .Values.hub.databaseUrl }}
             - name: BUILDIT_DATABASE_URL
               value: {{ .Values.hub.databaseUrl | quote }}
+            {{- else if .Values.postgres.enabled }}
+            - name: POSTGRES_USER
+              value: {{ .Values.postgres.user | quote }}
+            - name: POSTGRES_PASSWORD
+              {{- if .Values.postgres.existingSecret }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.postgres.existingSecret | quote }}
+                  key: {{ .Values.postgres.passwordSecretKey | quote }}
+              {{- else }}
+              value: {{ .Values.postgres.password | quote }}
+              {{- end }}
+            - name: BUILDIT_DATABASE_URL
+              value: "postgres://$(POSTGRES_USER):$(POSTGRES_PASSWORD)@{{ .Release.Name }}-postgres.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.postgres.service.port }}/{{ .Values.postgres.database }}"
             {{- end }}
-            {{- if .Values.hub.adminToken }}
+            {{- if and .Values.hub.existingSecret .Values.hub.adminTokenSecretKey }}
+            - name: BUILDIT_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hub.existingSecret | quote }}
+                  key: {{ .Values.hub.adminTokenSecretKey | quote }}
+            {{- else if .Values.hub.adminToken }}
             - name: BUILDIT_ADMIN_TOKEN
               value: {{ .Values.hub.adminToken | quote }}
+            {{- end }}
+            {{- if and .Values.hub.existingSecret .Values.hub.s3AccessKeySecretKey }}
+            - name: BUILDIT_S3_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hub.existingSecret | quote }}
+                  key: {{ .Values.hub.s3AccessKeySecretKey | quote }}
+            {{- end }}
+            {{- if and .Values.hub.existingSecret .Values.hub.s3SecretKeySecretKey }}
+            - name: BUILDIT_S3_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.hub.existingSecret | quote }}
+                  key: {{ .Values.hub.s3SecretKeySecretKey | quote }}
             {{- end }}
           volumeMounts:
             - name: config
@@ -141,10 +247,23 @@ spec:
             - name: pubkeys
               mountPath: /etc/buildit/pubkeys
               readOnly: true
+            {{- if $useCustomProfiles }}
+            - name: profiles
+              mountPath: /etc/buildit/profiles
+              readOnly: true
+            {{- end }}
           readinessProbe:
             httpGet:
               path: /healthz
               port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 15
           securityContext:
             runAsNonRoot: true
             runAsUser: 1000
@@ -160,6 +279,15 @@ spec:
           configMap:
             name: {{ .Values.hub.signer.pubkeysConfigMap }}
             optional: true
+        {{- if $hasInlineProfiles }}
+        - name: profiles
+          configMap:
+            name: {{ .Release.Name }}-hub-profiles
+        {{- else if .Values.hub.profilesConfigMap }}
+        - name: profiles
+          configMap:
+            name: {{ .Values.hub.profilesConfigMap }}
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service
@@ -171,5 +299,6 @@ spec:
     app.kubernetes.io/name: buildit-hub
     app.kubernetes.io/instance: {{ .Release.Name }}
   ports:
-    - port: {{ .Values.hub.service.port }}
+    - name: http
+      port: {{ .Values.hub.service.port }}
       targetPort: 8080

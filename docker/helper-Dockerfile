@@ -1,7 +1,11 @@
-# Helper image for sandboxed Stage 0 dependency parsing (never holds secrets)
-FROM docker.io/library/alpine:3.24
+# Helper image for sandboxed Stage 0 source prep and dependency parsing (never holds secrets)
+ARG BASE_IMAGE=docker.io/library/alpine:3.24
+FROM ${BASE_IMAGE}
+ARG ALPINE_MIRROR=""
 
-RUN sed -i 's#dl-cdn.alpinelinux.org#mirrors.tuna.tsinghua.edu.cn#g' /etc/apk/repositories \
+RUN if [ -n "${ALPINE_MIRROR}" ]; then \
+        sed -i "s#dl-cdn.alpinelinux.org#${ALPINE_MIRROR}#g" /etc/apk/repositories; \
+    fi \
     && apk add --no-cache bash coreutils git tar gzip xz zstd findutils jq
 
 WORKDIR /workspace

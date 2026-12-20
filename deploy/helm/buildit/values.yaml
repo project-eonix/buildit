@@ -1,3 +1,13 @@
+# Generic full-stack Helm values for buildit.
+# Override environment-specific settings (mirrors, domains, nodeSelectors,
+# secrets) in a downstream values file passed via `helm upgrade -f ...`.
+
+proxy:
+  allProxy: ""
+  httpProxy: ""
+  httpsProxy: ""
+  noProxy: ""
+
 hub:
   replicas: 1
   image:
@@ -9,10 +19,28 @@ hub:
     port: 8080
   serviceAccount: "buildit-hub"
   signerServiceAccount: "buildit-signer"
+  nodeSelector: {}
   authRequired: true
+  # Recommended: pass secrets via a pre-created Kubernetes Secret instead of
+  # plaintext values.
+  existingSecret: ""
+  adminTokenSecretKey: "admin-token"
+  databaseUrlSecretKey: ""
+  s3AccessKeySecretKey: ""
+  s3SecretKeySecretKey: ""
+  # Optional inline overrides for local testing only (prefer existingSecret).
   databaseUrl: ""
   adminToken: ""
   registry: "registry.buildit.svc.cluster.local:5000"
+  internalRepoBaseUrl: ""
+  publicBaseUrl: ""
+  repoProbeIntervalSecs: 300
+  taskLeaseSecs: 1800
+  workerStaleAfterSecs: 120
+  # Optional ConfigMap name or inline map of `<filename>.yaml: <yaml>` to
+  # override the bundled profiles in /opt/buildit/profiles.
+  profilesConfigMap: ""
+  profiles: {}
   pvc:
     storage: 10Gi
     accessMode: RWO
@@ -23,6 +51,10 @@ hub:
     pubkeysConfigMap: "buildit-signer-pubkeys"
     gpgSecretName: "buildit-signer-gpg"
     abuildSecretName: "buildit-signer-abuild"
+    abuildKeyName: ""
+    gpgPassphraseEnv: ""
+    memoryLimitMb: 1024
+    timeoutSecs: 300
   s3:
     endpoint: ""
     bucket: "buildit-artifacts"
@@ -30,28 +62,94 @@ hub:
   oidc:
     issuer: ""
     clientId: ""
+  ssoUserHeader: ""
+  ssoGroupsHeader: "x-forwarded-groups"
+
+postgres:
+  enabled: false
+  image: "postgres:17-alpine"
+  user: "buildit"
+  database: "buildit"
+  existingSecret: ""
+  passwordSecretKey: "postgres-password"
+  password: ""
+  nodeSelector: {}
+  service:
+    port: 5432
+  pvc:
+    storage: 5Gi
+    accessMode: RWO
+    storageClassName: ""
+
+registry:
+  enabled: false
+  image: "registry:2"
+  deleteEnabled: true
+  nodeSelector: {}
+  service:
+    port: 5000
+  pvc:
+    storage: 10Gi
+    accessMode: RWO
+    storageClassName: ""
 
 buildkit:
   enabled: true
   replicas: 1
-  image: "moby/buildkit:rootless"
+  image: "moby/buildkit:v0.20.2-rootless"
   port: 1234
+  nodeSelector: {}
+  # Upstream registry mirror mappings, e.g.:
+  # registryMirrors:
+  #   docker.io:
+  #     - "mirror.example.com"
+  registryMirrors: {}
+  # Registries accessed over plain HTTP with TLS verification disabled.
   insecureRegistries:
     - "registry.buildit.svc.cluster.local:5000"
+  # HTTPS registries with self-signed or private CA certificates.
+  insecureTlsRegistries: []
 
 worker:
-  replicas: 2
+  replicas: 1
   image:
     repository: ghcr.io/buildit/buildit-worker
     tag: "0.1.0"
     pullPolicy: IfNotPresent
   arch: "x86_64"
+  concurrency: 1
+  registryInsecure: false
+  defaultSandboxImage: ""
   runtimeClassName: ""
   serviceAccount: "buildit-worker"
+  existingSecret: ""
+  workerTokenSecretKey: ""
+  nodeSelector: {}
+  limits:
+    stage0MemoryMb: 1024
+    stage0TimeoutSecs: 300
+    stage1BuildTimeoutSecs: 1800
+    stage2MemoryMb: 4096
+    stage2TimeoutSecs: 1800
+    stage2PidsLimit: 512
   pvc:
     storage: 20Gi
     accessMode: RWO
     storageClassName: ""
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  #  - host: buildit.example.com
+  #    paths:
+  #      - path: /
+  #        pathType: Prefix
+  tls: []
+  #  - secretName: buildit-tls
+  #    hosts:
+  #      - buildit.example.com
 
 networkPolicy:
   enabled: true
