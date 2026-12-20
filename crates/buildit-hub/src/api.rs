@@ -8,7 +8,7 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use buildit_core::{
     BaseEnvCacheSpec, BuildManifest, BuildState, CompileCacheMode, DistroFamily,
@@ -40,14 +40,17 @@ use crate::orchestration::{
 use crate::repro::{ReproReport, compare_builds};
 use crate::state::{
     ApiTokenRecord, AppState, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord,
-    PinnedEnvSnapshot, ProfileDto, TagPackageRecord, TagRecord, TargetRecord, WebhookRecord,
-    WorkerRecord,
+    PinnedEnvSnapshot, ProfileDto, TagPackageRecord, TagRecord, TargetRecord, WebhookDto,
+    WebhookRecord, WorkerRecord,
 };
 use crate::supply_chain::{
     generate_cyclonedx_sbom, generate_slsa_provenance, generate_spdx_sbom,
 };
 use crate::webhook::{
-    build_commit_status_request, send_commit_status, verify_hmac_sha256, verify_shared_token,
+    CommitStatusState, WebhookEvent, branch_matches_pattern,
+    build_commit_status_request_for_state, derive_package_name, format_webhook_nvr,
+    is_supported_provider, normalize_repo_url, parse_webhook_event, resolve_nvr_from_artifacts,
+    send_commit_status, verify_hmac_sha256, verify_shared_token,
 };
 
 pub fn build_router(state: AppState) -> Router {
@@ -153,6 +156,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tasks/{id}/fail", post(fail_task))
         // Webhooks
         .route("/api/v1/webhooks", get(list_webhooks).post(create_webhook))
+        .route(
+            "/api/v1/webhooks/{id}",
+            patch(update_webhook).delete(delete_webhook),
+        )
         .route("/api/v1/webhooks/{provider}/{id}", post(receive_webhook))
         // Multi-region mirrors & CDN
         .route("/api/v1/mirrors", get(list_mirrors).post(upsert_mirror))
@@ -1292,6 +1299,7 @@ struct EnqueueBuildParams {
     source_type: SourceType,
     source_uri: String,
     source_ref: String,
+    source_commit: Option<String>,
     arches: Vec<String>,
     build_deps: Vec<String>,
     is_scratch: bool,
@@ -1313,6 +1321,7 @@ async fn enqueue_build(
         source_type,
         source_uri,
         source_ref,
+        source_commit,
         arches,
         build_deps,
         is_scratch,
@@ -1463,7 +1472,7 @@ async fn enqueue_build(
         source_type,
         source_uri: source_uri.clone(),
         source_ref: source_ref.clone(),
-        source_commit: None,
+        source_commit: source_commit.clone(),
         arches: chosen_arches.clone(),
         tags: vec![],
         state: BuildState::Queued,
@@ -1591,7 +1600,7 @@ async fn enqueue_build(
             internal_repos: Vec::new(),
             source_uri,
             source_ref,
-            source_commit: None,
+            source_commit,
             source_sha256: None,
             source_date_epoch: None,
             resolved_build_deps: env_spec.sorted_build_deps,
@@ -1630,6 +1639,7 @@ async fn submit_build(
             source_type: SourceType::Git,
             source_uri: req.source_uri,
             source_ref: req.source_ref,
+            source_commit: None,
             arches: req.arches,
             build_deps: req.build_deps,
             is_scratch: req.is_scratch,
@@ -1723,6 +1733,7 @@ async fn upload_build(
             source_type: SourceType::Upload,
             source_uri: format!("store://{key}"),
             source_ref: "upload".into(),
+            source_commit: None,
             arches: vec![],
             build_deps: vec![],
             is_scratch,
@@ -1787,6 +1798,13 @@ async fn cancel_build(
             let _ = db.upsert_task(t).await;
         }
     }
+    emit_webhook_commit_status(
+        state.clone(),
+        &out,
+        CommitStatusState::Canceled,
+        format!("Build {} canceled", out.nvr),
+    )
+    .await;
     Ok(Json(out))
 }
 
@@ -1818,6 +1836,7 @@ async fn rebuild_build(
             source_type: SourceType::Rebuild,
             source_uri: orig.source_uri,
             source_ref: orig.source_ref,
+            source_commit: orig.source_commit,
             arches: orig.arches,
             build_deps: deps,
             is_scratch: true,
@@ -2028,7 +2047,7 @@ async fn verify_build_repro(
     } else {
         (
             orig.source_uri,
-            orig.source_commit.unwrap_or(orig.source_ref),
+            orig.source_commit.clone().unwrap_or(orig.source_ref),
             false,
         )
     };
@@ -2041,6 +2060,7 @@ async fn verify_build_repro(
             source_type: SourceType::Rebuild,
             source_uri: repro_source_uri,
             source_ref: repro_source_ref,
+            source_commit: orig.source_commit,
             arches: orig.arches,
             build_deps: deps,
             is_scratch: true,
@@ -2960,7 +2980,9 @@ async fn complete_task(
         b.env_key = Some(manifest.env_key.clone());
         b.env_cache_hit = Some(manifest.env_cache_hit);
         b.base_cache_hit = Some(manifest.base_cache_hit);
-        b.source_commit = manifest.source_commit.clone();
+        if manifest.source_commit.is_some() {
+            b.source_commit = manifest.source_commit.clone();
+        }
         b.manifest = Some(manifest.clone());
         if !b.is_scratch {
             b.state = BuildState::Signing;
@@ -3123,6 +3145,69 @@ async fn complete_task(
             b.manifest = Some(manifest.clone());
             b.base_dockerfile = base_df;
             b.buildroot_dockerfile = buildroot_df;
+        }
+    }
+
+    // Resolve real NVR from built binary artifacts for webhook builds before
+    // signing and publishing (respecting formal NVR immutability).
+    let mut build_snap = build_snap;
+    if build_snap.source_type == SourceType::Webhook && !build_snap.artifacts.is_empty() {
+        let filenames: Vec<String> = build_snap
+            .artifacts
+            .iter()
+            .map(|a| a.filename.clone())
+            .collect();
+        if let Some(resolved_nvr) = resolve_nvr_from_artifacts(
+            &build_snap.package_name,
+            &build_snap.nvr,
+            build_snap.is_scratch,
+            build_snap.source_commit.as_deref(),
+            &filenames,
+        ) {
+            let can_rename = if build_snap.is_scratch {
+                true
+            } else {
+                !state.builds.read().await.iter().any(|b| {
+                    b.id != build_id
+                        && !b.is_scratch
+                        && b.distro_profile_id == build_snap.distro_profile_id
+                        && b.nvr == resolved_nvr
+                        && b.state == BuildState::Succeeded
+                })
+            };
+            if can_rename {
+                let old_nvr = build_snap.nvr.clone();
+                {
+                    let mut builds = state.builds.write().await;
+                    if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+                        b.nvr = resolved_nvr.clone();
+                        build_snap.nvr = resolved_nvr.clone();
+                    }
+                }
+                if let Some(db) = &state.db {
+                    let _ = db.upsert_build(&build_snap).await;
+                }
+                state
+                    .append_log(
+                        build_id,
+                        "build",
+                        "system",
+                        format!("[hub] resolved webhook NVR: {old_nvr} -> {resolved_nvr}"),
+                    )
+                    .await;
+            } else {
+                state
+                    .append_log(
+                        build_id,
+                        "build",
+                        "system",
+                        format!(
+                            "[hub] warning: resolved formal NVR {resolved_nvr} already succeeded for {}; keeping {}",
+                            build_snap.distro_profile_id, build_snap.nvr
+                        ),
+                    )
+                    .await;
+            }
         }
     }
 
@@ -3525,8 +3610,17 @@ async fn fail_task(
     StatusCode::NO_CONTENT
 }
 
-async fn list_webhooks(State(state): State<AppState>) -> Json<Vec<WebhookRecord>> {
-    Json(state.webhooks.read().await.clone())
+fn trim_opt_str(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+async fn list_webhooks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<WebhookDto>>, (StatusCode, Json<serde_json::Value>)> {
+    let _p = require_principal(&state, &headers).await?;
+    let hooks = state.webhooks.read().await;
+    Ok(Json(hooks.iter().map(WebhookDto::from).collect()))
 }
 
 #[derive(Deserialize)]
@@ -3534,6 +3628,8 @@ struct CreateWebhookReq {
     name: String,
     provider: String,
     repo_url: String,
+    #[serde(default)]
+    package_name: Option<String>,
     branch_pattern: String,
     target_name: String,
     secret: String,
@@ -3543,6 +3639,10 @@ struct CreateWebhookReq {
     api_base_url: Option<String>,
     #[serde(default = "default_true_bool")]
     scratch_on_pr: bool,
+    #[serde(default = "default_true_bool")]
+    scratch_on_push: bool,
+    #[serde(default = "default_true_bool")]
+    enabled: bool,
 }
 fn default_true_bool() -> bool {
     true
@@ -3550,27 +3650,270 @@ fn default_true_bool() -> bool {
 
 async fn create_webhook(
     State(state): State<AppState>,
-    Json(req): Json<CreateWebhookReq>,
-) -> Json<WebhookRecord> {
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<(StatusCode, Json<WebhookDto>), (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    if !p.has_role(Role::Maintainer) && !p.has_role(Role::Admin) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "maintainer or admin role required" })),
+        ));
+    }
+    let req: CreateWebhookReq = serde_json::from_slice(&body).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("invalid webhook payload: {e}") })),
+        )
+    })?;
+    let name = req.name.trim().to_string();
+    let provider = req.provider.trim().to_ascii_lowercase();
+    let repo_url = req.repo_url.trim().to_string();
+    let target_name = req.target_name.trim().to_string();
+    let secret = req.secret.trim().to_string();
+    if name.is_empty() || repo_url.is_empty() || target_name.is_empty() || secret.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "name, repo_url, target_name, and secret are required" })),
+        ));
+    }
+    if !is_supported_provider(&provider) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("unsupported provider '{provider}'; expected github, gitlab, or gitea") })),
+        ));
+    }
+    let target_exists = state
+        .targets
+        .read()
+        .await
+        .iter()
+        .any(|t| t.name == target_name);
+    if !target_exists {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("target '{target_name}' not found") })),
+        ));
+    }
+    let branch_pattern = {
+        let bp = req.branch_pattern.trim();
+        if bp.is_empty() {
+            "*".to_string()
+        } else {
+            bp.to_string()
+        }
+    };
     let rec = WebhookRecord {
         id: Uuid::new_v4(),
-        name: req.name,
-        provider: req.provider,
-        repo_url: req.repo_url,
-        branch_pattern: req.branch_pattern,
-        target_name: req.target_name,
-        secret: req.secret,
-        status_token: req.status_token,
-        api_base_url: req.api_base_url,
+        name,
+        provider,
+        repo_url,
+        package_name: trim_opt_str(req.package_name),
+        api_base_url: trim_opt_str(req.api_base_url),
+        branch_pattern,
+        target_name,
+        secret,
+        status_token: trim_opt_str(req.status_token),
         scratch_on_pr: req.scratch_on_pr,
-        enabled: true,
+        scratch_on_push: req.scratch_on_push,
+        enabled: req.enabled,
         created_at: Utc::now(),
     };
+    let dto = WebhookDto::from(&rec);
     state.webhooks.write().await.push(rec.clone());
-    if let Some(db) = &state.db {
-        let _ = db.upsert_webhook(&rec).await;
+    if let Some(db) = &state.db
+        && let Err(e) = db.upsert_webhook(&rec).await
+    {
+        tracing::warn!(webhook_id = %rec.id, error = %e, "failed to persist webhook");
     }
-    Json(rec)
+    state
+        .record_audit(&p.subject, "create_webhook", "webhook", &rec.id.to_string())
+        .await;
+    Ok((StatusCode::CREATED, Json(dto)))
+}
+
+#[derive(Deserialize)]
+struct UpdateWebhookReq {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    repo_url: Option<String>,
+    #[serde(default)]
+    package_name: Option<String>,
+    #[serde(default)]
+    branch_pattern: Option<String>,
+    #[serde(default)]
+    target_name: Option<String>,
+    #[serde(default)]
+    secret: Option<String>,
+    #[serde(default)]
+    status_token: Option<String>,
+    #[serde(default)]
+    clear_status_token: bool,
+    #[serde(default)]
+    api_base_url: Option<String>,
+    #[serde(default)]
+    scratch_on_pr: Option<bool>,
+    #[serde(default)]
+    scratch_on_push: Option<bool>,
+    #[serde(default)]
+    enabled: Option<bool>,
+}
+
+async fn update_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    body: axum::body::Bytes,
+) -> Result<Json<WebhookDto>, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    if !p.has_role(Role::Maintainer) && !p.has_role(Role::Admin) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "maintainer or admin role required" })),
+        ));
+    }
+    let req: UpdateWebhookReq = serde_json::from_slice(&body).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("invalid webhook update payload: {e}") })),
+        )
+    })?;
+    if let Some(ref prov) = req.provider {
+        let p_lc = prov.trim().to_ascii_lowercase();
+        if !is_supported_provider(&p_lc) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("unsupported provider '{p_lc}'") })),
+            ));
+        }
+    }
+    if let Some(ref tg) = req.target_name {
+        let tg_trim = tg.trim();
+        let exists = state.targets.read().await.iter().any(|t| t.name == tg_trim);
+        if !exists {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("target '{tg_trim}' not found") })),
+            ));
+        }
+    }
+    let updated = {
+        let mut hooks = state.webhooks.write().await;
+        let Some(hook) = hooks.iter_mut().find(|w| w.id == id) else {
+            return Err((
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "webhook not found" })),
+            ));
+        };
+        if let Some(v) = req.name {
+            let t = v.trim();
+            if !t.is_empty() {
+                hook.name = t.to_string();
+            }
+        }
+        if let Some(v) = req.provider {
+            hook.provider = v.trim().to_ascii_lowercase();
+        }
+        if let Some(v) = req.repo_url {
+            let t = v.trim();
+            if !t.is_empty() {
+                hook.repo_url = t.to_string();
+            }
+        }
+        if let Some(v) = req.package_name {
+            hook.package_name = trim_opt_str(Some(v));
+        }
+        if let Some(v) = req.api_base_url {
+            hook.api_base_url = trim_opt_str(Some(v));
+        }
+        if let Some(v) = req.branch_pattern {
+            let t = v.trim();
+            hook.branch_pattern = if t.is_empty() {
+                "*".to_string()
+            } else {
+                t.to_string()
+            };
+        }
+        if let Some(v) = req.target_name {
+            hook.target_name = v.trim().to_string();
+        }
+        if let Some(v) = req.secret {
+            let t = v.trim();
+            if !t.is_empty() {
+                hook.secret = t.to_string();
+            }
+        }
+        if req.clear_status_token {
+            hook.status_token = None;
+        } else if let Some(v) = req.status_token {
+            let t = v.trim();
+            if !t.is_empty() {
+                hook.status_token = Some(t.to_string());
+            }
+        }
+        if let Some(v) = req.scratch_on_pr {
+            hook.scratch_on_pr = v;
+        }
+        if let Some(v) = req.scratch_on_push {
+            hook.scratch_on_push = v;
+        }
+        if let Some(v) = req.enabled {
+            hook.enabled = v;
+        }
+        hook.clone()
+    };
+    if let Some(db) = &state.db
+        && let Err(e) = db.upsert_webhook(&updated).await
+    {
+        tracing::warn!(webhook_id = %updated.id, error = %e, "failed to update webhook");
+    }
+    state
+        .record_audit(
+            &p.subject,
+            "update_webhook",
+            "webhook",
+            &updated.id.to_string(),
+        )
+        .await;
+    Ok(Json(WebhookDto::from(&updated)))
+}
+
+async fn delete_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    if !p.has_role(Role::Maintainer) && !p.has_role(Role::Admin) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "maintainer or admin role required" })),
+        ));
+    }
+    let removed = {
+        let mut hooks = state.webhooks.write().await;
+        let before = hooks.len();
+        hooks.retain(|w| w.id != id);
+        hooks.len() < before
+    };
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "webhook not found" })),
+        ));
+    }
+    if let Some(db) = &state.db
+        && let Err(e) = db.delete_webhook(id).await
+    {
+        tracing::warn!(webhook_id = %id, error = %e, "failed to delete webhook from db");
+    }
+    state
+        .record_audit(&p.subject, "delete_webhook", "webhook", &id.to_string())
+        .await;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn receive_webhook(
@@ -3579,6 +3922,7 @@ async fn receive_webhook(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let provider = provider.trim().to_ascii_lowercase();
     let hook = state
         .webhooks
         .read()
@@ -3611,33 +3955,49 @@ async fn receive_webhook(
     }
 
     let payload: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-    let git_ref = payload
-        .get("ref")
-        .and_then(|v| v.as_str())
-        .unwrap_or("main")
-        .trim_start_matches("refs/heads/")
-        .trim_start_matches("refs/tags/")
-        .to_string();
-    let pkg_name = hook
-        .repo_url
-        .rsplit('/')
-        .next()
-        .unwrap_or("pkg")
-        .trim_end_matches(".git")
-        .to_string();
+    let event = match parse_webhook_event(&provider, &headers, &payload) {
+        WebhookEvent::Ignored { reason } => {
+            return Ok(Json(json!({
+                "ignored": true,
+                "reason": reason,
+            })));
+        }
+        WebhookEvent::Build(ev) => ev,
+    };
+
+    if !branch_matches_pattern(&hook.branch_pattern, &event.git_ref) {
+        return Ok(Json(json!({
+            "ignored": true,
+            "reason": format!(
+                "ref '{}' does not match branch_pattern '{}'",
+                event.git_ref, hook.branch_pattern
+            ),
+            "event": event.event_kind,
+            "git_ref": event.git_ref,
+        })));
+    }
+
+    let pkg_name = derive_package_name(&hook.repo_url, hook.package_name.as_deref());
+    let is_scratch = if event.is_pr {
+        hook.scratch_on_pr
+    } else {
+        hook.scratch_on_push
+    };
+    let nvr = format_webhook_nvr(&pkg_name, &event, is_scratch);
 
     let rec = enqueue_build(
-        state,
+        state.clone(),
         EnqueueBuildParams {
             target_name: hook.target_name,
-            package_name: pkg_name.clone(),
-            nvr: format!("{pkg_name}-0.0.0-webhook"),
+            package_name: pkg_name,
+            nvr,
             source_type: SourceType::Webhook,
             source_uri: hook.repo_url,
-            source_ref: git_ref,
+            source_ref: event.git_ref.clone(),
+            source_commit: event.commit_sha.clone(),
             arches: vec![],
             build_deps: vec![],
-            is_scratch: hook.scratch_on_pr,
+            is_scratch,
             compile_cache_mode: CompileCacheMode::Strict,
             source_prep: None,
             pinned_env: None,
@@ -3647,7 +4007,23 @@ async fn receive_webhook(
     )
     .await?;
 
-    Ok(Json(json!({ "triggered_build_id": rec.id, "state": rec.state })))
+    emit_webhook_commit_status(
+        state,
+        &rec,
+        CommitStatusState::Pending,
+        format!("Build {} queued", rec.nvr),
+    )
+    .await;
+
+    Ok(Json(json!({
+        "triggered_build_id": rec.id,
+        "nvr": rec.nvr,
+        "state": rec.state,
+        "is_scratch": rec.is_scratch,
+        "event": event.event_kind,
+        "git_ref": event.git_ref,
+        "source_commit": rec.source_commit,
+    })))
 }
 
 async fn download_artifact(
@@ -4911,6 +5287,7 @@ async fn create_chain(
                     source_type: SourceType::Git,
                     source_uri: node.source_uri.clone(),
                     source_ref: node.source_ref.clone(),
+                    source_commit: None,
                     arches: node.arches.clone(),
                     build_deps: node.build_deps.clone(),
                     is_scratch: false,
@@ -5194,6 +5571,7 @@ async fn create_mass_rebuild(
                     source_type: SourceType::Rebuild,
                     source_uri,
                     source_ref,
+                    source_commit: None,
                     arches: vec![],
                     build_deps: vec![],
                     is_scratch: true,
@@ -5267,57 +5645,105 @@ async fn cancel_mass_rebuild(
     Ok(Json(updated))
 }
 
+async fn emit_webhook_commit_status(
+    state: AppState,
+    build: &BuildRecord,
+    status: CommitStatusState,
+    description: String,
+) {
+    let Some(commit_sha) = build.source_commit.as_deref() else {
+        return;
+    };
+    let build_repo = normalize_repo_url(&build.source_uri);
+    let matching_hooks: Vec<WebhookRecord> = state
+        .webhooks
+        .read()
+        .await
+        .iter()
+        .filter(|w| {
+            w.enabled
+                && w.status_token
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty())
+                && normalize_repo_url(&w.repo_url) == build_repo
+        })
+        .cloned()
+        .collect();
+    if matching_hooks.is_empty() {
+        return;
+    }
+    let context = format!("buildit/{}", build.distro_profile_id);
+    let base_url = state
+        .cfg
+        .public_base_url
+        .as_deref()
+        .unwrap_or(&state.cfg.internal_repo_base_url)
+        .trim_end_matches('/');
+    let target_url = format!("{base_url}/#/builds/{}", build.id);
+    for hook in matching_hooks {
+        let Some(tok) = hook.status_token.as_deref() else {
+            continue;
+        };
+        let Some(req) = build_commit_status_request_for_state(
+            &hook.provider,
+            &hook.repo_url,
+            hook.api_base_url.as_deref(),
+            commit_sha,
+            tok,
+            status,
+            &context,
+            &description,
+            &target_url,
+        ) else {
+            continue;
+        };
+        let proxy = state.cfg.proxy.clone();
+        let state_bg = state.clone();
+        let hook_id = hook.id;
+        let provider = hook.provider.clone();
+        let build_id = build.id;
+        tokio::spawn(async move {
+            if let Err(err) = send_commit_status(req, &proxy).await {
+                tracing::warn!(
+                    webhook_id = %hook_id,
+                    provider = %provider,
+                    build_id = %build_id,
+                    error = %err,
+                    "webhook commit status write-back failed"
+                );
+                state_bg
+                    .record_audit(
+                        &format!("webhook:{provider}"),
+                        "webhook_status_failed",
+                        "build",
+                        &build_id.to_string(),
+                    )
+                    .await;
+            }
+        });
+    }
+}
+
 /// Called whenever a build transitions to Succeeded or Failed to advance
 /// any parent Chain Build DAGs or Mass Rebuild waves.
 async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
     // 0. Webhook commit/PR status write-back (best-effort async)
-    if let Some(build) = state.builds.read().await.iter().find(|b| b.id == build_id).cloned()
-        && let Some(commit_sha) = &build.source_commit
-    {
-        let matching_hooks: Vec<WebhookRecord> = state
-            .webhooks
-            .read()
-            .await
-            .iter()
-            .filter(|w| w.enabled && w.status_token.is_some() && w.repo_url == build.source_uri)
-            .cloned()
-            .collect();
-        for hook in matching_hooks {
-            if let Some(tok) = hook.status_token.as_deref() {
-                let context = format!("buildit/{}", build.distro_profile_id);
-                let desc = if succeeded {
-                    format!("Build {} succeeded", build.nvr)
-                } else {
-                    format!(
-                        "Build {} failed: {}",
-                        build.nvr,
-                        build.error_summary.as_deref().unwrap_or("see logs")
-                    )
-                };
-                let base_url = state
-                    .cfg
-                    .public_base_url
-                    .as_deref()
-                    .unwrap_or(&state.cfg.internal_repo_base_url)
-                    .trim_end_matches('/');
-                if let Some(req) = build_commit_status_request(
-                    &hook.provider,
-                    &hook.repo_url,
-                    hook.api_base_url.as_deref(),
-                    commit_sha,
-                    tok,
-                    succeeded,
-                    &context,
-                    &desc,
-                    &format!("{base_url}/builds/{build_id}"),
-                ) {
-                    let proxy = state.cfg.proxy.clone();
-                    tokio::spawn(async move {
-                        let _ = send_commit_status(req, &proxy).await;
-                    });
-                }
-            }
-        }
+    if let Some(build) = state.builds.read().await.iter().find(|b| b.id == build_id).cloned() {
+        let status = if succeeded {
+            CommitStatusState::Success
+        } else {
+            CommitStatusState::Failure
+        };
+        let desc = if succeeded {
+            format!("Build {} succeeded", build.nvr)
+        } else {
+            format!(
+                "Build {} failed: {}",
+                build.nvr,
+                build.error_summary.as_deref().unwrap_or("see logs")
+            )
+        };
+        emit_webhook_commit_status(state.clone(), &build, status, desc).await;
     }
 
     // 1. Advance Chain Builds
@@ -5349,6 +5775,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                 source_type: SourceType::Git,
                 source_uri: node.source_uri,
                 source_ref: node.source_ref,
+                source_commit: None,
                 arches: node.arches,
                 build_deps: node.build_deps,
                 is_scratch: false,
@@ -5482,6 +5909,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                     source_type: SourceType::Rebuild,
                     source_uri,
                     source_ref,
+                    source_commit: None,
                     arches: vec![],
                     build_deps: vec![],
                     is_scratch: true,
@@ -6974,5 +7402,220 @@ mod tests {
 
         server_1m.abort();
         let _ = std::fs::remove_dir_all(&data_dir_1m);
+    }
+
+    #[tokio::test]
+    async fn webhook_crud_auth_filtering_and_nvr_lifecycle() {
+        use hmac::{Hmac, Mac};
+        type HmacSha256 = Hmac<Sha256>;
+
+        let state = test_state(true);
+        state.tags.write().await.push(TagRecord {
+            id: Uuid::new_v4(),
+            name: "f44-build".into(),
+            distro_profile_id: "fedora-44".into(),
+            parent_tags: vec![],
+            locked: false,
+            description: String::new(),
+            is_side_tag: false,
+            base_tag: None,
+            merged_at: None,
+            archived: false,
+        });
+        state.targets.write().await.push(TargetRecord {
+            id: Uuid::new_v4(),
+            name: "f44-release".into(),
+            distro_profile_id: "fedora-44".into(),
+            build_tag: "f44-build".into(),
+            dest_tag: "f44-build".into(),
+            enabled_arches: vec!["x86_64".into()],
+        });
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Management endpoints require authentication when auth_required = true.
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/webhooks"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/webhooks"))
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        let auth_hdr = "Bearer bi_test_admin";
+
+        // 2. Create webhook with explicit package_name and status_token; secrets stay hidden.
+        let secret = "super-webhook-secret";
+        let create_resp = client
+            .post(format!("{base}/api/v1/webhooks"))
+            .header("Authorization", auth_hdr)
+            .json(&json!({
+                "name": "demo-gh",
+                "provider": "github",
+                "repo_url": "https://github.com/org/demo-repo.git",
+                "package_name": "demo-pkg",
+                "branch_pattern": "main,release/*",
+                "target_name": "f44-release",
+                "secret": secret,
+                "status_token": "ghp_secret_tok",
+                "scratch_on_pr": true,
+                "scratch_on_push": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), 201);
+        let created: serde_json::Value = create_resp.json().await.unwrap();
+        assert_eq!(created["has_status_token"], true);
+        assert_eq!(created["package_name"], "demo-pkg");
+        assert!(created.get("secret").is_none());
+        assert!(created.get("status_token").is_none());
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let sign = |payload: &[u8]| -> String {
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(payload);
+            format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+        };
+
+        // 3. Invalid signature is rejected with 401.
+        let r = client
+            .post(format!("{base}/api/v1/webhooks/github/{id}"))
+            .header("x-github-event", "push")
+            .header("x-hub-signature-256", "sha256=deadbeef")
+            .body(r#"{"ref":"refs/heads/main","after":"11111112222222"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+
+        // 4. Ping event is ignored with 200.
+        let ping_body = br#"{"zen":"keep calm"}"#;
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/v1/webhooks/github/{id}"))
+            .header("x-github-event", "ping")
+            .header("x-hub-signature-256", sign(ping_body))
+            .body(ping_body.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r["ignored"], true);
+
+        // 5. Non-matching branch is ignored.
+        let feat_body = br#"{"ref":"refs/heads/feature/x","after":"abcdef1234567890"}"#;
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/v1/webhooks/github/{id}"))
+            .header("x-github-event", "push")
+            .header("x-hub-signature-256", sign(feat_body))
+            .body(feat_body.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r["ignored"], true);
+
+        // 6. Matching push triggers formal build with SHA-based NVR and source_commit.
+        let push_body = br#"{"ref":"refs/heads/main","after":"6c312cf987654321"}"#;
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/v1/webhooks/github/{id}"))
+            .header("x-github-event", "push")
+            .header("x-hub-signature-256", sign(push_body))
+            .body(push_body.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r["nvr"], "demo-pkg-0.0.0-0.6c312cf");
+        assert_eq!(r["is_scratch"], false);
+        assert_eq!(r["source_commit"], "6c312cf987654321");
+
+        // 7. PR opened against matching branch triggers scratch PR build.
+        let pr_body = br#"{"action":"opened","number":9,"pull_request":{"head":{"ref":"release/44","sha":"fedcba9876543210"}}}"#;
+        let r: serde_json::Value = client
+            .post(format!("{base}/api/v1/webhooks/github/{id}"))
+            .header("x-github-event", "pull_request")
+            .header("x-hub-signature-256", sign(pr_body))
+            .body(pr_body.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(r["nvr"], "demo-pkg-0.0.0-0.fedcba9.scratch.pr-9");
+        assert_eq!(r["is_scratch"], true);
+
+        // 8. PATCH disables rule and clears status token.
+        let patched: serde_json::Value = client
+            .patch(format!("{base}/api/v1/webhooks/{id}"))
+            .header("Authorization", auth_hdr)
+            .json(&json!({ "enabled": false, "clear_status_token": true }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(patched["enabled"], false);
+        assert_eq!(patched["has_status_token"], false);
+
+        // Disabled webhook returns 404.
+        let r = client
+            .post(format!("{base}/api/v1/webhooks/github/{id}"))
+            .header("x-github-event", "push")
+            .header("x-hub-signature-256", sign(push_body))
+            .body(push_body.to_vec())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+
+        // 9. DELETE removes webhook.
+        let r = client
+            .delete(format!("{base}/api/v1/webhooks/{id}"))
+            .header("Authorization", auth_hdr)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 204);
+
+        let list: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/v1/webhooks"))
+            .header("Authorization", auth_hdr)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(list.is_empty());
+
+        server.abort();
     }
 }

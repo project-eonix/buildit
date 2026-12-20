@@ -37,6 +37,7 @@ const MIGRATION_0005: &str =
 const MIGRATION_0006: &str =
     include_str!("../../../migrations/0006_generic_source_prep_and_webhooks.sql");
 const MIGRATION_0007: &str = include_str!("../../../migrations/0007_unified_tasks.sql");
+const MIGRATION_0008: &str = include_str!("../../../migrations/0008_webhooks_v2.sql");
 
 #[derive(Clone)]
 pub struct Db {
@@ -64,6 +65,7 @@ impl Db {
             ("0005_build_logs_and_worker_cleanup.sql", MIGRATION_0005),
             ("0006_generic_source_prep_and_webhooks.sql", MIGRATION_0006),
             ("0007_unified_tasks.sql", MIGRATION_0007),
+            ("0008_webhooks_v2.sql", MIGRATION_0008),
         ] {
             if let Err(e) = sqlx::raw_sql(sql).execute(&self.pool).await {
                 warn!(migration = name, error = %e, "migration execution returned error");
@@ -613,6 +615,7 @@ impl Db {
                 $22, $23, $24, $25, $26, $27
             )
             ON CONFLICT (id) DO UPDATE SET
+                nvr = EXCLUDED.nvr,
                 source_commit = EXCLUDED.source_commit,
                 tags = EXCLUDED.tags,
                 env_key = EXCLUDED.env_key,
@@ -739,16 +742,25 @@ impl Db {
         sqlx::query(
             r#"
             INSERT INTO webhooks (
-                id, name, provider, repo_url, api_base_url, branch_pattern, target_id, target_name,
-                secret_hash, secret_plain, status_token, scratch_on_pr, enabled, created_at
+                id, name, provider, repo_url, package_name, api_base_url, branch_pattern,
+                target_id, target_name, secret_hash, secret_plain, status_token,
+                scratch_on_pr, scratch_on_push, enabled, created_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
             ON CONFLICT (id) DO UPDATE SET
                 name = EXCLUDED.name,
+                provider = EXCLUDED.provider,
+                repo_url = EXCLUDED.repo_url,
+                package_name = EXCLUDED.package_name,
                 api_base_url = EXCLUDED.api_base_url,
                 branch_pattern = EXCLUDED.branch_pattern,
+                target_id = EXCLUDED.target_id,
+                target_name = EXCLUDED.target_name,
+                secret_hash = EXCLUDED.secret_hash,
+                secret_plain = EXCLUDED.secret_plain,
                 status_token = EXCLUDED.status_token,
                 scratch_on_pr = EXCLUDED.scratch_on_pr,
+                scratch_on_push = EXCLUDED.scratch_on_push,
                 enabled = EXCLUDED.enabled
             "#,
         )
@@ -756,6 +768,7 @@ impl Db {
         .bind(&w.name)
         .bind(&w.provider)
         .bind(&w.repo_url)
+        .bind(&w.package_name)
         .bind(&w.api_base_url)
         .bind(&w.branch_pattern)
         .bind(target_id)
@@ -764,10 +777,19 @@ impl Db {
         .bind(&w.secret)
         .bind(&w.status_token)
         .bind(w.scratch_on_pr)
+        .bind(w.scratch_on_push)
         .bind(w.enabled)
         .bind(w.created_at)
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    pub async fn delete_webhook(&self, id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM webhooks WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -1095,9 +1117,9 @@ impl Db {
     pub async fn load_webhooks(&self) -> Result<Vec<WebhookRecord>, sqlx::Error> {
         let rows = sqlx::query(
             r#"
-            SELECT w.id, w.name, w.provider, w.repo_url, w.api_base_url, w.branch_pattern,
+            SELECT w.id, w.name, w.provider, w.repo_url, w.package_name, w.api_base_url, w.branch_pattern,
                    COALESCE(NULLIF(w.target_name, ''), tg.name) AS target_name,
-                   w.secret_plain, w.status_token, w.scratch_on_pr, w.enabled, w.created_at
+                   w.secret_plain, w.status_token, w.scratch_on_pr, w.scratch_on_push, w.enabled, w.created_at
             FROM webhooks w
             JOIN targets tg ON tg.id = w.target_id
             ORDER BY w.created_at ASC
@@ -1112,12 +1134,14 @@ impl Db {
                 name: r.get("name"),
                 provider: r.get("provider"),
                 repo_url: r.get("repo_url"),
+                package_name: r.get("package_name"),
                 api_base_url: r.get("api_base_url"),
                 branch_pattern: r.get("branch_pattern"),
                 target_name: r.get("target_name"),
                 secret: r.get("secret_plain"),
                 status_token: r.get("status_token"),
                 scratch_on_pr: r.get("scratch_on_pr"),
+                scratch_on_push: r.get("scratch_on_push"),
                 enabled: r.get("enabled"),
                 created_at: r.get("created_at"),
             })

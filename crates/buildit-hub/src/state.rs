@@ -245,6 +245,9 @@ pub struct WebhookRecord {
     pub name: String,
     pub provider: String,
     pub repo_url: String,
+    /// Optional explicit package name when it differs from the repository name.
+    #[serde(default)]
+    pub package_name: Option<String>,
     /// Optional explicit VCS API base URL for self-hosted GitHub Enterprise / GitLab / Gitea.
     #[serde(default)]
     pub api_base_url: Option<String>,
@@ -254,9 +257,59 @@ pub struct WebhookRecord {
     pub secret: String,
     #[serde(skip_serializing, default)]
     pub status_token: Option<String>,
+    #[serde(default = "default_true")]
     pub scratch_on_pr: bool,
+    #[serde(default = "default_true")]
+    pub scratch_on_push: bool,
     pub enabled: bool,
     pub created_at: DateTime<Utc>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Public API representation of a webhook rule (never includes secrets).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookDto {
+    pub id: Uuid,
+    pub name: String,
+    pub provider: String,
+    pub repo_url: String,
+    pub package_name: Option<String>,
+    pub api_base_url: Option<String>,
+    pub branch_pattern: String,
+    pub target_name: String,
+    pub has_status_token: bool,
+    pub scratch_on_pr: bool,
+    pub scratch_on_push: bool,
+    pub enabled: bool,
+    pub callback_path: String,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<&WebhookRecord> for WebhookDto {
+    fn from(w: &WebhookRecord) -> Self {
+        Self {
+            id: w.id,
+            name: w.name.clone(),
+            provider: w.provider.clone(),
+            repo_url: w.repo_url.clone(),
+            package_name: w.package_name.clone(),
+            api_base_url: w.api_base_url.clone(),
+            branch_pattern: w.branch_pattern.clone(),
+            target_name: w.target_name.clone(),
+            has_status_token: w
+                .status_token
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()),
+            scratch_on_pr: w.scratch_on_pr,
+            scratch_on_push: w.scratch_on_push,
+            enabled: w.enabled,
+            callback_path: format!("/api/v1/webhooks/{}/{}", w.provider, w.id),
+            created_at: w.created_at,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
