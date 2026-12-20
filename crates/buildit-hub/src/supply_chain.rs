@@ -438,6 +438,7 @@ mod tests {
                 kind: "pkg".into(),
                 size_bytes: 12345,
                 sha256: "0123456789abcdef".into(),
+                unsigned_sha256: None,
                 signed: true,
                 download_url: "/artifacts/1/sample-pkg-0.1.0-r0.apk".into(),
             }],

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use buildit_core::{
     AuthProvider, BuildManifest, BuildState, CompileCacheMode, ContainerRuntime, DistroProfile,
-    EnvImageRecord, LogEntry, ProxyConfig, RepoSnapshotRecord, Role, RuntimeConfig,
+    EnvImageRecord, InternalRepoDef, LogEntry, ProxyConfig, RepoSnapshotRecord, Role, RuntimeConfig,
     SignerFileConfig, SourcePrepOverride, SourceType,
 };
 use buildit_distro::load_profiles_dir;
@@ -106,8 +106,18 @@ pub struct BuildArtifactDto {
     pub kind: String,
     pub size_bytes: u64,
     pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned_sha256: Option<String>,
     pub signed: bool,
     pub download_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinnedEnvSnapshot {
+    pub base_repo_snapshot_id: String,
+    pub repo_snapshot_id: String,
+    #[serde(default)]
+    pub internal_repos: Vec<InternalRepoDef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,6 +133,8 @@ pub struct BuildTaskRecord {
     pub extra_deps: Vec<String>,
     #[serde(default)]
     pub source_prep: Option<SourcePrepOverride>,
+    #[serde(default)]
+    pub pinned_env: Option<PinnedEnvSnapshot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -39,7 +39,8 @@ use crate::orchestration::{
 use crate::repro::{ReproReport, compare_builds};
 use crate::state::{
     ApiTokenRecord, AppState, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord,
-    ProfileDto, TagPackageRecord, TagRecord, TargetRecord, WebhookRecord, WorkerRecord,
+    PinnedEnvSnapshot, ProfileDto, TagPackageRecord, TagRecord, TargetRecord, WebhookRecord,
+    WorkerRecord,
 };
 use crate::supply_chain::{
     generate_cyclonedx_sbom, generate_slsa_provenance, generate_spdx_sbom,
@@ -796,6 +797,71 @@ async fn stage_artifacts_for_signing(
     paths
 }
 
+async fn copy_signed_artifacts_to_store(
+    state: &AppState,
+    build_id: Uuid,
+    repo_root: &StdPath,
+    arch: &str,
+    mark_signed: bool,
+) {
+    let artifacts_snap = state
+        .builds
+        .read()
+        .await
+        .iter()
+        .find(|b| b.id == build_id)
+        .map(|b| b.artifacts.clone())
+        .unwrap_or_default();
+
+    let mut updates: Vec<(String, Option<String>, String, u64)> = Vec::new();
+    for a in &artifacts_snap {
+        if !matches!(a.kind.as_str(), "pkg" | "debug" | "src") {
+            continue;
+        }
+        let candidates = [
+            repo_root.join("SRPMS").join(&a.filename),
+            repo_root.join("noarch").join(&a.filename),
+            repo_root.join("Packages").join(&a.filename),
+            repo_root.join(arch).join(&a.filename),
+            repo_root.join(&a.filename),
+        ];
+        let Some(signed_path) = candidates.into_iter().find(|p| p.is_file()) else {
+            continue;
+        };
+        let Ok(bytes) = tokio::fs::read(&signed_path).await else {
+            continue;
+        };
+        let signed_sha = hex::encode(Sha256::digest(&bytes));
+        let key = format!("build-artifacts/{build_id}/{}", a.filename);
+        if state.store.put_bytes(&key, &bytes).await.is_ok() {
+            let unsigned_sha = a.unsigned_sha256.clone().or_else(|| Some(a.sha256.clone()));
+            updates.push((
+                a.filename.clone(),
+                unsigned_sha,
+                signed_sha,
+                bytes.len() as u64,
+            ));
+        }
+    }
+
+    if updates.is_empty() {
+        return;
+    }
+    let mut builds = state.builds.write().await;
+    if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+        for (fname, unsigned_sha, signed_sha, size_bytes) in updates {
+            if let Some(a) = b.artifacts.iter_mut().find(|a| a.filename == fname) {
+                a.unsigned_sha256 = unsigned_sha;
+                a.sha256 = signed_sha;
+                a.size_bytes = size_bytes;
+                if mark_signed {
+                    a.signed = true;
+                }
+            }
+        }
+    }
+}
+
 async fn sync_repo_dir_to_store(state: &AppState, repo_root: &StdPath, prefix: &str) {
     if state.cfg.s3.is_none() {
         return;
@@ -1117,6 +1183,7 @@ struct EnqueueBuildParams {
     is_scratch: bool,
     compile_cache_mode: CompileCacheMode,
     source_prep: Option<SourcePrepOverride>,
+    pinned_env: Option<PinnedEnvSnapshot>,
     actor: String,
 }
 
@@ -1136,6 +1203,7 @@ async fn enqueue_build(
         is_scratch,
         compile_cache_mode,
         source_prep,
+        pinned_env,
         actor,
     } = params;
 
@@ -1318,6 +1386,7 @@ async fn enqueue_build(
         created_at: Utc::now(),
         extra_deps: build_deps.clone(),
         source_prep,
+        pinned_env,
     };
     state.tasks.write().await.push(task.clone());
     if let Some(db) = &state.db {
@@ -1425,6 +1494,7 @@ async fn submit_build(
             is_scratch: req.is_scratch,
             compile_cache_mode: req.compile_cache_mode,
             source_prep: req.source_prep,
+            pinned_env: None,
             actor: p.subject,
         },
     )
@@ -1505,6 +1575,7 @@ async fn upload_build(
             is_scratch,
             compile_cache_mode: CompileCacheMode::Strict,
             source_prep: None,
+            pinned_env: None,
             actor: p.subject,
         },
     )
@@ -1592,6 +1663,7 @@ async fn rebuild_build(
             is_scratch: true,
             compile_cache_mode: CompileCacheMode::Strict,
             source_prep: None,
+            pinned_env: None,
             actor: p.subject,
         },
     )
@@ -1768,12 +1840,18 @@ async fn verify_build_repro(
         return Ok((StatusCode::OK, Json(json!({ "report": report }))));
     }
 
-    // Trigger a scratch verification rebuild and link it to original build.
+    // Trigger a scratch verification rebuild pinned to the original build's
+    // resolved commit and repository snapshot, and link it to the original build.
     let deps = orig
         .manifest
         .as_ref()
         .map(|m| m.resolved_build_deps.clone())
         .unwrap_or_default();
+    let pinned_env = orig.manifest.as_ref().map(|m| PinnedEnvSnapshot {
+        base_repo_snapshot_id: m.base_repo_snapshot_id.clone(),
+        repo_snapshot_id: m.repo_snapshot_id.clone(),
+        internal_repos: m.internal_repos.clone(),
+    });
     let rebuild = enqueue_build(
         state.clone(),
         EnqueueBuildParams {
@@ -1788,6 +1866,7 @@ async fn verify_build_repro(
             is_scratch: true,
             compile_cache_mode: CompileCacheMode::Strict,
             source_prep: None,
+            pinned_env,
             actor: p.subject,
         },
     )
@@ -2216,33 +2295,43 @@ async fn lease_task(
         .map(|t| t.build_tag.clone())
         .unwrap_or_else(|| format!("{}-build", build.distro_profile_id));
 
-    let snapshot = if let Some(p) = &pdto {
-        Some(
-            crate::repo_snapshot::resolve_or_refresh_snapshot(
-                &state,
-                &p.profile,
-                &build_tag,
-                &leased.arch,
-                false,
-                false,
+    let (base_repo_snapshot_id, repo_snapshot_id, internal_repos) =
+        if let Some(pinned) = &leased.pinned_env {
+            (
+                pinned.base_repo_snapshot_id.clone(),
+                pinned.repo_snapshot_id.clone(),
+                pinned.internal_repos.clone(),
             )
-            .await,
-        )
-    } else {
-        None
-    };
-    let base_repo_snapshot_id = snapshot
-        .as_ref()
-        .map(|s| s.base_snapshot_id.clone())
-        .unwrap_or_else(|| format!("base-snap-{}-0001", build.distro_profile_id));
-    let repo_snapshot_id = snapshot
-        .as_ref()
-        .map(|s| s.id.clone())
-        .unwrap_or_else(|| format!("snap-{}-0001", build.distro_profile_id));
-    let internal_repos = snapshot
-        .as_ref()
-        .map(|s| s.internal_repos.clone())
-        .unwrap_or_default();
+        } else {
+            let snapshot = if let Some(p) = &pdto {
+                Some(
+                    crate::repo_snapshot::resolve_or_refresh_snapshot(
+                        &state,
+                        &p.profile,
+                        &build_tag,
+                        &leased.arch,
+                        false,
+                        false,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let base = snapshot
+                .as_ref()
+                .map(|s| s.base_snapshot_id.clone())
+                .unwrap_or_else(|| format!("base-snap-{}-0001", build.distro_profile_id));
+            let snap = snapshot
+                .as_ref()
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| format!("snap-{}-0001", build.distro_profile_id));
+            let internal = snapshot
+                .as_ref()
+                .map(|s| s.internal_repos.clone())
+                .unwrap_or_default();
+            (base, snap, internal)
+        };
 
     let mut effective_source_prep: Option<SourcePrepOverride> = None;
     if let Some(pkg) = state
@@ -2428,7 +2517,8 @@ async fn upload_task_artifact(
             arch,
             kind: resolved_kind,
             size_bytes: bytes.len() as u64,
-            sha256: actual_sha,
+            sha256: actual_sha.clone(),
+            unsigned_sha256: Some(actual_sha),
             signed: false,
             download_url: format!("/artifacts/{build_id}/{safe_name}"),
         });
@@ -2642,99 +2732,192 @@ async fn complete_task(
         }
     }
 
-    // Isolated signing & repository indexing for formal builds!
-    if !build_snap.is_scratch
-        && let Some(pdto) = profile_dto
-    {
-        let dest_tag = state
-            .targets
-            .read()
-            .await
-            .iter()
-            .find(|t| t.name == build_snap.target_name)
-            .map(|t| t.dest_tag.clone())
-            .unwrap_or_else(|| "candidate".into());
-
+    // Always sign artifacts in the isolated signer runtime (both formal and
+    // scratch builds), persisting signed bytes back to build-artifacts/{id}/.
+    // Only formal builds publish to and index the target's destination tag repo.
+    if let Some(pdto) = profile_dto {
         let artifact_paths =
             stage_artifacts_for_signing(&state, build_id, &build_snap.artifacts).await;
+        let should_mark_signed = pdto.profile.repo.sign_algo != SignAlgo::None;
 
-        let repo_root = state
-            .cfg
-            .data_dir
-            .join("repo")
-            .join(&build_snap.distro_profile_id)
-            .join(&dest_tag);
-
-        state
-            .append_log(
-                build_id,
-                "sign",
-                "system",
-                format!(
-                    "[signer] running isolated signing & repo indexing for {} -> {dest_tag}",
-                    build_snap.nvr
-                ),
-            )
-            .await;
-
-        match sign_and_index_for_profile(&state, &pdto, &artifact_paths, &repo_root, &manifest.arch)
-            .await
-        {
-            Ok(signed) => {
-                let prefix = format!("repo/{}/{dest_tag}", build_snap.distro_profile_id);
-                sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
-                info!(build_id = %build_id, index_sha = %signed.index_sha256, "isolated sign & repo index complete");
-                state
-                    .append_log(
-                        build_id,
-                        "repo",
-                        "system",
-                        format!(
-                            "[repo] signed {} artifacts & indexed (sha256={})",
-                            signed.signed_files.len(),
-                            &signed.index_sha256[..16]
-                        ),
-                    )
-                    .await;
-                let dest_tag_for_snap = dest_tag.clone();
-                let mut builds = state.builds.write().await;
-                if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
-                    b.state = BuildState::Succeeded;
-                    b.repo_index_sha256 = Some(signed.index_sha256);
-                    b.tags = vec![dest_tag];
-                    for a in &mut b.artifacts {
-                        a.signed = true;
-                    }
-                    b.finished_at = Some(Utc::now());
-                }
-                drop(builds);
-                // Refresh internal repo snapshot for the destination tag so downstream
-                // builds (including Chain Build nodes) immediately observe the new index.
-                let _ = crate::repo_snapshot::resolve_or_refresh_snapshot(
-                    &state,
-                    &pdto.profile,
-                    &dest_tag_for_snap,
-                    &manifest.arch,
-                    false,
-                    false,
+        if artifact_paths.is_empty() {
+            let mut builds = state.builds.write().await;
+            if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+                b.state = BuildState::Succeeded;
+                b.finished_at = Some(Utc::now());
+            }
+        } else if build_snap.is_scratch {
+            let repo_root = state
+                .cfg
+                .data_dir
+                .join("scratch-sign")
+                .join(build_id.to_string());
+            state
+                .append_log(
+                    build_id,
+                    "sign",
+                    "system",
+                    format!(
+                        "[signer] running isolated signing for scratch build {} (not published to any tag repo)",
+                        build_snap.nvr
+                    ),
                 )
                 .await;
-            }
-            Err(e) => {
-                error!(build_id = %build_id, error = %e, "isolated sign/index failed");
-                state
-                    .append_log(build_id, "sign", "stderr", format!("[signer] ERROR: {e}"))
+
+            let sign_res = sign_and_index_for_profile(
+                &state,
+                &pdto,
+                &artifact_paths,
+                &repo_root,
+                &manifest.arch,
+            )
+            .await;
+            match sign_res {
+                Ok(signed) => {
+                    copy_signed_artifacts_to_store(
+                        &state,
+                        build_id,
+                        &repo_root,
+                        &manifest.arch,
+                        should_mark_signed,
+                    )
                     .await;
-                let mut builds = state.builds.write().await;
-                if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
-                    b.state = BuildState::Failed;
-                    b.error_summary = Some(e.to_string());
-                    b.finished_at = Some(Utc::now());
+                    let _ = tokio::fs::remove_dir_all(&repo_root).await;
+                    info!(build_id = %build_id, count = signed.signed_files.len(), "isolated scratch signing complete");
+                    state
+                        .append_log(
+                            build_id,
+                            "sign",
+                            "system",
+                            format!(
+                                "[signer] signed {} scratch artifact(s) (not published to any tag repo)",
+                                signed.signed_files.len()
+                            ),
+                        )
+                        .await;
+                    let mut builds = state.builds.write().await;
+                    if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+                        b.state = BuildState::Succeeded;
+                        b.finished_at = Some(Utc::now());
+                    }
                 }
-                return Err((
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": e.to_string() })),
-                ));
+                Err(e) => {
+                    let _ = tokio::fs::remove_dir_all(&repo_root).await;
+                    error!(build_id = %build_id, error = %e, "isolated scratch signing failed");
+                    state
+                        .append_log(build_id, "sign", "stderr", format!("[signer] ERROR: {e}"))
+                        .await;
+                    let mut builds = state.builds.write().await;
+                    if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+                        b.state = BuildState::Failed;
+                        b.error_summary = Some(e.to_string());
+                        b.finished_at = Some(Utc::now());
+                    }
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": e.to_string() })),
+                    ));
+                }
+            }
+        } else {
+            let dest_tag = state
+                .targets
+                .read()
+                .await
+                .iter()
+                .find(|t| t.name == build_snap.target_name)
+                .map(|t| t.dest_tag.clone())
+                .unwrap_or_else(|| "candidate".into());
+
+            let repo_root = state
+                .cfg
+                .data_dir
+                .join("repo")
+                .join(&build_snap.distro_profile_id)
+                .join(&dest_tag);
+
+            state
+                .append_log(
+                    build_id,
+                    "sign",
+                    "system",
+                    format!(
+                        "[signer] running isolated signing & repo indexing for {} -> {dest_tag}",
+                        build_snap.nvr
+                    ),
+                )
+                .await;
+
+            match sign_and_index_for_profile(
+                &state,
+                &pdto,
+                &artifact_paths,
+                &repo_root,
+                &manifest.arch,
+            )
+            .await
+            {
+                Ok(signed) => {
+                    copy_signed_artifacts_to_store(
+                        &state,
+                        build_id,
+                        &repo_root,
+                        &manifest.arch,
+                        should_mark_signed,
+                    )
+                    .await;
+                    let prefix = format!("repo/{}/{dest_tag}", build_snap.distro_profile_id);
+                    sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
+                    info!(build_id = %build_id, index_sha = %signed.index_sha256, "isolated sign & repo index complete");
+                    state
+                        .append_log(
+                            build_id,
+                            "repo",
+                            "system",
+                            format!(
+                                "[repo] signed {} artifacts & indexed (sha256={})",
+                                signed.signed_files.len(),
+                                &signed.index_sha256[..16]
+                            ),
+                        )
+                        .await;
+                    let dest_tag_for_snap = dest_tag.clone();
+                    let mut builds = state.builds.write().await;
+                    if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+                        b.state = BuildState::Succeeded;
+                        b.repo_index_sha256 = Some(signed.index_sha256);
+                        b.tags = vec![dest_tag];
+                        b.finished_at = Some(Utc::now());
+                    }
+                    drop(builds);
+                    // Refresh internal repo snapshot for the destination tag so downstream
+                    // builds (including Chain Build nodes) immediately observe the new index.
+                    let _ = crate::repo_snapshot::resolve_or_refresh_snapshot(
+                        &state,
+                        &pdto.profile,
+                        &dest_tag_for_snap,
+                        &manifest.arch,
+                        false,
+                        false,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    error!(build_id = %build_id, error = %e, "isolated sign/index failed");
+                    state
+                        .append_log(build_id, "sign", "stderr", format!("[signer] ERROR: {e}"))
+                        .await;
+                    let mut builds = state.builds.write().await;
+                    if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+                        b.state = BuildState::Failed;
+                        b.error_summary = Some(e.to_string());
+                        b.finished_at = Some(Utc::now());
+                    }
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": e.to_string() })),
+                    ));
+                }
             }
         }
     } else {
@@ -2977,6 +3160,7 @@ async fn receive_webhook(
             is_scratch: hook.scratch_on_pr,
             compile_cache_mode: CompileCacheMode::Strict,
             source_prep: None,
+            pinned_env: None,
             actor: format!("webhook:{provider}"),
         },
     )
@@ -3573,6 +3757,7 @@ async fn create_chain(
                     is_scratch: false,
                     compile_cache_mode: CompileCacheMode::Strict,
                     source_prep: None,
+                    pinned_env: None,
                     actor: p.subject.clone(),
                 },
             )
@@ -3854,6 +4039,7 @@ async fn create_mass_rebuild(
                     is_scratch: true,
                     compile_cache_mode: CompileCacheMode::Strict,
                     source_prep: None,
+                    pinned_env: None,
                     actor: p.subject.clone(),
                 },
             )
@@ -4007,6 +4193,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                 is_scratch: false,
                 compile_cache_mode: CompileCacheMode::Strict,
                 source_prep: None,
+                pinned_env: None,
                 actor,
             },
         )
@@ -4138,6 +4325,7 @@ async fn on_build_terminal(state: AppState, build_id: Uuid, succeeded: bool) {
                     is_scratch: true,
                     compile_cache_mode: CompileCacheMode::Strict,
                     source_prep: None,
+                    pinned_env: None,
                     actor: actor.clone(),
                 },
             )

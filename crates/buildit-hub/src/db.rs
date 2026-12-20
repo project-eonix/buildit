@@ -636,7 +636,10 @@ impl Db {
     }
 
     pub async fn upsert_task(&self, t: &BuildTaskRecord) -> Result<(), sqlx::Error> {
-        let payload_json = serde_json::json!({ "source_prep": t.source_prep });
+        let payload_json = serde_json::json!({
+            "source_prep": t.source_prep,
+            "pinned_env": t.pinned_env,
+        });
         sqlx::query(
             r#"
             INSERT INTO tasks (
@@ -974,6 +977,10 @@ impl Db {
                     .get("source_prep")
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok());
+                let pinned_env = payload
+                    .get("pinned_env")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok());
                 BuildTaskRecord {
                     id: r.get("id"),
                     build_id: r.get("build_id"),
@@ -985,6 +992,7 @@ impl Db {
                     created_at: r.get("created_at"),
                     extra_deps: r.get("extra_deps"),
                     source_prep,
+                    pinned_env,
                 }
             })
             .collect())

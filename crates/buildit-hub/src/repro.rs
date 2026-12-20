@@ -66,18 +66,35 @@ pub async fn compare_builds(
     let mut diffs = Vec::new();
     let mut diffoscope_chunks = Vec::new();
     let mut matched_count = 0usize;
+    let mut exact_count = 0usize;
 
     for (arch, filename) in &all_keys {
         let a = orig_map.get(&(arch.clone(), filename.clone())).copied();
         let b = rebuild_map.get(&(arch.clone(), filename.clone())).copied();
         match (a, b) {
             (Some(oa), Some(rb)) => {
-                let matched = oa.sha256 == rb.sha256;
+                let exact_matched = oa.sha256 == rb.sha256;
+                let unsigned_matched = matches!(
+                    (&oa.unsigned_sha256, &rb.unsigned_sha256),
+                    (Some(u1), Some(u2)) if u1 == u2
+                );
+                let matched = exact_matched || unsigned_matched;
+                if exact_matched {
+                    exact_count += 1;
+                }
                 if matched {
                     matched_count += 1;
                 }
-                let diff_summary = if matched {
+                let diff_summary = if exact_matched {
                     format!("bit-for-bit identical ({} bytes)", oa.size_bytes)
+                } else if unsigned_matched {
+                    let usha = oa.unsigned_sha256.as_deref().unwrap_or_default();
+                    format!(
+                        "unsigned build output identical (sha256={}); signed bytes differ ({} vs {})",
+                        &usha[..usha.len().min(12)],
+                        &oa.sha256[..oa.sha256.len().min(12)],
+                        &rb.sha256[..rb.sha256.len().min(12)],
+                    )
                 } else {
                     if let Some(ds) = try_diffoscope(
                         store,
@@ -132,8 +149,16 @@ pub async fn compare_builds(
     let reproducible = !diffs.is_empty() && matched_count == diffs.len();
     let summary = if diffs.is_empty() {
         "no package artifacts found to compare".into()
+    } else if reproducible && exact_count == diffs.len() {
+        format!(
+            "REPRODUCIBLE: {matched_count}/{} artifacts matched bit-for-bit",
+            diffs.len()
+        )
     } else if reproducible {
-        format!("REPRODUCIBLE: {matched_count}/{} artifacts matched bit-for-bit", diffs.len())
+        format!(
+            "REPRODUCIBLE: {matched_count}/{} artifacts matched (unsigned output identical; signatures differ)",
+            diffs.len()
+        )
     } else {
         format!(
             "NON-REPRODUCIBLE: {matched_count}/{} artifacts matched bit-for-bit",
@@ -217,6 +242,7 @@ mod tests {
                 kind: "pkg".into(),
                 size_bytes: 512,
                 sha256: sha.into(),
+                unsigned_sha256: None,
                 signed: true,
                 download_url: "/artifacts/x/sample-pkg.rpm".into(),
             }],
@@ -244,5 +270,14 @@ mod tests {
         let r_bad = compare_builds(&b1, &b3, &store).await;
         assert!(!r_bad.reproducible);
         assert!(!r_bad.artifact_diffs[0].matched);
+
+        let mut b_sig_a = make_build("1111111111111111");
+        b_sig_a.artifacts[0].unsigned_sha256 = Some("cccccccccccccccc".into());
+        let mut b_sig_b = make_build("2222222222222222");
+        b_sig_b.artifacts[0].unsigned_sha256 = Some("cccccccccccccccc".into());
+        let r_unsigned = compare_builds(&b_sig_a, &b_sig_b, &store).await;
+        assert!(r_unsigned.reproducible);
+        assert!(r_unsigned.artifact_diffs[0].matched);
+        assert!(r_unsigned.summary.contains("unsigned output identical"));
     }
 }
