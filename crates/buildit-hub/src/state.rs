@@ -482,6 +482,7 @@ impl AppState {
         }
         if let Ok(rows) = db.load_tasks().await {
             *self.tasks.write().await = rows;
+            self.reap_orphaned_hub_tasks().await;
         }
         if let Ok(rows) = db.load_workers().await {
             *self.workers.write().await = rows;
@@ -702,6 +703,51 @@ impl AppState {
         Vec::new()
     }
 
+    /// Mark in-process Hub tasks left in `running` state by a previous process
+    /// restart as `failed` so they do not hang indefinitely in the UI.
+    pub async fn reap_orphaned_hub_tasks(&self) -> usize {
+        let now = Utc::now();
+        let reaped: Vec<BuildTaskRecord> = {
+            let mut tasks = self.tasks.write().await;
+            let mut out = Vec::new();
+            for t in tasks.iter_mut() {
+                if Self::is_orphaned_hub_task(t) {
+                    t.state = "failed".into();
+                    t.stage = Some("interrupted".into());
+                    t.error_message = Some("interrupted by hub restart".into());
+                    t.finished_at = Some(now);
+                    out.push(t.clone());
+                }
+            }
+            out
+        };
+        if let Some(db) = &self.db {
+            for t in &reaped {
+                if let Err(e) = db.upsert_task(t).await {
+                    tracing::warn!(
+                        task_id = %t.id,
+                        error = %e,
+                        "failed to persist reaped orphaned hub task"
+                    );
+                }
+            }
+        }
+        if !reaped.is_empty() {
+            tracing::warn!(
+                count = reaped.len(),
+                "reaped orphaned in-process hub task(s) from previous restart"
+            );
+        }
+        reaped.len()
+    }
+
+    pub(crate) fn is_orphaned_hub_task(t: &BuildTaskRecord) -> bool {
+        t.state == "running"
+            && t.worker_id.is_none()
+            && t.lease_expires_at.is_none()
+            && t.kind != "build"
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn start_hub_task(
         &self,
@@ -920,5 +966,115 @@ impl AppState {
                 tracing::info!(updated, "backfilled missing env image sizes from OCI registry");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_task(
+        kind: &str,
+        state: &str,
+        worker_id: Option<Uuid>,
+        lease_expires_at: Option<DateTime<Utc>>,
+    ) -> BuildTaskRecord {
+        let now = Utc::now();
+        BuildTaskRecord {
+            id: Uuid::new_v4(),
+            build_id: None,
+            parent_task_id: None,
+            kind: kind.into(),
+            method: "test".into(),
+            owner: "scheduler".into(),
+            label: "test".into(),
+            stage: Some(state.into()),
+            arch: "hub".into(),
+            state: state.into(),
+            worker_id,
+            lease_expires_at,
+            payload_json: serde_json::json!({}),
+            result_json: serde_json::json!({}),
+            error_message: None,
+            created_at: now,
+            started_at: Some(now),
+            finished_at: None,
+            extra_deps: Vec::new(),
+            source_prep: None,
+            pinned_env: None,
+            skip_prep: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn reaps_only_orphaned_in_process_hub_tasks() {
+        let data_dir = std::env::temp_dir().join(format!("buildit-reap-{}", Uuid::new_v4()));
+        let state = AppState::bootstrap(
+            std::env::temp_dir(),
+            HubConfig {
+                registry: "localhost:5000".into(),
+                registry_insecure: true,
+                data_dir: data_dir.clone(),
+                signer: buildit_core::SignerFileConfig::default(),
+                runtime: buildit_core::RuntimeConfig::default(),
+                public_base_url: None,
+                internal_repo_base_url: "http://127.0.0.1:8080".into(),
+                task_lease_secs: 60,
+                worker_stale_after_secs: 120,
+                auth_required: false,
+                real_workers: true,
+                s3: None,
+                oidc: None,
+                sso_user_header: None,
+                sso_groups_header: "x-forwarded-groups".into(),
+                proxy: buildit_core::ProxyConfig::default(),
+            },
+            "test-token".into(),
+            None,
+        );
+
+        let orphan_refresh = sample_task("repo_refresh", "running", None, None);
+        let orphan_repo = sample_task("repo", "running", None, None);
+        let worker_build = sample_task(
+            "build",
+            "running",
+            Some(Uuid::new_v4()),
+            Some(Utc::now()),
+        );
+        let queued_build = sample_task("build", "queued", None, None);
+        let done_hub = sample_task("repo_refresh", "succeeded", None, None);
+
+        *state.tasks.write().await = vec![
+            orphan_refresh.clone(),
+            orphan_repo.clone(),
+            worker_build.clone(),
+            queued_build.clone(),
+            done_hub.clone(),
+        ];
+
+        let count = state.reap_orphaned_hub_tasks().await;
+        assert_eq!(count, 2);
+
+        let tasks = state.tasks.read().await;
+        for id in [orphan_refresh.id, orphan_repo.id] {
+            let t = tasks.iter().find(|t| t.id == id).unwrap();
+            assert_eq!(t.state, "failed");
+            assert_eq!(t.stage.as_deref(), Some("interrupted"));
+            assert_eq!(t.error_message.as_deref(), Some("interrupted by hub restart"));
+            assert!(t.finished_at.is_some());
+        }
+        assert_eq!(
+            tasks.iter().find(|t| t.id == worker_build.id).unwrap().state,
+            "running"
+        );
+        assert_eq!(
+            tasks.iter().find(|t| t.id == queued_build.id).unwrap().state,
+            "queued"
+        );
+        assert_eq!(
+            tasks.iter().find(|t| t.id == done_hub.id).unwrap().state,
+            "succeeded"
+        );
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
