@@ -113,3 +113,26 @@ remain strictly in environment variables:
   with PVC `subPath` mounts (StatefulSet RWO with node affinity or RWX) and a
   rootless `moby/buildkit:rootless` service for Stage 1 OCI builds. Signing
   private key Secrets mount exclusively into ephemeral offline Signer Pods.
+
+## 6. Stateless `data_dir` in S3 Mode
+
+When `s3` object storage is configured on `buildit-hub`, PostgreSQL and the
+S3 bucket are the authoritative sources of state:
+
+- Internal repository snapshot discovery (`discover_internal_repos`) reads
+  repository index metadata through `ArtifactStore` rather than scanning local
+  `data_dir`.
+- Publish, promote, and side-tag merge operations acquire a per-`(distro, tag)`
+  in-process lock, pull existing `repo/<distro>/<tag>/` objects from S3 into a
+  temporary directory under `data_dir/tmp/`, run signing and indexing there,
+  sync updated files back to S3 (skipping `.buildit-*` scratch dirs and
+  symlinks, uploading index manifests last), and remove the temporary directory
+  on exit. The Hub currently assumes a single replica because the per-tag lock
+  is in-process.
+- Build artifacts fetched from S3 for signing are staged under
+  `data_dir/tmp/` and cleaned up automatically when the operation finishes or
+  fails; Hub startup also sweeps stale `repo-*` and `stage-*` directories under
+  `data_dir/tmp/` left by an unclean shutdown.
+- In Docker mode, `data_dir` is disposable across Hub restarts. In Kubernetes
+  mode, `work_pvc` (defaulting `work_dir` to `data_dir`) remains purely as
+  per-task ephemeral staging shared between the Hub and signer Pods.
