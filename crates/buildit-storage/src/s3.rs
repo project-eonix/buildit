@@ -217,24 +217,31 @@ impl ArtifactStore for S3ArtifactStore {
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         let clean = prefix.trim_start_matches('/');
         let path = format!("/{}", self.bucket);
-        let resp = self
-            .send_signed(
-                Method::GET,
-                &path,
-                &[("list-type", "2"), ("prefix", clean)],
-                b"",
-            )
-            .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(StorageError::Backend(format!(
-                "s3 list '{clean}' failed: HTTP {status} {text}"
-            )));
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+        loop {
+            let mut query = vec![("list-type", "2"), ("prefix", clean)];
+            if let Some(tok) = continuation.as_deref() {
+                query.push(("continuation-token", tok));
+            }
+            let resp = self.send_signed(Method::GET, &path, &query, b"").await?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(StorageError::Backend(format!(
+                    "s3 list '{clean}' failed: HTTP {status} {text}"
+                )));
+            }
+            let xml = resp.text().await?;
+            keys.extend(parse_s3_list_keys(&xml));
+            if let Some(next) = parse_s3_next_continuation_token(&xml) {
+                continuation = Some(next);
+            } else {
+                break;
+            }
         }
-        let xml = resp.text().await?;
-        let mut keys = parse_s3_list_keys(&xml);
         keys.sort();
+        keys.dedup();
         Ok(keys)
     }
 
@@ -277,6 +284,34 @@ fn canonical_query(params: &[(&str, &str)]) -> String {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+pub(crate) fn parse_s3_next_continuation_token(xml: &str) -> Option<String> {
+    let is_truncated = xml
+        .find("<IsTruncated>")
+        .and_then(|start| {
+            let after = &xml[start + 13..];
+            after.find("</IsTruncated>").map(|end| after[..end].trim())
+        })
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    if !is_truncated {
+        return None;
+    }
+    let start = xml.find("<NextContinuationToken>")?;
+    let after = &xml[start + 23..];
+    let end = after.find("</NextContinuationToken>")?;
+    let token = after[..end]
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'");
+    if token.is_empty() {
+        None
+    } else {
+        Some(token)
+    }
 }
 
 pub(crate) fn parse_s3_list_keys(xml: &str) -> Vec<String> {
@@ -429,6 +464,52 @@ mod tests {
         assert_eq!(
             store.list_prefix("repo/").await.unwrap(),
             vec!["repo/f44/pkg.rpm".to_string()]
+        );
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn s3_list_prefix_paginates_truncated_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for page in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let first_line = req.lines().next().unwrap_or("");
+                let target = first_line.split_whitespace().nth(1).unwrap_or("");
+                let body = if page == 0 {
+                    assert!(!target.contains("continuation-token="));
+                    "<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok+1</NextContinuationToken><Contents><Key>repo/f44/b.rpm</Key></Contents></ListBucketResult>"
+                } else {
+                    assert!(target.contains("continuation-token=tok%2B1"));
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>repo/f44/a.rpm</Key></Contents></ListBucketResult>"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let store = S3ArtifactStore::new(
+            format!("http://{addr}"),
+            "test-bucket",
+            "us-east-1",
+            "buildit",
+            "secret",
+        );
+        let keys = store.list_prefix("repo/f44/").await.unwrap();
+        assert_eq!(
+            keys,
+            vec!["repo/f44/a.rpm".to_string(), "repo/f44/b.rpm".to_string()]
         );
         let _ = server.await;
     }
