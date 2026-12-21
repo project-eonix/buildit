@@ -186,6 +186,17 @@ async fn main() -> Result<()> {
         proxy: file_cfg.proxy.clone(),
     };
     let state = AppState::bootstrap(file_cfg.profiles_dir.clone(), cfg, admin_token, db);
+    // Sweep any leftover ephemeral staging/repo temp dirs from an unclean shutdown.
+    let tmp_dir = file_cfg.data_dir.join("tmp");
+    if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("repo-") || name.starts_with("stage-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
     state.ensure_storage_ready().await;
     state.hydrate_from_db().await;
     state.spawn_env_image_size_backfill();

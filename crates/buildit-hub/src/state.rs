@@ -387,6 +387,8 @@ pub struct AppState {
     pub logs: Arc<RwLock<HashMap<Uuid, Vec<LogEntry>>>>,
     pub task_logs: Arc<RwLock<HashMap<Uuid, Vec<LogEntry>>>>,
     pub log_channels: Arc<RwLock<HashMap<Uuid, broadcast::Sender<LogEntry>>>>,
+    /// Per-`(distro, tag)` locks serializing S3 pull/sign/index/push cycles.
+    pub repo_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl AppState {
@@ -569,7 +571,23 @@ impl AppState {
             logs: Arc::new(RwLock::new(HashMap::new())),
             task_logs: Arc::new(RwLock::new(HashMap::new())),
             log_channels: Arc::new(RwLock::new(HashMap::new())),
+            repo_locks: Arc::new(RwLock::new(HashMap::new())),
         }
+    }
+
+    pub async fn acquire_repo_lock(
+        &self,
+        distro_profile_id: &str,
+        tag: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = format!("{distro_profile_id}/{tag}");
+        let mutex = {
+            let mut map = self.repo_locks.write().await;
+            map.entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        mutex.lock_owned().await
     }
 
     pub async fn append_log(&self, build_id: Uuid, stage: &str, stream: &str, line: String) {

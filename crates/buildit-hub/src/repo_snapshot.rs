@@ -5,13 +5,13 @@
 //! eager base image builds.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::path::Path;
 use std::time::Duration;
 
 use buildit_core::{
     DistroFamily, DistroProfile, ExternalRepoDigest, InternalRepoDef, RepoSnapshotRecord,
     RepoSyncPolicy, RepositoryDef,
 };
+use buildit_storage::ArtifactStore;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
@@ -71,15 +71,15 @@ pub fn resolve_tag_chain(tags: &[crate::state::TagRecord], start_tag: &str) -> V
     ordered
 }
 
-fn sha256_file_if_exists(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+async fn sha256_store_key_if_exists(store: &dyn ArtifactStore, key: &str) -> Option<String> {
+    let bytes = store.get_bytes(key).await.ok()?;
     Some(hex::encode(Sha256::digest(&bytes)))
 }
 
 /// Discover non-empty internal tag repositories in `tag_chain` that already have
-/// a published repository index on disk.
-pub fn discover_internal_repos(
-    data_dir: &Path,
+/// a published repository index in the configured `ArtifactStore`.
+pub async fn discover_internal_repos(
+    store: &dyn ArtifactStore,
     internal_repo_base_url: &str,
     distro_profile_id: &str,
     family: DistroFamily,
@@ -90,15 +90,36 @@ pub fn discover_internal_repos(
     let base = internal_repo_base_url.trim_end_matches('/');
     let mut out = Vec::new();
     for (idx, tag) in tag_chain.iter().enumerate() {
-        let tag_dir = data_dir.join("repo").join(distro_profile_id).join(tag);
+        let prefix = format!("repo/{distro_profile_id}/{tag}");
         let index_digest = match family {
-            DistroFamily::Rpm => sha256_file_if_exists(&tag_dir.join("repodata").join("repomd.xml"))
-                .or_else(|| {
-                    sha256_file_if_exists(&tag_dir.join(arch).join("repodata").join("repomd.xml"))
-                }),
-            DistroFamily::Apk => sha256_file_if_exists(&tag_dir.join(arch).join("APKINDEX.tar.gz"))
-                .or_else(|| sha256_file_if_exists(&tag_dir.join("APKINDEX.tar.gz"))),
-            DistroFamily::Custom => sha256_file_if_exists(&tag_dir.join("SHA256SUMS")),
+            DistroFamily::Rpm => {
+                match sha256_store_key_if_exists(store, &format!("{prefix}/repodata/repomd.xml"))
+                    .await
+                {
+                    Some(d) => Some(d),
+                    None => {
+                        sha256_store_key_if_exists(
+                            store,
+                            &format!("{prefix}/{arch}/repodata/repomd.xml"),
+                        )
+                        .await
+                    }
+                }
+            }
+            DistroFamily::Apk => {
+                match sha256_store_key_if_exists(store, &format!("{prefix}/{arch}/APKINDEX.tar.gz"))
+                    .await
+                {
+                    Some(d) => Some(d),
+                    None => {
+                        sha256_store_key_if_exists(store, &format!("{prefix}/APKINDEX.tar.gz"))
+                            .await
+                    }
+                }
+            }
+            DistroFamily::Custom => {
+                sha256_store_key_if_exists(store, &format!("{prefix}/SHA256SUMS")).await
+            }
         };
         if let Some(hex_digest) = index_digest {
             let url = format!("{base}/repo/{distro_profile_id}/{tag}");
@@ -274,14 +295,15 @@ pub async fn resolve_or_refresh_snapshot(
     let tag_chain = resolve_tag_chain(&tags, tag_name);
     let pubkey_url = find_public_key_url(state, profile.family);
     let internal_repos = discover_internal_repos(
-        &state.cfg.data_dir,
+        state.store.as_ref(),
         &state.cfg.internal_repo_base_url,
         &distro_profile_id,
         profile.family,
         arch,
         &tag_chain,
         pubkey_url.as_deref(),
-    );
+    )
+    .await;
 
     let (base_snapshot_id, id) = compute_snapshot_ids(
         &distro_profile_id,
@@ -495,26 +517,139 @@ mod tests {
         assert_ne!(full1, full2);
     }
 
-    #[test]
-    fn discovers_non_empty_internal_repos_only() {
+    #[tokio::test]
+    async fn discovers_non_empty_internal_repos_only() {
         let dir = std::env::temp_dir().join(format!("buildit-snap-test-{}", uuid::Uuid::new_v4()));
-        let repodata = dir.join("repo/fedora-44/f44-build/repodata");
-        std::fs::create_dir_all(&repodata).unwrap();
-        std::fs::write(repodata.join("repomd.xml"), b"<repomd/>").unwrap();
+        let store = buildit_storage::LocalArtifactStore::new(&dir);
+        store
+            .put_bytes("repo/fedora-44/f44-build/repodata/repomd.xml", b"<repomd/>")
+            .await
+            .unwrap();
 
         let found = discover_internal_repos(
-            &dir,
+            &store,
             "http://host.docker.internal:8080",
             "fedora-44",
             DistroFamily::Rpm,
             "x86_64",
             &["f44-side".into(), "f44-build".into(), "f44-stable".into()],
             Some("http://host.docker.internal:8080/keys/rpm.pub"),
-        );
+        )
+        .await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].tag, "f44-build");
         assert_eq!(found[0].priority, 15);
         assert!(found[0].index_digest.starts_with("sha256:"));
+    }
+
+    struct MemoryOnlyStore {
+        objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    }
+
+    impl MemoryOnlyStore {
+        fn new() -> Self {
+            Self {
+                objects: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ArtifactStore for MemoryOnlyStore {
+        async fn put_bytes(
+            &self,
+            key: &str,
+            bytes: &[u8],
+        ) -> Result<buildit_storage::StoredObjectMeta, buildit_storage::StorageError> {
+            self.objects
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), bytes.to_vec());
+            Ok(buildit_storage::StoredObjectMeta {
+                key: key.to_string(),
+                size_bytes: bytes.len() as u64,
+                sha256: hex::encode(Sha256::digest(bytes)),
+            })
+        }
+
+        async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, buildit_storage::StorageError> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| buildit_storage::StorageError::Backend(format!("missing: {key}")))
+        }
+
+        async fn exists(&self, key: &str) -> Result<bool, buildit_storage::StorageError> {
+            Ok(self.objects.lock().unwrap().contains_key(key))
+        }
+
+        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, buildit_storage::StorageError> {
+            let mut out: Vec<String> = self
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect();
+            out.sort();
+            Ok(out)
+        }
+
+        fn resolve_local_path(&self, _key: &str) -> Option<std::path::PathBuf> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn discovers_internal_repos_from_remote_store_without_local_paths() {
+        let store = MemoryOnlyStore::new();
+        store
+            .put_bytes(
+                "repo/alpine-3.24/alpine-3.24-build/x86_64/APKINDEX.tar.gz",
+                b"apkindex-bytes",
+            )
+            .await
+            .unwrap();
+        store
+            .put_bytes(
+                "repo/custom-1/c1-release/SHA256SUMS",
+                b"deadbeef  pkg.tar\n",
+            )
+            .await
+            .unwrap();
+
+        let apk_found = discover_internal_repos(
+            &store,
+            "http://hub.local",
+            "alpine-3.24",
+            DistroFamily::Apk,
+            "x86_64",
+            &["alpine-3.24-build".into(), "alpine-3.24-release".into()],
+            Some("http://hub.local/keys/apk.pub"),
+        )
+        .await;
+        assert_eq!(apk_found.len(), 1);
+        assert_eq!(apk_found[0].tag, "alpine-3.24-build");
+        assert_eq!(
+            apk_found[0].index_digest,
+            format!("sha256:{}", hex::encode(Sha256::digest(b"apkindex-bytes")))
+        );
+
+        let custom_found = discover_internal_repos(
+            &store,
+            "http://hub.local",
+            "custom-1",
+            DistroFamily::Custom,
+            "x86_64",
+            &["c1-release".into()],
+            None,
+        )
+        .await;
+        assert_eq!(custom_found.len(), 1);
+        assert_eq!(custom_found[0].tag, "c1-release");
     }
 }

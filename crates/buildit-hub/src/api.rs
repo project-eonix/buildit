@@ -734,14 +734,8 @@ async fn promote_build(
             .find(|pr| pr.id == snapshot.distro_profile_id)
             .cloned()
     {
-        let paths = stage_artifacts_for_signing(&state, snapshot.id, &snapshot.artifacts).await;
-        if !paths.is_empty() {
-            let repo_root = state
-                .cfg
-                .data_dir
-                .join("repo")
-                .join(&snapshot.distro_profile_id)
-                .join(&dest_tag);
+        let staged = stage_artifacts_for_signing(&state, snapshot.id, &snapshot.artifacts).await;
+        if !staged.paths.is_empty() {
             let Some(arch) = snapshot
                 .arches
                 .first()
@@ -752,6 +746,16 @@ async fn promote_build(
                 let msg = "cannot determine target architecture for promotion".to_string();
                 state.fail_hub_task(task.id, msg.clone(), json!({})).await;
                 return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))));
+            };
+            let repo_work = match prepare_repo_work_dir(&state, &snapshot.distro_profile_id, &dest_tag).await {
+                Ok(w) => w,
+                Err(msg) => {
+                    state.fail_hub_task(task.id, msg.clone(), json!({})).await;
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": msg })),
+                    ));
+                }
             };
             let repo_task = state
                 .start_hub_task(
@@ -765,14 +769,30 @@ async fn promote_build(
                     json!({
                         "distro_profile_id": snapshot.distro_profile_id,
                         "tag": dest_tag,
-                        "artifact_count": paths.len(),
+                        "artifact_count": staged.paths.len(),
                     }),
                 )
                 .await;
-            match sign_and_index_for_profile(&state, &profile_dto, &paths, &repo_root, arch).await {
+            match sign_and_index_for_profile(
+                &state,
+                &profile_dto,
+                &staged.paths,
+                repo_work.path(),
+                arch,
+            )
+            .await
+            {
                 Ok(res) => {
                     let prefix = format!("repo/{}/{dest_tag}", snapshot.distro_profile_id);
-                    sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
+                    if let Err(msg) = sync_repo_dir_to_store(&state, repo_work.path(), &prefix).await {
+                        state.fail_hub_task(repo_task.id, msg.clone(), json!({})).await;
+                        state.fail_hub_task(task.id, msg.clone(), json!({})).await;
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": msg })),
+                        ));
+                    }
+                    drop(repo_work);
                     let snap = crate::repo_snapshot::resolve_or_refresh_snapshot(
                         &state,
                         &profile_dto.profile,
@@ -790,7 +810,7 @@ async fn promote_build(
                             "system",
                             format!(
                                 "[repo] indexed {} artifact(s) into {dest_tag} (index_sha256={}, snapshot={})",
-                                paths.len(),
+                                staged.paths.len(),
                                 &res.index_sha256[..res.index_sha256.len().min(16)],
                                 snap.id
                             ),
@@ -802,7 +822,7 @@ async fn promote_build(
                             json!({
                                 "index_sha256": res.index_sha256,
                                 "snapshot_id": snap.id,
-                                "artifact_count": paths.len(),
+                                "artifact_count": staged.paths.len(),
                             }),
                         )
                         .await;
@@ -867,30 +887,157 @@ async fn promote_build(
     Ok(Json(updated))
 }
 
-async fn stage_artifacts_for_signing(
+struct StagedArtifacts {
+    paths: Vec<PathBuf>,
+    temp_dirs: Vec<PathBuf>,
+}
+
+impl Drop for StagedArtifacts {
+    fn drop(&mut self) {
+        for dir in &self.temp_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+struct RepoWorkDir {
+    root: PathBuf,
+    cleanup_on_drop: bool,
+    _lock: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl RepoWorkDir {
+    fn path(&self) -> &StdPath {
+        &self.root
+    }
+}
+
+impl Drop for RepoWorkDir {
+    fn drop(&mut self) {
+        if self.cleanup_on_drop {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+fn sanitize_rel_object_path(rel: &str) -> Option<PathBuf> {
+    let mut clean = PathBuf::new();
+    for comp in StdPath::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => clean.push(seg),
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+async fn pull_repo_dir_from_store(
+    store: &dyn buildit_storage::ArtifactStore,
+    prefix: &str,
+    dest_root: &StdPath,
+) -> Result<usize, String> {
+    let prefix_norm = format!("{}/", prefix.trim_end_matches('/'));
+    tokio::fs::create_dir_all(dest_root)
+        .await
+        .map_err(|e| format!("failed creating repo workdir {}: {e}", dest_root.display()))?;
+    let keys = store
+        .list_prefix(&prefix_norm)
+        .await
+        .map_err(|e| format!("failed listing repo prefix '{prefix_norm}': {e}"))?;
+    let mut pulled = 0usize;
+    for key in keys {
+        let Some(rel) = key.strip_prefix(&prefix_norm) else {
+            continue;
+        };
+        let Some(clean_rel) = sanitize_rel_object_path(rel) else {
+            tracing::warn!(key = %key, "skipping unsafe repo object key during pull");
+            continue;
+        };
+        let bytes = store
+            .get_bytes(&key)
+            .await
+            .map_err(|e| format!("failed downloading repo object '{key}': {e}"))?;
+        let dest = dest_root.join(clean_rel);
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await.map_err(|e| {
+                format!("failed creating parent dir {}: {e}", parent.display())
+            })?;
+        }
+        tokio::fs::write(&dest, bytes)
+            .await
+            .map_err(|e| format!("failed writing repo file {}: {e}", dest.display()))?;
+        pulled += 1;
+    }
+    Ok(pulled)
+}
+
+async fn prepare_repo_work_dir(
     state: &AppState,
+    distro_profile_id: &str,
+    tag: &str,
+) -> Result<RepoWorkDir, String> {
+    let guard = state.acquire_repo_lock(distro_profile_id, tag).await;
+    if state.cfg.s3.is_none() {
+        return Ok(RepoWorkDir {
+            root: state
+                .cfg
+                .data_dir
+                .join("repo")
+                .join(distro_profile_id)
+                .join(tag),
+            cleanup_on_drop: false,
+            _lock: Some(guard),
+        });
+    }
+    let temp_root = state
+        .cfg
+        .data_dir
+        .join("tmp")
+        .join(format!("repo-{}", Uuid::new_v4()));
+    let work = RepoWorkDir {
+        root: temp_root.clone(),
+        cleanup_on_drop: true,
+        _lock: Some(guard),
+    };
+    let prefix = format!("repo/{distro_profile_id}/{tag}");
+    pull_repo_dir_from_store(state.store.as_ref(), &prefix, &temp_root).await?;
+    Ok(work)
+}
+
+async fn stage_artifacts_from_store(
+    store: &dyn buildit_storage::ArtifactStore,
+    data_dir: &StdPath,
     build_id: Uuid,
     artifacts: &[BuildArtifactDto],
-) -> Vec<PathBuf> {
+) -> StagedArtifacts {
     let mut paths = Vec::new();
+    let mut temp_dirs = Vec::new();
+    let mut stage_dir: Option<PathBuf> = None;
     for a in artifacts {
         if !matches!(a.kind.as_str(), "pkg" | "debug" | "src") {
             continue;
         }
         let key = format!("build-artifacts/{build_id}/{}", a.filename);
-        if let Some(local) = state.store.resolve_local_path(&key)
+        if let Some(local) = store.resolve_local_path(&key)
             && local.exists()
         {
             paths.push(local);
             continue;
         }
-        if let Ok(bytes) = state.store.get_bytes(&key).await {
-            let staged = state
-                .cfg
-                .data_dir
-                .join("build-artifacts")
-                .join(build_id.to_string())
-                .join(&a.filename);
+        if let Ok(bytes) = store.get_bytes(&key).await {
+            let dir = stage_dir.get_or_insert_with(|| {
+                let d = data_dir
+                    .join("tmp")
+                    .join(format!("stage-{build_id}-{}", Uuid::new_v4()));
+                temp_dirs.push(d.clone());
+                d
+            });
+            let staged = dir.join(&a.filename);
             if let Some(parent) = staged.parent() {
                 let _ = tokio::fs::create_dir_all(parent).await;
             }
@@ -899,7 +1046,15 @@ async fn stage_artifacts_for_signing(
             }
         }
     }
-    paths
+    StagedArtifacts { paths, temp_dirs }
+}
+
+async fn stage_artifacts_for_signing(
+    state: &AppState,
+    build_id: Uuid,
+    artifacts: &[BuildArtifactDto],
+) -> StagedArtifacts {
+    stage_artifacts_from_store(state.store.as_ref(), &state.cfg.data_dir, build_id, artifacts).await
 }
 
 async fn copy_signed_artifacts_to_store(
@@ -967,30 +1122,70 @@ async fn copy_signed_artifacts_to_store(
     }
 }
 
-async fn sync_repo_dir_to_store(state: &AppState, repo_root: &StdPath, prefix: &str) {
-    if state.cfg.s3.is_none() {
-        return;
-    }
+async fn sync_repo_dir_to_artifact_store(
+    store: &dyn buildit_storage::ArtifactStore,
+    repo_root: &StdPath,
+    prefix: &str,
+) -> Result<usize, String> {
     fn walk(base: &StdPath, dir: &StdPath, out: &mut Vec<(String, PathBuf)>) {
         if let Ok(rd) = std::fs::read_dir(dir) {
             for entry in rd.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = entry.path();
-                if p.is_dir() {
-                    walk(base, &p, out);
-                } else if let Ok(rel) = p.strip_prefix(base) {
+                if ft.is_dir() {
+                    let is_internal_tmp = entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with(".buildit-"));
+                    if !is_internal_tmp {
+                        walk(base, &p, out);
+                    }
+                } else if ft.is_file()
+                    && let Ok(rel) = p.strip_prefix(base)
+                {
                     out.push((rel.to_string_lossy().replace('\\', "/"), p));
                 }
             }
         }
     }
+    fn is_index_entry(rel: &str) -> bool {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        matches!(name, "repomd.xml" | "APKINDEX.tar.gz" | "SHA256SUMS")
+    }
     let mut files = Vec::new();
     walk(repo_root, repo_root, &mut files);
+    // Upload package files and supporting metadata before index manifests so a
+    // partial upload failure does not advertise un-uploaded packages.
+    files.sort_by_key(|(rel, _)| (is_index_entry(rel), rel.clone()));
+    let mut uploaded = 0usize;
     for (rel, path) in files {
-        if let Ok(bytes) = tokio::fs::read(&path).await {
-            let key = format!("{}/{}", prefix.trim_end_matches('/'), rel);
-            let _ = state.store.put_bytes(&key, &bytes).await;
-        }
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| format!("failed reading repo file {}: {e}", path.display()))?;
+        let key = format!("{}/{}", prefix.trim_end_matches('/'), rel);
+        store
+            .put_bytes(&key, &bytes)
+            .await
+            .map_err(|e| format!("failed uploading repo object '{key}': {e}"))?;
+        uploaded += 1;
     }
+    Ok(uploaded)
+}
+
+async fn sync_repo_dir_to_store(
+    state: &AppState,
+    repo_root: &StdPath,
+    prefix: &str,
+) -> Result<usize, String> {
+    if state.cfg.s3.is_none() {
+        return Ok(0);
+    }
+    sync_repo_dir_to_artifact_store(state.store.as_ref(), repo_root, prefix).await
 }
 
 async fn sign_and_index_for_profile(
@@ -3100,8 +3295,9 @@ async fn complete_task(
     // scratch builds), persisting signed bytes back to build-artifacts/{id}/.
     // Only formal builds publish to and index the target's destination tag repo.
     if let Some(pdto) = profile_dto {
-        let artifact_paths =
+        let staged_artifacts =
             stage_artifacts_for_signing(&state, build_id, &build_snap.artifacts).await;
+        let artifact_paths = &staged_artifacts.paths;
         let should_mark_signed = pdto.profile.repo.sign_algo != SignAlgo::None;
 
         if artifact_paths.is_empty() {
@@ -3148,7 +3344,7 @@ async fn complete_task(
             let sign_res = sign_and_index_for_profile(
                 &state,
                 &pdto,
-                &artifact_paths,
+                artifact_paths,
                 &repo_root,
                 &manifest.arch,
             )
@@ -3226,12 +3422,24 @@ async fn complete_task(
                 .map(|t| t.dest_tag.clone())
                 .unwrap_or_else(|| "candidate".into());
 
-            let repo_root = state
-                .cfg
-                .data_dir
-                .join("repo")
-                .join(&build_snap.distro_profile_id)
-                .join(&dest_tag);
+            let repo_work =
+                match prepare_repo_work_dir(&state, &build_snap.distro_profile_id, &dest_tag).await
+                {
+                    Ok(w) => w,
+                    Err(msg) => {
+                        error!(build_id = %build_id, error = %msg, "failed preparing repo workdir");
+                        let mut builds = state.builds.write().await;
+                        if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+                            b.state = BuildState::Failed;
+                            b.error_summary = Some(msg.clone());
+                            b.finished_at = Some(Utc::now());
+                        }
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": msg })),
+                        ));
+                    }
+                };
 
             state
                 .append_log(
@@ -3265,8 +3473,8 @@ async fn complete_task(
             match sign_and_index_for_profile(
                 &state,
                 &pdto,
-                &artifact_paths,
-                &repo_root,
+                artifact_paths,
+                repo_work.path(),
                 &manifest.arch,
             )
             .await
@@ -3275,13 +3483,39 @@ async fn complete_task(
                     copy_signed_artifacts_to_store(
                         &state,
                         build_id,
-                        &repo_root,
+                        repo_work.path(),
                         &manifest.arch,
                         should_mark_signed,
                     )
                     .await;
                     let prefix = format!("repo/{}/{dest_tag}", build_snap.distro_profile_id);
-                    sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
+                    if let Err(msg) = sync_repo_dir_to_store(&state, repo_work.path(), &prefix).await
+                    {
+                        error!(build_id = %build_id, error = %msg, "failed syncing repo dir to store");
+                        state
+                            .append_standalone_task_log(
+                                repo_task.id,
+                                Some(build_id),
+                                "repo",
+                                "stderr",
+                                format!("[repo] ERROR: {msg}"),
+                            )
+                            .await;
+                        state
+                            .fail_hub_task(repo_task.id, msg.clone(), json!({}))
+                            .await;
+                        let mut builds = state.builds.write().await;
+                        if let Some(b) = builds.iter_mut().find(|b| b.id == build_id) {
+                            b.state = BuildState::Failed;
+                            b.error_summary = Some(msg.clone());
+                            b.finished_at = Some(Utc::now());
+                        }
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": msg })),
+                        ));
+                    }
+                    drop(repo_work);
                     info!(build_id = %build_id, index_sha = %signed.index_sha256, "isolated sign & repo index complete");
                     state
                         .append_standalone_task_log(
@@ -4613,18 +4847,14 @@ async fn merge_side_tag(
             .find(|pr| pr.id == side.distro_profile_id)
             .cloned()
     {
+        let mut staged_guards = Vec::new();
         let mut all_paths = Vec::new();
         for b in &to_merge {
-            let paths = stage_artifacts_for_signing(&state, b.id, &b.artifacts).await;
-            all_paths.extend(paths);
+            let staged = stage_artifacts_for_signing(&state, b.id, &b.artifacts).await;
+            all_paths.extend(staged.paths.clone());
+            staged_guards.push(staged);
         }
         if !all_paths.is_empty() {
-            let repo_root = state
-                .cfg
-                .data_dir
-                .join("repo")
-                .join(&side.distro_profile_id)
-                .join(&dest_tag);
             let Some(arch) = to_merge[0]
                 .arches
                 .first()
@@ -4638,6 +4868,19 @@ async fn merge_side_tag(
                     .await;
                 return Err((StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))));
             };
+            let repo_work =
+                match prepare_repo_work_dir(&state, &side.distro_profile_id, &dest_tag).await {
+                    Ok(w) => w,
+                    Err(msg) => {
+                        state
+                            .fail_hub_task(merge_task.id, msg.clone(), json!({}))
+                            .await;
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": msg })),
+                        ));
+                    }
+                };
             let repo_task = state
                 .start_hub_task(
                     "repo",
@@ -4654,44 +4897,74 @@ async fn merge_side_tag(
                     }),
                 )
                 .await;
-            match sign_and_index_for_profile(&state, &profile_dto, &all_paths, &repo_root, arch).await
+            match sign_and_index_for_profile(
+                &state,
+                &profile_dto,
+                &all_paths,
+                repo_work.path(),
+                arch,
+            )
+            .await
             {
                 Ok(res) => {
                     let prefix = format!("repo/{}/{dest_tag}", side.distro_profile_id);
-                    sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
-                    let snap = crate::repo_snapshot::resolve_or_refresh_snapshot(
-                        &state,
-                        &profile_dto.profile,
-                        &dest_tag,
-                        arch,
-                        false,
-                        false,
-                    )
-                    .await;
-                    state
-                        .append_standalone_task_log(
-                            repo_task.id,
-                            None,
-                            "repo",
-                            "system",
-                            format!(
-                                "[repo] indexed {} artifact(s) into {dest_tag} (snapshot={})",
-                                all_paths.len(),
-                                snap.id
-                            ),
+                    if let Err(msg) = sync_repo_dir_to_store(&state, repo_work.path(), &prefix).await
+                    {
+                        state
+                            .fail_hub_task(repo_task.id, msg.clone(), json!({}))
+                            .await;
+                        state
+                            .append_standalone_task_log(
+                                merge_task.id,
+                                None,
+                                "merge",
+                                "stderr",
+                                format!("[merge] repo sync failed: {msg}"),
+                            )
+                            .await;
+                        state
+                            .fail_hub_task(merge_task.id, msg.clone(), json!({}))
+                            .await;
+                        return Err((
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": msg })),
+                        ));
+                    } else {
+                        drop(repo_work);
+                        let snap = crate::repo_snapshot::resolve_or_refresh_snapshot(
+                            &state,
+                            &profile_dto.profile,
+                            &dest_tag,
+                            arch,
+                            false,
+                            false,
                         )
                         .await;
-                    state
-                        .finish_hub_task(
-                            repo_task.id,
-                            json!({
-                                "index_sha256": res.index_sha256,
-                                "snapshot_id": snap.id,
-                                "artifact_count": all_paths.len(),
-                            }),
-                        )
-                        .await;
-                    new_index_sha = Some(res.index_sha256);
+                        state
+                            .append_standalone_task_log(
+                                repo_task.id,
+                                None,
+                                "repo",
+                                "system",
+                                format!(
+                                    "[repo] indexed {} artifact(s) into {dest_tag} (snapshot={})",
+                                    all_paths.len(),
+                                    snap.id
+                                ),
+                            )
+                            .await;
+                        state
+                            .finish_hub_task(
+                                repo_task.id,
+                                json!({
+                                    "index_sha256": res.index_sha256,
+                                    "snapshot_id": snap.id,
+                                    "artifact_count": all_paths.len(),
+                                }),
+                            )
+                            .await;
+                        new_index_sha = Some(res.index_sha256);
+                    }
                 }
                 Err(e) => {
                     state
@@ -4709,6 +4982,7 @@ async fn merge_side_tag(
                 }
             }
         }
+        drop(staged_guards);
     }
 
     let mut merged_ids = Vec::new();
@@ -6754,5 +7028,254 @@ mod tests {
             "text/html;q=0, text/plain;q=1".parse().unwrap(),
         );
         assert!(!wants_html(&h));
+    }
+
+    struct RemoteMemoryStore {
+        objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    }
+
+    impl RemoteMemoryStore {
+        fn new() -> Self {
+            Self {
+                objects: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl buildit_storage::ArtifactStore for RemoteMemoryStore {
+        async fn put_bytes(
+            &self,
+            key: &str,
+            bytes: &[u8],
+        ) -> Result<buildit_storage::StoredObjectMeta, buildit_storage::StorageError> {
+            self.objects
+                .lock()
+                .unwrap()
+                .insert(key.to_string(), bytes.to_vec());
+            Ok(buildit_storage::StoredObjectMeta {
+                key: key.to_string(),
+                size_bytes: bytes.len() as u64,
+                sha256: hex::encode(Sha256::digest(bytes)),
+            })
+        }
+
+        async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, buildit_storage::StorageError> {
+            self.objects
+                .lock()
+                .unwrap()
+                .get(key)
+                .cloned()
+                .ok_or_else(|| buildit_storage::StorageError::Backend(format!("missing: {key}")))
+        }
+
+        async fn exists(&self, key: &str) -> Result<bool, buildit_storage::StorageError> {
+            Ok(self.objects.lock().unwrap().contains_key(key))
+        }
+
+        async fn list_prefix(
+            &self,
+            prefix: &str,
+        ) -> Result<Vec<String>, buildit_storage::StorageError> {
+            let mut out: Vec<String> = self
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect();
+            out.sort();
+            Ok(out)
+        }
+
+        fn resolve_local_path(&self, _key: &str) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    #[tokio::test]
+    async fn pull_and_sync_repo_dir_roundtrip_remote_store_and_blocks_traversal() {
+        use buildit_storage::ArtifactStore;
+
+        let store = RemoteMemoryStore::new();
+        store
+            .put_bytes("repo/fedora-44/f44-build/repodata/repomd.xml", b"<old/>")
+            .await
+            .unwrap();
+        store
+            .put_bytes("repo/fedora-44/f44-build/Packages/a.rpm", b"rpm-a")
+            .await
+            .unwrap();
+        store
+            .put_bytes("repo/fedora-44/f44-build/../escape.txt", b"bad")
+            .await
+            .unwrap();
+        store
+            .put_bytes("repo/fedora-44/f44-build-other/skip.txt", b"other")
+            .await
+            .unwrap();
+
+        let dir = std::env::temp_dir().join(format!("buildit-repo-sync-{}", Uuid::new_v4()));
+        let pulled = pull_repo_dir_from_store(&store, "repo/fedora-44/f44-build", &dir)
+            .await
+            .unwrap();
+        assert_eq!(pulled, 2);
+        assert_eq!(
+            std::fs::read(dir.join("repodata/repomd.xml")).unwrap(),
+            b"<old/>"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("Packages/a.rpm")).unwrap(),
+            b"rpm-a"
+        );
+        assert!(!dir.parent().unwrap().join("escape.txt").exists());
+        assert!(!dir.join("skip.txt").exists());
+
+        std::fs::create_dir_all(dir.join(".buildit-apk-split")).unwrap();
+        std::fs::write(dir.join(".buildit-apk-split/ephemeral.bin"), b"skip").unwrap();
+        std::fs::write(dir.join("repodata/repomd.xml"), b"<new/>").unwrap();
+        std::fs::write(dir.join("Packages/b.rpm"), b"rpm-b").unwrap();
+        let uploaded = sync_repo_dir_to_artifact_store(&store, &dir, "repo/fedora-44/f44-build")
+            .await
+            .unwrap();
+        assert_eq!(uploaded, 3);
+        assert!(
+            !store
+                .exists("repo/fedora-44/f44-build/.buildit-apk-split/ephemeral.bin")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store
+                .get_bytes("repo/fedora-44/f44-build/repodata/repomd.xml")
+                .await
+                .unwrap(),
+            b"<new/>"
+        );
+        assert_eq!(
+            store
+                .get_bytes("repo/fedora-44/f44-build/Packages/b.rpm")
+                .await
+                .unwrap(),
+            b"rpm-b"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stage_artifacts_from_remote_store_cleans_up_on_drop() {
+        use buildit_storage::ArtifactStore;
+
+        let store = RemoteMemoryStore::new();
+        let build_id = Uuid::new_v4();
+        let key = format!("build-artifacts/{build_id}/demo-1.0.rpm");
+        store.put_bytes(&key, b"pkg-bytes").await.unwrap();
+        let data_dir = std::env::temp_dir().join(format!("buildit-stage-test-{}", Uuid::new_v4()));
+
+        let artifacts = vec![BuildArtifactDto {
+            kind: "pkg".into(),
+            filename: "demo-1.0.rpm".into(),
+            arch: "x86_64".into(),
+            sha256: "abc".into(),
+            unsigned_sha256: None,
+            size_bytes: 9,
+            signed: false,
+            download_url: "/dl".into(),
+        }];
+
+        let staged_dir = {
+            let staged = stage_artifacts_from_store(&store, &data_dir, build_id, &artifacts).await;
+            assert_eq!(staged.paths.len(), 1);
+            assert!(staged.paths[0].starts_with(data_dir.join("tmp")));
+            assert_eq!(std::fs::read(&staged.paths[0]).unwrap(), b"pkg-bytes");
+            assert_eq!(staged.temp_dirs.len(), 1);
+            staged.temp_dirs[0].clone()
+        };
+        assert!(!staged_dir.exists(), "staged temp dir must be cleaned up on drop");
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn repo_work_dir_cleans_up_temp_dir_on_drop() {
+        let dir = std::env::temp_dir().join(format!("buildit-workdir-drop-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let w = RepoWorkDir {
+                root: dir.clone(),
+                cleanup_on_drop: true,
+                _lock: None,
+            };
+            assert!(w.path().exists());
+        }
+        assert!(!dir.exists());
+
+        let persist_dir =
+            std::env::temp_dir().join(format!("buildit-workdir-keep-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&persist_dir).unwrap();
+        {
+            let w = RepoWorkDir {
+                root: persist_dir.clone(),
+                cleanup_on_drop: false,
+                _lock: None,
+            };
+            assert!(w.path().exists());
+        }
+        assert!(persist_dir.exists());
+        let _ = std::fs::remove_dir_all(&persist_dir);
+    }
+
+    #[tokio::test]
+    async fn acquire_repo_lock_serializes_same_tag_only() {
+        let data_dir = std::env::temp_dir().join(format!("buildit-lock-{}", Uuid::new_v4()));
+        let state = AppState::bootstrap(
+            std::env::temp_dir(),
+            HubConfig {
+                registry: "localhost:5000".into(),
+                registry_insecure: true,
+                data_dir: data_dir.clone(),
+                signer: buildit_core::SignerFileConfig::default(),
+                runtime: buildit_core::RuntimeConfig::default(),
+                public_base_url: None,
+                internal_repo_base_url: "http://127.0.0.1:8080".into(),
+                task_lease_secs: 60,
+                worker_stale_after_secs: 120,
+                auth_required: false,
+                real_workers: true,
+                s3: None,
+                oidc: None,
+                sso_user_header: None,
+                sso_groups_header: "x-forwarded-groups".into(),
+                proxy: buildit_core::ProxyConfig::default(),
+            },
+            "test-token".into(),
+            None,
+        );
+
+        let g1 = state.acquire_repo_lock("fedora-44", "f44-build").await;
+        // Different tag acquires immediately without blocking.
+        let g_other = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            state.acquire_repo_lock("fedora-44", "f44-other"),
+        )
+        .await;
+        assert!(g_other.is_ok(), "different tag should not block");
+
+        // Same tag blocks until g1 is released.
+        let same_try = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            state.acquire_repo_lock("fedora-44", "f44-build"),
+        )
+        .await;
+        assert!(same_try.is_err(), "same tag must be serialized");
+
+        drop(g1);
+        let g2 = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            state.acquire_repo_lock("fedora-44", "f44-build"),
+        )
+        .await;
+        assert!(g2.is_ok(), "same tag should acquire after release");
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
