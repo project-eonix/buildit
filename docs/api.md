@@ -25,6 +25,12 @@ cookies) when `auth_required` is enabled.
 - `GET / POST /api/v1/tags` - List or create tags with inheritance metadata
 - `GET / POST /api/v1/tags/{tag}/packages` - Koji-style tag allowlist
   (`add-pkg`, including `blocked` flag)
+- `GET /api/v1/tags/{tag}/repo` - Structured listing of published packages and
+  metadata files in `{tag}`'s repository with direct download URLs (optional
+  `arch`, `kind`, `package`, `search` filters)
+- `GET /api/v1/repos` - List published package repositories across active tags
+  (optional `distro`, `tag`, `arch`, `kind`, `package`, `search`,
+  `include_archived` filters)
 - `POST /api/v1/tags/{tag}/promote` - Copy signed artifacts to `{tag}` and
   re-run the isolated repository indexer
 - `GET / POST /api/v1/side-tags` - List or create isolated side-tags
@@ -39,8 +45,8 @@ cookies) when `auth_required` is enabled.
   `release`, `arch`, `distro` filters)
 
 ## Builds, Supply Chain, Reproducibility, and Diagnostics
-- `GET /api/v1/builds` - Filter builds (`distro`, `target`, `arch`, `state`,
-  `scratch`)
+- `GET /api/v1/builds` - Filter builds (`distro`, `target`, `tag`, `package`,
+  `arch`, `state`, `scratch`)
 - `POST /api/v1/builds` - Queue a Git-backed build (supports
   `compile_cache_mode: "strict" | "fast"`)
 - `POST /api/v1/builds/upload` - Upload `.src.rpm` or `APKBUILD` tarball
