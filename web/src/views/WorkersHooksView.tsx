@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Check, Copy, Pencil, Power, Trash2, X } from "lucide-react";
+import { Check, Copy, Lock, Pencil, Power, Trash2, X } from "lucide-react";
 import { api, formatTimestamp } from "../api";
 import type { AuditLogEntry, TargetRecord, WebhookRecord, WorkerRecord } from "../types";
 
@@ -8,6 +8,9 @@ export function WorkersHooksView({
   webhooks,
   targets,
   audit,
+  webhooksLocked = false,
+  canManageWebhooks = true,
+  onRequestSignIn,
   onRefresh,
   onNotify,
 }: {
@@ -15,6 +18,9 @@ export function WorkersHooksView({
   webhooks: WebhookRecord[];
   targets: TargetRecord[];
   audit: AuditLogEntry[];
+  webhooksLocked?: boolean;
+  canManageWebhooks?: boolean;
+  onRequestSignIn?: () => void;
   onRefresh: () => void;
   onNotify: (m: string) => void;
 }) {
@@ -199,6 +205,34 @@ export function WorkersHooksView({
         </div>
       </div>
 
+      {webhooksLocked ? (
+        <div className="border border-gray-200 rounded-lg p-5 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <Lock className="w-4 h-4 text-gray-400" />
+              <h3 className="text-sm font-semibold text-gray-900">
+                Webhooks (GitHub / GitLab / Gitea)
+              </h3>
+              <span className="px-2 py-0.5 rounded-full text-[11px] bg-gray-100 text-gray-600 border border-gray-200">
+                Sign in required
+              </span>
+            </div>
+            <p className="text-xs text-gray-500">
+              Webhook rules and callback settings are protected in read-only mode. Sign in to view
+              or manage webhooks.
+            </p>
+          </div>
+          {onRequestSignIn && (
+            <button
+              type="button"
+              onClick={onRequestSignIn}
+              className="px-3.5 py-1.5 rounded-md bg-blue-600 text-white text-xs font-medium hover:bg-blue-700 shrink-0 self-start sm:self-center"
+            >
+              Sign in
+            </button>
+          )}
+        </div>
+      ) : (
       <form
         onSubmit={handleSubmitWebhook}
         className="border border-gray-200 rounded-lg p-4 sm:p-5 bg-white space-y-3"
@@ -207,6 +241,11 @@ export function WorkersHooksView({
           <h3 className="text-sm font-semibold">
             {editingId ? "Edit Webhook" : "Webhooks (GitHub / GitLab / Gitea)"}
           </h3>
+          {!canManageWebhooks && (
+            <span className="text-[11px] text-gray-500">
+              Maintainer or Admin role required to modify webhooks
+            </span>
+          )}
           {editingId && (
             <button
               type="button"
@@ -218,6 +257,8 @@ export function WorkersHooksView({
             </button>
           )}
         </div>
+        {canManageWebhooks && (
+        <>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           <input
             value={name}
@@ -339,6 +380,12 @@ export function WorkersHooksView({
             {editingId ? "Save Changes" : "Add Webhook"}
           </button>
         </div>
+        </>
+        )}
+
+        {webhooks.length === 0 && !canManageWebhooks && (
+          <div className="text-xs text-gray-500">No webhook rules configured.</div>
+        )}
 
         {webhooks.length > 0 && (
           <div className="space-y-2 pt-3 border-t border-gray-100">
@@ -389,6 +436,8 @@ export function WorkersHooksView({
                         )}
                         URL
                       </button>
+                      {canManageWebhooks && (
+                        <>
                       <button
                         type="button"
                         onClick={async () => {
@@ -430,6 +479,8 @@ export function WorkersHooksView({
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
+                        </>
+                      )}
                     </div>
                   </div>
                   <div className="font-mono text-gray-600 break-all">
@@ -447,6 +498,7 @@ export function WorkersHooksView({
           </div>
         )}
       </form>
+      )}
 
       <div className="border border-gray-200 rounded-lg overflow-hidden bg-white">
         <div className="px-4 sm:px-5 py-3 border-b border-gray-200 text-sm font-semibold">

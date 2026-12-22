@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Lock } from "lucide-react";
 import { api } from "../api";
 import type { BuildRecord, PackageSummary, SubmitPrefill, TargetRecord } from "../types";
 
@@ -6,12 +7,16 @@ export function SubmitView({
   targets,
   packages,
   prefill,
+  readOnlyAuth = false,
+  onRequestSignIn,
   onSubmitted,
   onNotify,
 }: {
   targets: TargetRecord[];
   packages: PackageSummary[];
   prefill?: SubmitPrefill | null;
+  readOnlyAuth?: boolean;
+  onRequestSignIn?: () => void;
   onSubmitted: (b: BuildRecord) => Promise<void>;
   onNotify: (m: string) => void;
 }) {
@@ -119,6 +124,23 @@ export function SubmitView({
 
   return (
     <div className="max-w-2xl border border-gray-200 rounded-lg p-4 sm:p-6 bg-white space-y-5">
+      {readOnlyAuth && (
+        <div className="rounded-md border border-gray-200 bg-gray-50 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2 text-gray-700">
+            <Lock className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+            <span>Read-only mode — sign in to submit builds.</span>
+          </div>
+          {onRequestSignIn && (
+            <button
+              type="button"
+              onClick={onRequestSignIn}
+              className="px-3 py-1 rounded-md bg-blue-600 text-white font-medium hover:bg-blue-700 self-start sm:self-center shrink-0"
+            >
+              Sign in
+            </button>
+          )}
+        </div>
+      )}
       <div className="flex flex-wrap gap-2 border-b border-gray-200 pb-3">
         {(["git", "upload"] as const).map((m) => (
           <button

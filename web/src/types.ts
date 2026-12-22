@@ -295,6 +295,40 @@ export interface EnvImageRecord {
   created_at?: string;
 }
 
+export type Role = "admin" | "maintainer" | "builder" | "viewer";
+
+export interface Principal {
+  subject: string;
+  display_name: string;
+  roles: Role[];
+  provider: string;
+}
+
+export interface AuthStatus {
+  auth_required: boolean;
+  methods: string[];
+  principal: Principal | null;
+  session_ttl_secs: number;
+}
+
+export interface ApiTokenRecord {
+  id: string;
+  name: string;
+  owner: string;
+  token_prefix: string;
+  roles: Role[];
+  created_at: string;
+  is_bootstrap?: boolean;
+}
+
+export interface CreatedApiTokenResponse {
+  id: string;
+  name: string;
+  token_prefix: string;
+  roles: Role[];
+  token: string;
+}
+
 export interface WorkerRecord {
   id: string;
   name: string;

@@ -1,8 +1,11 @@
 import type {
+  ApiTokenRecord,
   AuditLogEntry,
+  AuthStatus,
   BuildDiagnostics,
   BuildRecord,
   ChainBuildRecord,
+  CreatedApiTokenResponse,
   DistroProfileDto,
   EnvImagePackagesResponse,
   EnvImageRecord,
@@ -14,10 +17,12 @@ import type {
   OverviewStats,
   PackageDetailResponse,
   PackageSummary,
+  Principal,
   PublicKeyMeta,
   RefreshRepoSnapshotsResponse,
   RepoSnapshotsResponse,
   ReproReport,
+  Role,
   SideTagSummary,
   TagPackageRecord,
   TagRecord,
@@ -28,13 +33,33 @@ import type {
   WorkerRecord,
 } from "./types";
 
-async function req<T>(path: string, init?: RequestInit): Promise<T> {
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  unauthorizedHandler = handler;
+}
+
+async function req<T>(
+  path: string,
+  init?: RequestInit & { suppressUnauthorizedHandler?: boolean }
+): Promise<T> {
+  const { suppressUnauthorizedHandler, headers, ...rest } = init ?? {};
   const res = await fetch(path, {
+    credentials: "same-origin",
     headers: {
-      ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-      ...(init?.headers ?? {}),
+      ...(rest.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
+      ...(headers ?? {}),
     },
-    ...init,
+    ...rest,
   });
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
@@ -44,7 +69,10 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore non-json error
     }
-    throw new Error(msg);
+    if (res.status === 401 && !suppressUnauthorizedHandler && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+    throw new ApiError(res.status, msg);
   }
   if (res.status === 204) {
     return undefined as T;
@@ -64,6 +92,27 @@ function buildQuery(params: Record<string, string | undefined | null>): string {
 }
 
 export const api = {
+  authStatus: () =>
+    req<AuthStatus>("/api/v1/auth/status", { suppressUnauthorizedHandler: true }),
+  authLogin: (token: string) =>
+    req<{ principal: Principal; expires_at: string }>("/api/v1/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+      suppressUnauthorizedHandler: true,
+    }),
+  authLogout: () =>
+    req<{ logged_out: boolean }>("/api/v1/auth/logout", {
+      method: "POST",
+      suppressUnauthorizedHandler: true,
+    }),
+  authTokens: () => req<ApiTokenRecord[]>("/api/v1/auth/tokens"),
+  createAuthToken: (body: { name: string; roles: Role[] }) =>
+    req<CreatedApiTokenResponse>("/api/v1/auth/tokens", {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
+  deleteAuthToken: (id: string) =>
+    req<void>(`/api/v1/auth/tokens/${encodeURIComponent(id)}`, { method: "DELETE" }),
   overview: () => req<OverviewStats>("/api/v1/overview"),
   packages: () => req<PackageSummary[]>("/api/v1/packages"),
   packageDetail: (name: string) =>

@@ -7,14 +7,20 @@ import {
   KeyRound,
   Layers,
   ListTodo,
+  LogIn,
+  LogOut,
   Menu,
   Package,
   Plus,
   RefreshCw,
   Server,
+  Shield,
+  User,
   X,
 } from "lucide-react";
-import { api } from "./api";
+import { api, setUnauthorizedHandler } from "./api";
+import { ApiTokensModal } from "./components/ApiTokensModal";
+import { AuthLoginModal } from "./components/AuthLoginModal";
 import { BuildDetailDrawer } from "./components/BuildDetailDrawer";
 import { ShortcutHelpModal } from "./components/ShortcutHelpModal";
 import { TaskDetailDrawer } from "./components/TaskDetailDrawer";
@@ -40,6 +46,7 @@ import { TasksView } from "./views/TasksView";
 import { WorkersHooksView } from "./views/WorkersHooksView";
 import type {
   AuditLogEntry,
+  AuthStatus,
   BuildRecord,
   ChainBuildRecord,
   DistroProfileDto,
@@ -48,6 +55,7 @@ import type {
   MirrorRecord,
   OverviewStats,
   PackageSummary,
+  Principal,
   PublicKeyMeta,
   RepoSnapshotRecord,
   SideTagSummary,
@@ -122,6 +130,9 @@ export function App() {
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const [loginModalOpen, setLoginModalOpen] = useState(false);
+  const [tokensModalOpen, setTokensModalOpen] = useState(false);
+  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
   const gChordTimerRef = useRef<number | null>(null);
 
   const [stats, setStats] = useState<OverviewStats | null>(null);
@@ -190,6 +201,17 @@ export function App() {
 
   const loadAll = useCallback(async () => {
     try {
+      const status = await api.authStatus().catch(
+        (): AuthStatus => ({
+          auth_required: false,
+          methods: ["token"],
+          principal: null,
+          session_ttl_secs: 604800,
+        })
+      );
+      setAuthStatus(status);
+      const canFetchWebhooks = !status.auth_required || status.principal !== null;
+
       const [ov, pkgs, bs, tasksRes, ps, ts, tgs, es, snapsRes, ws, ks, whs, au, sts, chs, mrs, mirs] =
         await Promise.all([
           api.overview(),
@@ -203,7 +225,7 @@ export function App() {
           api.repoSnapshots().catch(() => ({ snapshots: [] })),
           api.workers(),
           api.keys(),
-          api.webhooks(),
+          canFetchWebhooks ? api.webhooks().catch(() => []) : Promise.resolve([]),
           api.audit(),
           api.sideTags(),
           api.chains(),
@@ -235,6 +257,17 @@ export function App() {
     } catch (e) {
       setNotice((e as Error).message);
     }
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setLoginModalOpen(true);
+      api
+        .authStatus()
+        .then(setAuthStatus)
+        .catch(() => {});
+    });
+    return () => setUnauthorizedHandler(null);
   }, []);
 
   useEffect(() => {
@@ -463,6 +496,41 @@ export function App() {
   const onlineWorkers = workers.filter((w) => w.status === "online").length;
   const activeTaskCount = taskCounts?.active ?? stats?.active_tasks ?? 0;
 
+  const principal = authStatus?.principal ?? null;
+  const authRequired = authStatus?.auth_required ?? false;
+  const isSignedIn = Boolean(principal && principal.provider !== "anonymous");
+  const isAdmin = Boolean(principal?.roles.includes("admin"));
+  const webhooksLocked = authRequired && !principal;
+  const canManageWebhooks =
+    !authRequired ||
+    Boolean(principal && (principal.roles.includes("admin") || principal.roles.includes("maintainer")));
+  const primaryRole = principal?.roles.includes("admin")
+    ? "admin"
+    : principal?.roles.includes("maintainer")
+      ? "maintainer"
+      : principal?.roles.includes("builder")
+        ? "builder"
+        : principal?.roles[0] ?? "viewer";
+
+  const handleLoginSuccess = useCallback(
+    async (p: Principal) => {
+      await loadAll();
+      flash(`Signed in as ${p.display_name}`);
+    },
+    [loadAll, flash]
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await api.authLogout();
+      setTokensModalOpen(false);
+      await loadAll();
+      flash("Signed out");
+    } catch (e) {
+      flash((e as Error).message);
+    }
+  }, [loadAll, flash]);
+
   const openTaskById = useCallback((id: string) => {
     setSelectedTaskId(id);
     if (nav === "tasks") {
@@ -569,14 +637,81 @@ export function App() {
           );
         })}
       </nav>
-      <div className="p-4 border-t border-gray-200 text-xs text-gray-500 space-y-0.5 shrink-0">
-        <div className="font-mono text-[11px] text-gray-400">cluster status</div>
-        <div className="font-medium text-gray-700">
-          {profiles.length} {profiles.length === 1 ? "profile" : "profiles"} · {onlineWorkers}{" "}
-          {onlineWorkers === 1 ? "worker" : "workers"}
-        </div>
-        <div className="font-mono text-[11px] text-gray-400">
-          {snapshots.length} snapshots · {envs.length} cached envs
+      <div className="p-4 border-t border-gray-200 text-xs text-gray-500 space-y-2.5 shrink-0">
+        {authStatus && (
+          <div className="pb-2.5 border-b border-gray-100 space-y-1.5">
+            {isSignedIn && principal ? (
+              <div className="flex items-center justify-between gap-2">
+                <div className="min-w-0 flex items-center gap-1.5">
+                  {isAdmin ? (
+                    <Shield className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  ) : (
+                    <User className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                  )}
+                  <span className="font-medium text-gray-800 truncate">
+                    {principal.display_name}
+                  </span>
+                </div>
+                <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600 shrink-0">
+                  {primaryRole}
+                </span>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-gray-500">
+                  {authRequired ? "Read-only session" : "Auth disabled"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    setLoginModalOpen(true);
+                  }}
+                  className="text-[11px] font-medium text-blue-600 hover:text-blue-700"
+                >
+                  Sign in
+                </button>
+              </div>
+            )}
+            {isSignedIn && (
+              <div className="flex items-center gap-2">
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileNavOpen(false);
+                      setTokensModalOpen(true);
+                    }}
+                    className="text-[11px] text-gray-600 hover:text-gray-900"
+                  >
+                    API Tokens
+                  </button>
+                )}
+                {principal?.provider === "session" && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMobileNavOpen(false);
+                      handleLogout();
+                    }}
+                    className="text-[11px] text-gray-500 hover:text-rose-600 ml-auto"
+                  >
+                    Sign out
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+        <div className="space-y-0.5">
+          <div className="font-mono text-[11px] text-gray-400">cluster status</div>
+          <div className="font-medium text-gray-700">
+            {profiles.length} {profiles.length === 1 ? "profile" : "profiles"} · {onlineWorkers}{" "}
+            {onlineWorkers === 1 ? "worker" : "workers"}
+          </div>
+          <div className="font-mono text-[11px] text-gray-400">
+            {snapshots.length} snapshots · {envs.length} cached envs
+          </div>
         </div>
       </div>
     </div>
@@ -641,6 +776,67 @@ export function App() {
               <RefreshCw className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">Refresh</span>
             </button>
+            {authStatus && isSignedIn && principal ? (
+              <div className="flex items-center gap-1.5">
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => setTokensModalOpen(true)}
+                    title="Manage API tokens"
+                    className="hidden sm:inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 text-xs font-medium border border-gray-200 rounded-md hover:bg-gray-50 text-gray-700"
+                  >
+                    <KeyRound className="w-3.5 h-3.5 text-gray-500" />
+                    <span>Tokens</span>
+                  </button>
+                )}
+                <div
+                  className="hidden sm:inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 text-xs border border-gray-200 rounded-md bg-gray-50 text-gray-700"
+                  title={`Signed in via ${principal.provider}`}
+                >
+                  {isAdmin ? (
+                    <Shield className="w-3.5 h-3.5 text-blue-600" />
+                  ) : (
+                    <User className="w-3.5 h-3.5 text-gray-500" />
+                  )}
+                  <span className="font-medium max-w-[140px] truncate">{principal.display_name}</span>
+                  <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-white border border-gray-200 text-gray-600">
+                    {primaryRole}
+                  </span>
+                </div>
+                {principal.provider === "session" && (
+                  <button
+                    type="button"
+                    onClick={handleLogout}
+                    title="Sign out"
+                    aria-label="Sign out"
+                    className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1.5 text-xs font-medium border border-gray-200 rounded-md hover:bg-gray-50 text-gray-600 hover:text-rose-600"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    <span className="hidden md:inline">Sign out</span>
+                  </button>
+                )}
+              </div>
+            ) : authStatus ? (
+              <div className="flex items-center gap-1.5">
+                {authRequired && (
+                  <span className="hidden sm:inline-flex items-center px-2 py-1 text-[11px] font-medium rounded-md bg-gray-100 text-gray-600 border border-gray-200">
+                    Read-only
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setLoginModalOpen(true)}
+                  className={`inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 text-xs font-medium rounded-md ${
+                    authRequired
+                      ? "bg-blue-600 text-white hover:bg-blue-700"
+                      : "border border-gray-200 text-gray-700 hover:bg-gray-50"
+                  }`}
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Sign in</span>
+                </button>
+              </div>
+            ) : null}
           </div>
         </header>
 
@@ -708,6 +904,8 @@ export function App() {
               targets={targets}
               packages={packages}
               prefill={submitPrefill}
+              readOnlyAuth={authRequired && !isSignedIn}
+              onRequestSignIn={() => setLoginModalOpen(true)}
               onSubmitted={async (b) => {
                 await loadAll();
                 setSelectedBuild(b);
@@ -769,6 +967,9 @@ export function App() {
               webhooks={webhooks}
               targets={targets}
               audit={audit}
+              webhooksLocked={webhooksLocked}
+              canManageWebhooks={canManageWebhooks}
+              onRequestSignIn={() => setLoginModalOpen(true)}
               onRefresh={loadAll}
               onNotify={flash}
             />
@@ -830,6 +1031,18 @@ export function App() {
       )}
 
       {shortcutHelpOpen && <ShortcutHelpModal onClose={() => setShortcutHelpOpen(false)} />}
+
+      {loginModalOpen && (
+        <AuthLoginModal
+          authStatus={authStatus}
+          onSuccess={handleLoginSuccess}
+          onClose={() => setLoginModalOpen(false)}
+        />
+      )}
+
+      {tokensModalOpen && isAdmin && (
+        <ApiTokensModal onClose={() => setTokensModalOpen(false)} onNotify={flash} />
+      )}
     </div>
   );
 }
