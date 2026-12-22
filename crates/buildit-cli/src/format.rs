@@ -308,10 +308,21 @@ pub fn format_http_error(status: reqwest::StatusCode, text: &str) -> anyhow::Err
     }
 }
 
+#[cfg(test)]
 pub fn format_response(
     command: &Commands,
     val: Option<&Value>,
     raw_text: &str,
+    style: Style,
+) -> String {
+    format_response_with_base(command, val, raw_text, None, style)
+}
+
+pub fn format_response_with_base(
+    command: &Commands,
+    val: Option<&Value>,
+    raw_text: &str,
+    hub_base: Option<&str>,
     style: Style,
 ) -> String {
     match command {
@@ -325,26 +336,34 @@ pub fn format_response(
             format!("{} webhook {id}", style.paint("Deleted", Some(Color::Green)))
         }
         _ => match val {
-            Some(v) => format_json_command(command, v, style)
+            Some(v) => format_json_command(command, v, hub_base, style)
                 .unwrap_or_else(|| serde_json::to_string_pretty(v).unwrap_or_else(|_| raw_text.to_string())),
             None => raw_text.trim_end_matches('\n').to_string(),
         },
     }
 }
 
-fn format_json_command(command: &Commands, val: &Value, style: Style) -> Option<String> {
+fn format_json_command(
+    command: &Commands,
+    val: &Value,
+    hub_base: Option<&str>,
+    style: Style,
+) -> Option<String> {
     match command {
         Commands::Overview => format_overview(val, style),
         Commands::Metrics => None,
         Commands::Packages => format_packages(val, style),
+        Commands::Package { .. } => format_package_detail(val, hub_base, style),
         Commands::CreatePkg { .. } => format_create_pkg(val, style),
-        Commands::Tags => format_tags(val, style),
+        Commands::Tags => format_tags(val, hub_base, style),
         Commands::CreateTag { .. } => format_create_tag(val, style),
         Commands::Targets => format_targets(val, style),
         Commands::CreateTarget { .. } => format_create_target(val, style),
         Commands::AddPkg { .. } => format_add_pkg(val, style),
-        Commands::Builds => format_builds(val, style),
-        Commands::Build { .. } => format_build_detail(val, style),
+        Commands::TagPackages { tag } => format_tag_packages(val, tag, style),
+        Commands::TagRepo { metadata, .. } => format_tag_repo(val, *metadata, hub_base, style),
+        Commands::Builds { .. } => format_builds(val, style),
+        Commands::Build { .. } => format_build_detail(val, hub_base, style),
         Commands::Logs { build_id } => format_logs(val, build_id, style),
         Commands::Submit { .. } => format_submit(val, style),
         Commands::Promote { .. } => format_promote(val, style),
@@ -376,6 +395,44 @@ fn format_json_command(command: &Commands, val: &Value, style: Style) -> Option<
             WebhookAction::Delete { .. } => None,
         },
     }
+}
+
+fn resolve_url(hub_base: Option<&str>, path_or_url: &str) -> String {
+    if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
+        return path_or_url.to_string();
+    }
+    if let Some(base) = hub_base.map(|b| b.trim_end_matches('/')).filter(|b| !b.is_empty()) {
+        if path_or_url.starts_with('/') {
+            format!("{base}{path_or_url}")
+        } else {
+            format!("{base}/{path_or_url}")
+        }
+    } else {
+        path_or_url.to_string()
+    }
+}
+
+fn encode_url_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        let is_unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~');
+        if is_unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn format_tag_repo_url(distro: &str, tag: &str, hub_base: Option<&str>) -> String {
+    let path = format!(
+        "/repo/{}/{}/",
+        encode_url_segment(distro),
+        encode_url_segment(tag)
+    );
+    resolve_url(hub_base, &path)
 }
 
 fn format_overview(val: &Value, style: Style) -> Option<String> {
@@ -486,12 +543,148 @@ fn format_create_pkg(val: &Value, style: Style) -> Option<String> {
     ))
 }
 
-fn format_tags(val: &Value, style: Style) -> Option<String> {
+fn format_package_detail(val: &Value, hub_base: Option<&str>, style: Style) -> Option<String> {
+    let obj = val.as_object()?;
+    let pkg = obj.get("package")?.as_object()?;
+    let name = get_str(pkg, "name")?;
+
+    let mut sections = Vec::new();
+    let header = format!("{} {}", style.bold("Package"), style.bold(name));
+    let mut kv = KeyValues::new(2);
+    kv.push_if_non_empty("Owner", get_str(pkg, "owner"));
+    kv.push_if_non_empty("Default Ref", get_str(pkg, "default_ref"));
+    kv.push_if_non_empty("Upstream Repo", get_str(pkg, "upstream_repo_url"));
+    kv.push_if_non_empty("Description", get_str(pkg, "description"));
+    let web_url = resolve_url(hub_base, &format!("/#/packages/{}", encode_url_segment(name)));
+    kv.push("Web UI", web_url);
+    sections.push(format!("{header}\n{}", kv.render(style)));
+
+    if let Some(bindings) = obj.get("tag_bindings").and_then(Value::as_array)
+        && !bindings.is_empty()
+    {
+        let mut table = Table::new(&["TAG", "STATUS", "OWNER", "ADDED"]).indent(2);
+        for item in bindings {
+            let Some(tb) = item.as_object() else {
+                continue;
+            };
+            let status = if get_bool(tb, "blocked") {
+                "blocked"
+            } else {
+                "allowed"
+            };
+            table.add_row(vec![
+                Cell::plain(get_str(tb, "tag_name").unwrap_or("-")),
+                Cell::colored(status, state_color(status)),
+                Cell::plain(get_str(tb, "owner").unwrap_or("-")),
+                Cell::plain(format_timestamp(get_str(tb, "added_at"))),
+            ]);
+        }
+        sections.push(format!(
+            "{}\n{}",
+            style.bold(&format!("Tag Bindings ({})", bindings.len())),
+            table.render(style)
+        ));
+    }
+
+    if let Some(builds) = obj.get("builds").and_then(Value::as_array)
+        && !builds.is_empty()
+    {
+        if let Some(latest_with_arts) = builds.iter().find(|b| {
+            b.get("state").and_then(Value::as_str) == Some("succeeded")
+                && b.get("artifacts")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+        }) && let Some(arts) = latest_with_arts.get("artifacts").and_then(Value::as_array)
+        {
+            let latest_nvr = latest_with_arts
+                .get("nvr")
+                .and_then(Value::as_str)
+                .unwrap_or(name);
+            let build_id = latest_with_arts.get("id").and_then(Value::as_str);
+            let mut art_table =
+                Table::new(&["FILENAME", "KIND", "ARCH", "SIZE", "SIGNED", "URL"])
+                    .indent(2)
+                    .right_align(&[3]);
+            for art in arts {
+                let Some(a) = art.as_object() else {
+                    continue;
+                };
+                let filename = get_str(a, "filename").unwrap_or("-");
+                let signed = if get_bool(a, "signed") { "yes" } else { "no" };
+                let url = artifact_download_url(a, build_id, filename, hub_base);
+                art_table.add_row(vec![
+                    Cell::plain(filename),
+                    Cell::plain(get_str(a, "kind").unwrap_or("-")),
+                    Cell::plain(get_str(a, "arch").unwrap_or("-")),
+                    Cell::plain(format_bytes(get_u64(a, "size_bytes"))),
+                    Cell::colored(signed, state_color(signed)),
+                    Cell::plain(url),
+                ]);
+            }
+            sections.push(format!(
+                "{}\n{}",
+                style.bold(&format!("Latest Artifacts ({latest_nvr})")),
+                art_table.render(style)
+            ));
+        }
+
+        let mut btable = Table::new(&["ID", "NVR", "DISTRO", "STATE", "TAGS", "CREATED"]).indent(2);
+        for item in builds {
+            let Some(b) = item.as_object() else {
+                continue;
+            };
+            btable.add_row(vec![
+                Cell::plain(get_str(b, "id").unwrap_or("-")),
+                Cell::plain(get_str(b, "nvr").unwrap_or("-")),
+                Cell::plain(get_str(b, "distro_profile_id").unwrap_or("-")),
+                Cell::state(get_str(b, "state").unwrap_or("-")),
+                Cell::plain(join_str_array(b.get("tags"))),
+                Cell::plain(format_timestamp(get_str(b, "created_at"))),
+            ]);
+        }
+        sections.push(format!(
+            "{}\n{}",
+            style.bold(&format!("Builds ({})", builds.len())),
+            btable.render(style)
+        ));
+    }
+
+    Some(sections.join("\n\n"))
+}
+
+fn artifact_download_url(
+    art: &serde_json::Map<String, Value>,
+    build_id: Option<&str>,
+    filename: &str,
+    hub_base: Option<&str>,
+) -> String {
+    if let Some(dl) = get_str(art, "download_url").filter(|s| !s.trim().is_empty()) {
+        resolve_url(hub_base, dl)
+    } else if let Some(bid) = build_id.filter(|s| !s.trim().is_empty())
+        && filename != "-"
+    {
+        resolve_url(
+            hub_base,
+            &format!("/artifacts/{}/{}", encode_url_segment(bid), encode_url_segment(filename)),
+        )
+    } else {
+        "-".to_string()
+    }
+}
+
+fn format_tags(val: &Value, hub_base: Option<&str>, style: Style) -> Option<String> {
     let arr = val.as_array()?;
     if arr.is_empty() {
         return Some("No tags configured.".to_string());
     }
-    let mut table = Table::new(&["NAME", "DISTRO", "PARENTS", "FLAGS", "DESCRIPTION"]);
+    let mut table = Table::new(&[
+        "NAME",
+        "DISTRO",
+        "PARENTS",
+        "FLAGS",
+        "DESCRIPTION",
+        "REPO URL",
+    ]);
     for item in arr {
         let Some(obj) = item.as_object() else {
             continue;
@@ -516,16 +709,194 @@ fn format_tags(val: &Value, style: Style) -> Option<String> {
         } else {
             Some(Color::Cyan)
         };
-        let desc = truncate_str(get_str(obj, "description").unwrap_or(""), 48);
+        let name = get_str(obj, "name").unwrap_or("-");
+        let distro = get_str(obj, "distro_profile_id").unwrap_or("-");
+        let desc = truncate_str(get_str(obj, "description").unwrap_or(""), 40);
+        let repo_url = if name != "-" && distro != "-" {
+            format_tag_repo_url(distro, name, hub_base)
+        } else {
+            "-".to_string()
+        };
         table.add_row(vec![
-            Cell::plain(get_str(obj, "name").unwrap_or("-")),
-            Cell::plain(get_str(obj, "distro_profile_id").unwrap_or("-")),
+            Cell::plain(name),
+            Cell::plain(distro),
             Cell::plain(join_str_array(obj.get("parent_tags"))),
             Cell::colored(flag_text, flag_color),
             Cell::plain(desc),
+            Cell::plain(repo_url),
         ]);
     }
     Some(table.render(style))
+}
+
+fn format_tag_packages(val: &Value, tag: &str, style: Style) -> Option<String> {
+    let arr = val.as_array()?;
+    if arr.is_empty() {
+        return Some(format!("No packages configured for tag {tag}."));
+    }
+    let mut table = Table::new(&["PACKAGE", "STATUS", "OWNER", "ADDED"]);
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let status = if get_bool(obj, "blocked") {
+            "blocked"
+        } else {
+            "allowed"
+        };
+        table.add_row(vec![
+            Cell::plain(get_str(obj, "package_name").unwrap_or("-")),
+            Cell::colored(status, state_color(status)),
+            Cell::plain(get_str(obj, "owner").unwrap_or("-")),
+            Cell::plain(format_timestamp(get_str(obj, "added_at"))),
+        ]);
+    }
+    Some(table.render(style))
+}
+
+fn format_tag_repo(
+    val: &Value,
+    show_metadata: bool,
+    hub_base: Option<&str>,
+    style: Style,
+) -> Option<String> {
+    let obj = val.as_object()?;
+    if let Some(repos) = obj.get("repos").and_then(Value::as_array) {
+        if repos.is_empty() {
+            return Some("No tag repositories found.".to_string());
+        }
+        let mut rendered = Vec::with_capacity(repos.len());
+        for repo in repos {
+            if let Some(r_obj) = repo.as_object()
+                && let Some(block) = format_single_tag_repo(r_obj, show_metadata, hub_base, style)
+            {
+                rendered.push(block);
+            }
+        }
+        return Some(rendered.join("\n\n"));
+    }
+    format_single_tag_repo(obj, show_metadata, hub_base, style)
+}
+
+fn format_single_tag_repo(
+    obj: &serde_json::Map<String, Value>,
+    show_metadata: bool,
+    hub_base: Option<&str>,
+    style: Style,
+) -> Option<String> {
+    let tag = get_str(obj, "tag")?;
+    let distro = get_str(obj, "distro_profile_id").unwrap_or("-");
+    let family = get_str(obj, "family");
+    let effective_base = hub_base.or_else(|| get_str(obj, "public_base_url"));
+
+    let header = match family {
+        Some(fam) => format!(
+            "{} {} ({distro}, {fam})",
+            style.bold("Tag Repo"),
+            style.bold(tag)
+        ),
+        None => format!("{} {} ({distro})", style.bold("Tag Repo"), style.bold(tag)),
+    };
+
+    let mut kv = KeyValues::new(2);
+    if let Some(repo_url) = get_str(obj, "repo_url") {
+        kv.push("Repo URL", resolve_url(effective_base, repo_url));
+    }
+    if let Some(mirrorlist_url) = get_str(obj, "mirrorlist_url") {
+        kv.push("Mirrorlist", resolve_url(effective_base, mirrorlist_url));
+    }
+    let pkg_count = get_u64(obj, "package_count");
+    let total_size = get_u64(obj, "total_size_bytes");
+    let pkg_summary = if pkg_count > 0 && total_size > 0 {
+        format!("{pkg_count} ({})", format_bytes(total_size))
+    } else {
+        pkg_count.to_string()
+    };
+    kv.push("Packages", pkg_summary);
+    let meta_count = get_u64(obj, "metadata_count");
+    if meta_count > 0 {
+        kv.push("Metadata", format!("{meta_count} files"));
+    }
+
+    let mut sections = vec![format!("{header}\n{}", kv.render(style))];
+
+    let pkgs = obj
+        .get("packages")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    if pkgs.is_empty() {
+        sections.push(format!(
+            "  {}",
+            style.dim("No published packages in this tag repository.")
+        ));
+    } else {
+        let mut table = Table::new(&["FILENAME", "ARCH", "KIND", "SIZE", "SIGNED", "NVR", "URL"])
+            .indent(2)
+            .right_align(&[3]);
+        for item in pkgs {
+            let Some(p) = item.as_object() else {
+                continue;
+            };
+            let size = p
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .map(format_bytes)
+                .unwrap_or_else(|| "-".to_string());
+            let (signed_text, signed_color) = match p.get("signed").and_then(Value::as_bool) {
+                Some(true) => ("yes", state_color("yes")),
+                Some(false) => ("no", state_color("no")),
+                None => ("-", None),
+            };
+            let url = get_str(p, "download_url")
+                .map(|u| resolve_url(effective_base, u))
+                .unwrap_or_else(|| "-".to_string());
+            table.add_row(vec![
+                Cell::plain(get_str(p, "filename").unwrap_or("-")),
+                Cell::plain(get_str(p, "arch").unwrap_or("-")),
+                Cell::plain(get_str(p, "kind").unwrap_or("-")),
+                Cell::plain(size),
+                Cell::colored(signed_text, signed_color),
+                Cell::plain(get_str(p, "nvr").unwrap_or("-")),
+                Cell::plain(url),
+            ]);
+        }
+        sections.push(table.render(style));
+    }
+
+    if show_metadata
+        && let Some(meta) = obj.get("metadata_files").and_then(Value::as_array)
+        && !meta.is_empty()
+    {
+        let mut mtable = Table::new(&["PATH", "SIZE", "URL"])
+            .indent(2)
+            .right_align(&[1]);
+        for item in meta {
+            let Some(m) = item.as_object() else {
+                continue;
+            };
+            let size = m
+                .get("size_bytes")
+                .and_then(Value::as_u64)
+                .map(format_bytes)
+                .unwrap_or_else(|| "-".to_string());
+            let url = get_str(m, "download_url")
+                .map(|u| resolve_url(effective_base, u))
+                .unwrap_or_else(|| "-".to_string());
+            mtable.add_row(vec![
+                Cell::plain(get_str(m, "path").unwrap_or("-")),
+                Cell::plain(size),
+                Cell::plain(url),
+            ]);
+        }
+        sections.push(format!(
+            "{}\n{}",
+            style.bold(&format!("Metadata Files ({})", meta.len())),
+            mtable.render(style)
+        ));
+    }
+
+    Some(sections.join("\n"))
 }
 
 fn format_create_tag(val: &Value, style: Style) -> Option<String> {
@@ -632,7 +1003,7 @@ fn format_builds(val: &Value, style: Style) -> Option<String> {
     Some(table.render(style))
 }
 
-fn format_build_detail(val: &Value, style: Style) -> Option<String> {
+fn format_build_detail(val: &Value, hub_base: Option<&str>, style: Style) -> Option<String> {
     let obj = val.as_object()?;
     let nvr = get_str(obj, "nvr")?;
     let state = get_str(obj, "state").unwrap_or("unknown");
@@ -646,7 +1017,8 @@ fn format_build_detail(val: &Value, style: Style) -> Option<String> {
     );
 
     let mut kv = KeyValues::new(2);
-    kv.push_if_non_empty("ID", get_str(obj, "id"));
+    let build_id = get_str(obj, "id");
+    kv.push_if_non_empty("ID", build_id);
     kv.push_if_non_empty("Package", get_str(obj, "package_name"));
     let target = get_str(obj, "target_name").unwrap_or("-");
     let distro = get_str(obj, "distro_profile_id").unwrap_or("-");
@@ -662,6 +1034,19 @@ fn format_build_detail(val: &Value, style: Style) -> Option<String> {
     let tags = join_str_array(obj.get("tags"));
     if tags != "-" {
         kv.push("Tags", tags);
+        if distro != "-"
+            && let Some(tag_arr) = obj.get("tags").and_then(Value::as_array)
+        {
+            let repo_urls: Vec<String> = tag_arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+                .map(|t| format_tag_repo_url(distro, t, hub_base))
+                .collect();
+            if !repo_urls.is_empty() {
+                kv.push("Repo URL", repo_urls.join(", "));
+            }
+        }
     }
     let src_type = get_str(obj, "source_type").unwrap_or("git");
     let src_uri = get_str(obj, "source_uri").unwrap_or("-");
@@ -797,21 +1182,24 @@ fn format_build_detail(val: &Value, style: Style) -> Option<String> {
     if let Some(arts) = obj.get("artifacts").and_then(Value::as_array)
         && !arts.is_empty()
     {
-        let mut table = Table::new(&["FILENAME", "KIND", "ARCH", "SIZE", "SIGNED", "SHA256"])
+        let mut table = Table::new(&["FILENAME", "KIND", "ARCH", "SIZE", "SIGNED", "SHA256", "URL"])
             .indent(2)
             .right_align(&[3]);
         for art in arts {
             let Some(a) = art.as_object() else {
                 continue;
             };
+            let filename = get_str(a, "filename").unwrap_or("-");
             let signed = if get_bool(a, "signed") { "yes" } else { "no" };
+            let url = artifact_download_url(a, build_id, filename, hub_base);
             table.add_row(vec![
-                Cell::plain(get_str(a, "filename").unwrap_or("-")),
+                Cell::plain(filename),
                 Cell::plain(get_str(a, "kind").unwrap_or("-")),
                 Cell::plain(get_str(a, "arch").unwrap_or("-")),
                 Cell::plain(format_bytes(get_u64(a, "size_bytes"))),
                 Cell::colored(signed, state_color(signed)),
                 Cell::plain(short_hash(get_str(a, "sha256").unwrap_or("-"), 16)),
+                Cell::plain(url),
             ]);
         }
         sections.push(format!(
@@ -2328,8 +2716,16 @@ mod tests {
             format_response(&Commands::Targets, Some(&json!([])), "[]", Style::plain()),
             "No targets configured."
         );
+        let empty_builds_cmd = Commands::Builds {
+            distro: None,
+            target: None,
+            tag: None,
+            package: None,
+            arch: None,
+            state: None,
+        };
         assert_eq!(
-            format_response(&Commands::Builds, Some(&json!([])), "[]", Style::plain()),
+            format_response(&empty_builds_cmd, Some(&json!([])), "[]", Style::plain()),
             "No builds found."
         );
         assert_eq!(
@@ -2374,8 +2770,8 @@ mod tests {
                 "created_at": "2026-12-20T15:04:05.500Z"
             }
         ]);
-        let plain = format_response(&Commands::Builds, Some(&builds), "", Style::plain());
-        let colored = format_response(&Commands::Builds, Some(&builds), "", Style { color: true });
+        let plain = format_response(&empty_builds_cmd, Some(&builds), "", Style::plain());
+        let colored = format_response(&empty_builds_cmd, Some(&builds), "", Style { color: true });
         assert_eq!(strip_ansi(&colored), plain);
         assert!(plain.contains("11111111-2222-3333-4444-555555555555"));
         assert!(plain.contains("base-hit"));
@@ -3254,7 +3650,245 @@ mod tests {
 
         // Fallback to pretty JSON if response shape is unexpected.
         let unexpected = json!({ "unexpected": 1 });
-        let fb = format_response(&Commands::Builds, Some(&unexpected), "", Style::plain());
+        let fb = format_response(
+            &Commands::Builds {
+                distro: None,
+                target: None,
+                tag: None,
+                package: None,
+                arch: None,
+                state: None,
+            },
+            Some(&unexpected),
+            "",
+            Style::plain(),
+        );
         assert_eq!(fb, serde_json::to_string_pretty(&unexpected).unwrap());
+    }
+
+    #[test]
+    fn formats_package_detail_tag_packages_tag_repo_and_full_urls() {
+        let base = Some("https://buildit.example");
+
+        // 1. Tags include REPO URL column resolved against hub base.
+        let tags_out = format_response_with_base(
+            &Commands::Tags,
+            Some(&json!([{
+                "name": "f44-candidate",
+                "distro_profile_id": "fedora-44",
+                "parent_tags": [],
+                "locked": false,
+                "description": "Candidate builds"
+            }])),
+            "",
+            base,
+            Style::plain(),
+        );
+        assert!(tags_out.contains("REPO URL"));
+        assert!(tags_out.contains("https://buildit.example/repo/fedora-44/f44-candidate/"));
+
+        // 2. Build detail shows full artifact URL and Repo URL.
+        let build_out = format_response_with_base(
+            &Commands::Build {
+                build_id: "b-1".into(),
+            },
+            Some(&json!({
+                "id": "b-1",
+                "nvr": "demo-1.0-1.fc44",
+                "package_name": "demo",
+                "target_name": "f44-release",
+                "distro_profile_id": "fedora-44",
+                "state": "succeeded",
+                "tags": ["f44-candidate"],
+                "arches": ["x86_64"],
+                "artifacts": [{
+                    "filename": "demo-1.0-1.fc44.x86_64.rpm",
+                    "kind": "pkg",
+                    "arch": "x86_64",
+                    "size_bytes": 4096,
+                    "signed": true,
+                    "sha256": "0123456789abcdef0123456789abcdef",
+                    "download_url": "/artifacts/b-1/demo-1.0-1.fc44.x86_64.rpm"
+                }]
+            })),
+            "",
+            base,
+            Style::plain(),
+        );
+        assert!(build_out.contains("https://buildit.example/repo/fedora-44/f44-candidate/"));
+        assert!(build_out.contains("https://buildit.example/artifacts/b-1/demo-1.0-1.fc44.x86_64.rpm"));
+
+        // 3. Package detail shows upstream repo, web URL, tag bindings, and latest artifact links.
+        let pkg_out = format_response_with_base(
+            &Commands::Package {
+                name: "demo".into(),
+            },
+            Some(&json!({
+                "package": {
+                    "name": "demo",
+                    "owner": "alice",
+                    "default_ref": "main",
+                    "upstream_repo_url": "https://git.example/org/demo",
+                    "description": "Demo package"
+                },
+                "tag_bindings": [{
+                    "tag_name": "f44-candidate",
+                    "package_name": "demo",
+                    "owner": "alice",
+                    "blocked": false,
+                    "added_at": "2026-12-20T15:00:00Z"
+                }],
+                "builds": [{
+                    "id": "b-1",
+                    "nvr": "demo-1.0-1.fc44",
+                    "distro_profile_id": "fedora-44",
+                    "state": "succeeded",
+                    "tags": ["f44-candidate"],
+                    "created_at": "2026-12-20T15:05:00Z",
+                    "artifacts": [{
+                        "filename": "demo-1.0-1.fc44.x86_64.rpm",
+                        "kind": "pkg",
+                        "arch": "x86_64",
+                        "size_bytes": 4096,
+                        "signed": true,
+                        "download_url": "/artifacts/b-1/demo-1.0-1.fc44.x86_64.rpm"
+                    }]
+                }]
+            })),
+            "",
+            base,
+            Style::plain(),
+        );
+        assert!(pkg_out.contains("Package demo"));
+        assert!(pkg_out.contains("https://git.example/org/demo"));
+        assert!(pkg_out.contains("https://buildit.example/#/packages/demo"));
+        assert!(pkg_out.contains("Latest Artifacts (demo-1.0-1.fc44)"));
+        assert!(pkg_out.contains("https://buildit.example/artifacts/b-1/demo-1.0-1.fc44.x86_64.rpm"));
+
+        // 4. Tag packages allowlist formatting.
+        let tp_out = format_response_with_base(
+            &Commands::TagPackages {
+                tag: "f44-candidate".into(),
+            },
+            Some(&json!([{
+                "tag_name": "f44-candidate",
+                "package_name": "demo",
+                "owner": "alice",
+                "blocked": false,
+                "added_at": "2026-12-20T15:00:00Z"
+            }])),
+            "",
+            base,
+            Style::plain(),
+        );
+        assert!(tp_out.contains("demo"));
+        assert!(tp_out.contains("allowed"));
+
+        // 5. Single tag-repo formatting with metadata.
+        let single_repo_cmd = Commands::TagRepo {
+            tag: Some("f44-candidate".into()),
+            distro: None,
+            arch: None,
+            kind: None,
+            package: None,
+            search: None,
+            metadata: true,
+            include_archived: false,
+        };
+        let repo_out = format_response_with_base(
+            &single_repo_cmd,
+            Some(&json!({
+                "tag": "f44-candidate",
+                "distro_profile_id": "fedora-44",
+                "family": "rpm",
+                "repo_url": "/repo/fedora-44/f44-candidate/",
+                "mirrorlist_url": "/repo/fedora-44/f44-candidate/mirrorlist",
+                "package_count": 1,
+                "metadata_count": 1,
+                "total_size_bytes": 4096,
+                "packages": [{
+                    "filename": "demo-1.0-1.fc44.x86_64.rpm",
+                    "path": "Packages/demo-1.0-1.fc44.x86_64.rpm",
+                    "download_url": "/repo/fedora-44/f44-candidate/Packages/demo-1.0-1.fc44.x86_64.rpm",
+                    "arch": "x86_64",
+                    "kind": "pkg",
+                    "size_bytes": 4096,
+                    "signed": true,
+                    "nvr": "demo-1.0-1.fc44"
+                }],
+                "metadata_files": [{
+                    "filename": "repomd.xml",
+                    "path": "repodata/repomd.xml",
+                    "download_url": "/repo/fedora-44/f44-candidate/repodata/repomd.xml",
+                    "size_bytes": 512
+                }]
+            })),
+            "",
+            base,
+            Style::plain(),
+        );
+        assert!(repo_out.contains("Tag Repo f44-candidate (fedora-44, rpm)"));
+        assert!(repo_out.contains("https://buildit.example/repo/fedora-44/f44-candidate/Packages/demo-1.0-1.fc44.x86_64.rpm"));
+        assert!(repo_out.contains("Metadata Files (1)"));
+        assert!(repo_out.contains("https://buildit.example/repo/fedora-44/f44-candidate/repodata/repomd.xml"));
+
+        // 6. Multi-tag repo listing (`buildit tag-repo` with no tag arg).
+        let multi_repo_cmd = Commands::TagRepo {
+            tag: None,
+            distro: None,
+            arch: None,
+            kind: None,
+            package: None,
+            search: None,
+            metadata: false,
+            include_archived: false,
+        };
+        let multi_out = format_response_with_base(
+            &multi_repo_cmd,
+            Some(&json!({
+                "count": 2,
+                "repos": [
+                    {
+                        "tag": "f44-candidate",
+                        "distro_profile_id": "fedora-44",
+                        "family": "rpm",
+                        "repo_url": "/repo/fedora-44/f44-candidate/",
+                        "mirrorlist_url": "/repo/fedora-44/f44-candidate/mirrorlist",
+                        "package_count": 0,
+                        "metadata_count": 0,
+                        "total_size_bytes": 0,
+                        "packages": [],
+                        "metadata_files": []
+                    },
+                    {
+                        "tag": "alpine-candidate",
+                        "distro_profile_id": "alpine-3.24",
+                        "family": "apk",
+                        "repo_url": "/repo/alpine-3.24/alpine-candidate/",
+                        "mirrorlist_url": "/repo/alpine-3.24/alpine-candidate/mirrorlist",
+                        "package_count": 1,
+                        "metadata_count": 1,
+                        "total_size_bytes": 1024,
+                        "packages": [{
+                            "filename": "hello-1.0-r0.apk",
+                            "path": "x86_64/hello-1.0-r0.apk",
+                            "download_url": "/repo/alpine-3.24/alpine-candidate/x86_64/hello-1.0-r0.apk",
+                            "arch": "x86_64",
+                            "kind": "pkg",
+                            "size_bytes": 1024,
+                            "signed": true,
+                            "nvr": "hello-1.0-r0"
+                        }],
+                        "metadata_files": []
+                    }
+                ]
+            })),
+            "",
+            base,
+            Style::plain(),
+        );
+        assert!(multi_out.contains("No published packages in this tag repository."));
+        assert!(multi_out.contains("Tag Repo alpine-candidate (alpine-3.24, apk)"));
+        assert!(multi_out.contains("https://buildit.example/repo/alpine-3.24/alpine-candidate/x86_64/hello-1.0-r0.apk"));
     }
 }

@@ -32,6 +32,11 @@ pub(crate) enum Commands {
     Metrics,
     /// List registered packages across distros.
     Packages,
+    /// Inspect a single package (upstream repo, tag bindings, builds, artifact links).
+    Package {
+        /// Package name.
+        name: String,
+    },
     /// Register or update a first-class package.
     CreatePkg {
         #[arg(long)]
@@ -91,8 +96,52 @@ pub(crate) enum Commands {
         #[arg(long)]
         blocked: bool,
     },
+    /// List packages allowed or blocked in a tag.
+    TagPackages {
+        /// Tag name.
+        tag: String,
+    },
+    /// List published packages and download links in one or all tag repositories.
+    TagRepo {
+        /// Optional tag name (omit to list repositories for all active tags).
+        tag: Option<String>,
+        /// Filter by distribution profile ID (when listing all tags).
+        #[arg(long)]
+        distro: Option<String>,
+        /// Filter by architecture (e.g. x86_64, aarch64, noarch, src).
+        #[arg(long)]
+        arch: Option<String>,
+        /// Filter by artifact kind (e.g. pkg, debug, src).
+        #[arg(long)]
+        kind: Option<String>,
+        /// Filter by registered package name.
+        #[arg(long)]
+        package: Option<String>,
+        /// Case-insensitive substring filter on filename, path, package, or NVR.
+        #[arg(long)]
+        search: Option<String>,
+        /// Also print repository metadata files (repomd.xml, APKINDEX.tar.gz, etc.).
+        #[arg(long)]
+        metadata: bool,
+        /// Include archived tags when listing all tag repositories.
+        #[arg(long)]
+        include_archived: bool,
+    },
     /// List recent builds.
-    Builds,
+    Builds {
+        #[arg(long)]
+        distro: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        #[arg(long)]
+        package: Option<String>,
+        #[arg(long)]
+        arch: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+    },
     /// Inspect a single build (manifest, snapshots, internal repos, installed packages).
     Build {
         /// Build UUID.
@@ -389,6 +438,11 @@ async fn main() -> Result<()> {
         Commands::Overview => send_get("/api/v1/overview").send().await?,
         Commands::Metrics => send_get("/metrics").send().await?,
         Commands::Packages => send_get("/api/v1/packages").send().await?,
+        Commands::Package { name } => {
+            send_get(&format!("/api/v1/packages/{}", encode_path_segment(name)))
+                .send()
+                .await?
+        }
         Commands::CreatePkg {
             name,
             description,
@@ -474,7 +528,78 @@ async fn main() -> Result<()> {
             .send()
             .await?
         }
-        Commands::Builds => send_get("/api/v1/builds").send().await?,
+        Commands::TagPackages { tag } => {
+            send_get(&format!("/api/v1/tags/{}/packages", encode_path_segment(tag)))
+                .send()
+                .await?
+        }
+        Commands::TagRepo {
+            tag,
+            distro,
+            arch,
+            kind,
+            package,
+            search,
+            include_archived,
+            ..
+        } => {
+            let mut params: Vec<(&str, &str)> = Vec::new();
+            if let Some(a) = arch.as_deref() {
+                params.push(("arch", a));
+            }
+            if let Some(k) = kind.as_deref() {
+                params.push(("kind", k));
+            }
+            if let Some(p) = package.as_deref() {
+                params.push(("package", p));
+            }
+            if let Some(s) = search.as_deref() {
+                params.push(("search", s));
+            }
+            if let Some(t) = tag.as_deref() {
+                send_get(&format!("/api/v1/tags/{}/repo", encode_path_segment(t)))
+                    .query(&params)
+                    .send()
+                    .await?
+            } else {
+                if let Some(d) = distro.as_deref() {
+                    params.push(("distro", d));
+                }
+                if *include_archived {
+                    params.push(("include_archived", "true"));
+                }
+                send_get("/api/v1/repos").query(&params).send().await?
+            }
+        }
+        Commands::Builds {
+            distro,
+            target,
+            tag,
+            package,
+            arch,
+            state,
+        } => {
+            let mut params: Vec<(&str, &str)> = Vec::new();
+            if let Some(d) = distro.as_deref() {
+                params.push(("distro", d));
+            }
+            if let Some(t) = target.as_deref() {
+                params.push(("target", t));
+            }
+            if let Some(tg) = tag.as_deref() {
+                params.push(("tag", tg));
+            }
+            if let Some(p) = package.as_deref() {
+                params.push(("package", p));
+            }
+            if let Some(a) = arch.as_deref() {
+                params.push(("arch", a));
+            }
+            if let Some(s) = state.as_deref() {
+                params.push(("state", s));
+            }
+            send_get("/api/v1/builds").query(&params).send().await?
+        }
         Commands::Build { build_id } => {
             send_get(&format!("/api/v1/builds/{}", encode_path_segment(build_id)))
                 .send()
@@ -820,10 +945,11 @@ async fn main() -> Result<()> {
         return Err(format::format_http_error(status, &text));
     }
 
-    let rendered = format::format_response(
+    let rendered = format::format_response_with_base(
         &cli.command,
         parsed_json.as_ref(),
         &text,
+        Some(base),
         format::Style::detect(),
     );
     if !rendered.is_empty() {
@@ -1156,6 +1282,91 @@ mod tests {
                 assert!(formal_on_push);
             }
             _ => panic!("expected Webhook Create"),
+        }
+    }
+
+    #[test]
+    fn parses_package_tag_packages_tag_repo_and_builds_filters() {
+        let cli = Cli::try_parse_from(["buildit", "package", "demo"]).unwrap();
+        match cli.command {
+            Commands::Package { name } => assert_eq!(name, "demo"),
+            _ => panic!("expected Package"),
+        }
+
+        let cli = Cli::try_parse_from(["buildit", "tag-packages", "f44-candidate"]).unwrap();
+        match cli.command {
+            Commands::TagPackages { tag } => assert_eq!(tag, "f44-candidate"),
+            _ => panic!("expected TagPackages"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "buildit",
+            "tag-repo",
+            "f44-candidate",
+            "--arch",
+            "x86_64",
+            "--kind",
+            "pkg",
+            "--search",
+            "demo",
+            "--metadata",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::TagRepo {
+                tag,
+                arch,
+                kind,
+                search,
+                metadata,
+                ..
+            } => {
+                assert_eq!(tag.as_deref(), Some("f44-candidate"));
+                assert_eq!(arch.as_deref(), Some("x86_64"));
+                assert_eq!(kind.as_deref(), Some("pkg"));
+                assert_eq!(search.as_deref(), Some("demo"));
+                assert!(metadata);
+            }
+            _ => panic!("expected TagRepo"),
+        }
+
+        let all_repos = Cli::try_parse_from([
+            "buildit",
+            "tag-repo",
+            "--distro",
+            "alpine-3.24",
+            "--include-archived",
+        ])
+        .unwrap();
+        match all_repos.command {
+            Commands::TagRepo {
+                tag,
+                distro,
+                include_archived,
+                ..
+            } => {
+                assert!(tag.is_none());
+                assert_eq!(distro.as_deref(), Some("alpine-3.24"));
+                assert!(include_archived);
+            }
+            _ => panic!("expected TagRepo"),
+        }
+
+        let builds = Cli::try_parse_from([
+            "buildit",
+            "builds",
+            "--tag",
+            "f44-candidate",
+            "--package",
+            "demo",
+        ])
+        .unwrap();
+        match builds.command {
+            Commands::Builds { tag, package, .. } => {
+                assert_eq!(tag.as_deref(), Some("f44-candidate"));
+                assert_eq!(package.as_deref(), Some("demo"));
+            }
+            _ => panic!("expected Builds"),
         }
     }
 }
