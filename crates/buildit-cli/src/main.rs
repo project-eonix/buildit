@@ -1,3 +1,5 @@
+mod format;
+
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -15,12 +17,15 @@ struct Cli {
     /// Skip TLS certificate verification (use only for dev/internal hubs).
     #[arg(long, env = "BUILDIT_INSECURE")]
     insecure: bool,
+    /// Output raw JSON instead of human-friendly text.
+    #[arg(short = 'j', long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand)]
-enum Commands {
+pub(crate) enum Commands {
     /// Show hub overview metrics.
     Overview,
     /// Fetch Prometheus metrics text from /metrics.
@@ -296,9 +301,9 @@ async fn main() -> Result<()> {
         req
     };
 
-    let mut env_pkg_filter: Option<(Option<String>, Option<String>)> = None;
+    let mut env_pkg_filter: Option<(Option<&str>, Option<&str>)> = None;
 
-    let resp = match cli.command {
+    let resp = match &cli.command {
         Commands::Overview => send_get("/api/v1/overview").send().await?,
         Commands::Metrics => send_get("/metrics").send().await?,
         Commands::Packages => send_get("/api/v1/packages").send().await?,
@@ -311,7 +316,7 @@ async fn main() -> Result<()> {
             source_prep_json,
         } => {
             let source_prep: serde_json::Value = match source_prep_json {
-                Some(raw) => serde_json::from_str(&raw)?,
+                Some(raw) => serde_json::from_str(raw)?,
                 None => json!({}),
             };
             send_post(
@@ -377,7 +382,7 @@ async fn main() -> Result<()> {
             blocked,
         } => {
             send_post(
-                &format!("/api/v1/tags/{}/packages", encode_path_segment(&tag)),
+                &format!("/api/v1/tags/{}/packages", encode_path_segment(tag)),
                 json!({
                     "package_name": package,
                     "owner": owner,
@@ -389,14 +394,14 @@ async fn main() -> Result<()> {
         }
         Commands::Builds => send_get("/api/v1/builds").send().await?,
         Commands::Build { build_id } => {
-            send_get(&format!("/api/v1/builds/{}", encode_path_segment(&build_id)))
+            send_get(&format!("/api/v1/builds/{}", encode_path_segment(build_id)))
                 .send()
                 .await?
         }
         Commands::Logs { build_id } => {
             send_get(&format!(
                 "/api/v1/builds/{}/logs",
-                encode_path_segment(&build_id)
+                encode_path_segment(build_id)
             ))
             .send()
             .await?
@@ -407,23 +412,23 @@ async fn main() -> Result<()> {
             source,
             search,
         } => {
-            env_pkg_filter = Some((source, search));
+            env_pkg_filter = Some((source.as_deref(), search.as_deref()));
             send_get(&format!(
                 "/api/v1/env-images/{}/packages",
-                encode_path_segment(&env_key)
+                encode_path_segment(env_key)
             ))
             .send()
             .await?
         }
         Commands::RepoSnapshots { distro, arch, tag } => {
-            let mut params: Vec<(&str, String)> = Vec::new();
-            if let Some(d) = distro {
+            let mut params: Vec<(&str, &str)> = Vec::new();
+            if let Some(d) = distro.as_deref() {
                 params.push(("distro", d));
             }
-            if let Some(a) = arch {
+            if let Some(a) = arch.as_deref() {
                 params.push(("arch", a));
             }
-            if let Some(t) = tag {
+            if let Some(t) = tag.as_deref() {
                 params.push(("tag", t));
             }
             send_get("/api/v1/repo-snapshots")
@@ -456,22 +461,22 @@ async fn main() -> Result<()> {
             arch,
             distro,
         } => {
-            let mut params: Vec<(&str, String)> = Vec::new();
-            if let Some(v) = version {
+            let mut params: Vec<(&str, &str)> = Vec::new();
+            if let Some(v) = version.as_deref() {
                 params.push(("version", v));
             }
-            if let Some(r) = release {
+            if let Some(r) = release.as_deref() {
                 params.push(("release", r));
             }
-            if let Some(a) = arch {
+            if let Some(a) = arch.as_deref() {
                 params.push(("arch", a));
             }
-            if let Some(d) = distro {
+            if let Some(d) = distro.as_deref() {
                 params.push(("distro", d));
             }
             send_get(&format!(
                 "/api/v1/packages/{}/impacted-builds",
-                encode_path_segment(&pkg_name)
+                encode_path_segment(pkg_name)
             ))
             .query(&params)
             .send()
@@ -506,7 +511,7 @@ async fn main() -> Result<()> {
         Commands::DeleteWorker { worker_id } => {
             send_delete(&format!(
                 "/api/v1/workers/{}",
-                encode_path_segment(&worker_id)
+                encode_path_segment(worker_id)
             ))
             .send()
             .await?
@@ -607,18 +612,37 @@ async fn main() -> Result<()> {
 
     let status = resp.status();
     let text = resp.text().await?;
-    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&text) {
-        if let Some((source_filter, search_filter)) = env_pkg_filter
-            && (source_filter.is_some() || search_filter.is_some())
-        {
-            filter_env_packages_json(&mut val, source_filter.as_deref(), search_filter.as_deref());
-        }
-        println!("{}", serde_json::to_string_pretty(&val)?);
-    } else {
-        println!("{text}");
+    let mut parsed_json = serde_json::from_str::<serde_json::Value>(&text).ok();
+    if let (Some(val), Some((source_filter, search_filter))) = (&mut parsed_json, env_pkg_filter)
+        && (source_filter.is_some() || search_filter.is_some())
+    {
+        filter_env_packages_json(val, source_filter, search_filter);
     }
+
+    if cli.json {
+        if let Some(val) = parsed_json {
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        } else if !text.is_empty() {
+            println!("{text}");
+        }
+        if !status.is_success() {
+            anyhow::bail!("request failed with HTTP {status}");
+        }
+        return Ok(());
+    }
+
     if !status.is_success() {
-        anyhow::bail!("request failed with HTTP {status}");
+        return Err(format::format_http_error(status, &text));
+    }
+
+    let rendered = format::format_response(
+        &cli.command,
+        parsed_json.as_ref(),
+        &text,
+        format::Style::detect(),
+    );
+    if !rendered.is_empty() {
+        println!("{rendered}");
     }
     Ok(())
 }
@@ -868,5 +892,40 @@ mod tests {
         filter_env_packages_json(&mut payload, Some("internal"), Some("my-"));
         assert_eq!(payload["count"], 1);
         assert_eq!(payload["installed_packages"][0]["name"], "my-lib");
+    }
+
+    #[test]
+    fn parses_global_json_flag_before_and_after_subcommand() {
+        let default_cli = Cli::try_parse_from(["buildit", "builds"]).unwrap();
+        assert!(!default_cli.json);
+
+        let short_before = Cli::try_parse_from(["buildit", "-j", "builds"]).unwrap();
+        assert!(short_before.json);
+
+        let long_before = Cli::try_parse_from(["buildit", "--json", "overview"]).unwrap();
+        assert!(long_before.json);
+
+        let short_after = Cli::try_parse_from(["buildit", "builds", "-j"]).unwrap();
+        assert!(short_after.json);
+
+        let long_after_args = Cli::try_parse_from([
+            "buildit",
+            "env-packages",
+            "abc123",
+            "--source",
+            "internal",
+            "--json",
+        ])
+        .unwrap();
+        assert!(long_after_args.json);
+        match long_after_args.command {
+            Commands::EnvPackages {
+                env_key, source, ..
+            } => {
+                assert_eq!(env_key, "abc123");
+                assert_eq!(source.as_deref(), Some("internal"));
+            }
+            _ => panic!("expected EnvPackages"),
+        }
     }
 }
