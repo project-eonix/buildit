@@ -2,14 +2,23 @@
 
 All management routes are prefixed with `/api/v1`. Protected routes authenticate
 through `AuthProvider` (`Authorization: Bearer <token>` for API tokens or OIDC
-JWTs, or configured SSO proxy headers) when `BUILDIT_AUTH_REQUIRED=1`.
+JWTs, configured SSO proxy headers, or `HttpOnly` `buildit_session` browser
+cookies) when `auth_required` is enabled.
 
 ## Health, Metrics, and Auth
 - `GET /healthz` - Service, PostgreSQL, and worker-mode status
 - `GET /metrics` - Prometheus text exposition metrics
+- `GET /api/v1/auth/status` - Public auth status (`auth_required`, enabled
+  `methods`, current `principal` or `null`, and `session_ttl_secs`)
+- `POST /api/v1/auth/login` - Exchange an API token or OIDC JWT for an
+  `HttpOnly; SameSite=Lax` (`Secure` on HTTPS) `buildit_session` cookie
+- `POST /api/v1/auth/logout` - Revoke and clear the active `buildit_session`
+  cookie
 - `GET /api/v1/auth/me` - Current authenticated `Principal`
-- `GET / POST /api/v1/auth/tokens` - List or create API tokens (admin)
-- `DELETE /api/v1/auth/tokens/{id}` - Revoke an API token (admin)
+- `GET / POST /api/v1/auth/tokens` - List or create persisted API tokens (admin;
+  raw token returned once on creation)
+- `DELETE /api/v1/auth/tokens/{id}` - Revoke a non-bootstrap API token and
+  cascade-revoke web sessions minted from it (admin)
 
 ## Distributions, Tags, Side-Tags, Targets, and Packages
 - `GET / POST /api/v1/distros/profiles` - List or import YAML distro profiles

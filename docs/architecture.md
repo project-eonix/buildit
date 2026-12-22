@@ -79,9 +79,13 @@ pub trait AuthProvider: Send + Sync {
 ```
 
 `buildit-hub` executes an ordered `AuthChain` of `Vec<Arc<dyn AuthProvider>>`:
-- `ApiTokenAuthProvider` (`Authorization: Bearer bi_...`, SHA-256 hashed)
+- `ApiTokenAuthProvider` (`Authorization: Bearer bi_...`, SHA-256 hashed,
+  persisted in PostgreSQL `api_tokens`)
 - `OidcAuthProvider` (JWT/JWKS verification with configurable role claims)
-- `ProxySsoAuthProvider` (configurable user and groups headers)
+- `TrustedHeaderAuthProvider` (configurable user and groups headers)
+- `SessionCookieAuthProvider` (`HttpOnly` `buildit_session` browser cookies,
+  SHA-256 hashed and persisted in `web_sessions`; revoking an API token
+  cascades to web sessions minted from it)
 
 ## 4. Package / Tag / Target / Promote Model
 
