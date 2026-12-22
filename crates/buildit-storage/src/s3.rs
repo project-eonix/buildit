@@ -217,24 +217,32 @@ impl ArtifactStore for S3ArtifactStore {
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
         let clean = prefix.trim_start_matches('/');
         let path = format!("/{}", self.bucket);
-        let resp = self
-            .send_signed(
-                Method::GET,
-                &path,
-                &[("list-type", "2"), ("prefix", clean)],
-                b"",
-            )
-            .await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(StorageError::Backend(format!(
-                "s3 list '{clean}' failed: HTTP {status} {text}"
-            )));
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+        loop {
+            let mut query: Vec<(&str, &str)> = vec![("list-type", "2"), ("prefix", clean)];
+            if let Some(tok) = continuation.as_deref() {
+                query.push(("continuation-token", tok));
+            }
+            let resp = self.send_signed(Method::GET, &path, &query, b"").await?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(StorageError::Backend(format!(
+                    "s3 list '{clean}' failed: HTTP {status} {text}"
+                )));
+            }
+            let xml = resp.text().await?;
+            keys.extend(parse_s3_list_keys(&xml));
+            match parse_s3_next_continuation_token(&xml) {
+                Some(next) if Some(next.as_str()) != continuation.as_deref() => {
+                    continuation = Some(next);
+                }
+                _ => break,
+            }
         }
-        let xml = resp.text().await?;
-        let mut keys = parse_s3_list_keys(&xml);
         keys.sort();
+        keys.dedup();
         Ok(keys)
     }
 
@@ -288,14 +296,37 @@ pub(crate) fn parse_s3_list_keys(xml: &str) -> Vec<String> {
             break;
         };
         let key = &after_start[..end];
-        out.push(
-            key.replace("&amp;", "&")
-                .replace("&lt;", "<")
-                .replace("&gt;", ">"),
-        );
+        out.push(unescape_xml(key));
         rest = &after_start[end + 6..];
     }
     out
+}
+
+pub(crate) fn parse_s3_next_continuation_token(xml: &str) -> Option<String> {
+    let truncated = extract_xml_tag(xml, "IsTruncated")
+        .map(|v| v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    if !truncated {
+        return None;
+    }
+    extract_xml_tag(xml, "NextContinuationToken")
+        .map(|v| unescape_xml(v.trim()))
+        .filter(|v| !v.is_empty())
+}
+
+fn extract_xml_tag<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let rest = &xml[start..];
+    let end = rest.find(&close)?;
+    Some(&rest[..end])
+}
+
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
 }
 
 #[cfg(test)]
@@ -338,6 +369,16 @@ mod tests {
         assert_eq!(
             parse_s3_list_keys(xml),
             vec!["repo/f44/a.rpm".to_string(), "repo/f44/b.rpm".to_string()]
+        );
+        assert_eq!(parse_s3_next_continuation_token(xml), None);
+    }
+
+    #[test]
+    fn parses_list_objects_v2_continuation_token() {
+        let xml = r#"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>tok&amp;1</NextContinuationToken><Contents><Key>repo/f44/a.rpm</Key></Contents></ListBucketResult>"#;
+        assert_eq!(
+            parse_s3_next_continuation_token(xml),
+            Some("tok&1".to_string())
         );
     }
 

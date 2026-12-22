@@ -457,6 +457,7 @@ pub struct AppState {
     pub logs: Arc<RwLock<HashMap<Uuid, Vec<LogEntry>>>>,
     pub task_logs: Arc<RwLock<HashMap<Uuid, Vec<LogEntry>>>>,
     pub log_channels: Arc<RwLock<HashMap<Uuid, broadcast::Sender<LogEntry>>>>,
+    pub repo_locks: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl AppState {
@@ -654,7 +655,18 @@ impl AppState {
             logs: Arc::new(RwLock::new(HashMap::new())),
             task_logs: Arc::new(RwLock::new(HashMap::new())),
             log_channels: Arc::new(RwLock::new(HashMap::new())),
+            repo_locks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Return a per-repository async mutex used to serialize hydrate -> sign ->
+    /// index -> sync cycles targeting the same `<distro>/<tag>` repository.
+    pub async fn repo_lock(&self, repo_key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.repo_locks.lock().await;
+        locks
+            .entry(repo_key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub async fn append_log(&self, build_id: Uuid, stage: &str, stream: &str, line: String) {

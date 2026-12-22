@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
-use std::path::{Path as StdPath, PathBuf};
+use std::path::{Component, Path as StdPath, PathBuf};
 use std::time::Duration;
 
 use axum::extract::multipart::MultipartError;
@@ -1100,10 +1100,19 @@ async fn promote_build(
                     }),
                 )
                 .await;
-            match sign_and_index_for_profile(&state, &profile_dto, &paths, &repo_root, arch).await {
+            let prefix = format!("repo/{}/{dest_tag}", snapshot.distro_profile_id);
+            match publish_tag_repo_with_store(
+                &state,
+                &profile_dto,
+                &paths,
+                &repo_root,
+                &prefix,
+                arch,
+                None,
+            )
+            .await
+            {
                 Ok(res) => {
-                    let prefix = format!("repo/{}/{dest_tag}", snapshot.distro_profile_id);
-                    sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
                     let snap = crate::repo_snapshot::resolve_or_refresh_snapshot(
                         &state,
                         &profile_dto.profile,
@@ -1298,9 +1307,121 @@ async fn copy_signed_artifacts_to_store(
     }
 }
 
-async fn sync_repo_dir_to_store(state: &AppState, repo_root: &StdPath, prefix: &str) {
-    if state.cfg.s3.is_none() {
-        return;
+fn is_repo_index_rel_path(rel: &str) -> bool {
+    rel == "repodata"
+        || rel.starts_with("repodata/")
+        || rel == "APKINDEX.tar.gz"
+        || rel.ends_with("/APKINDEX.tar.gz")
+        || rel == "SHA256SUMS"
+}
+
+fn is_repo_index_manifest_rel_path(rel: &str) -> bool {
+    rel == "repodata/repomd.xml"
+        || rel == "APKINDEX.tar.gz"
+        || rel.ends_with("/APKINDEX.tar.gz")
+        || rel == "SHA256SUMS"
+}
+
+fn should_sync_repo_with_store(state: &AppState, prefix: &str) -> bool {
+    state.cfg.s3.is_some() || state.store.resolve_local_path(prefix).is_none()
+}
+
+#[cfg(unix)]
+fn set_repo_mode(path: &StdPath, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn set_repo_mode(_path: &StdPath, _mode: u32) {}
+
+/// Hydrate existing package objects for a tag repository from remote object
+/// storage (S3/MinIO) into local `repo_root` before running repo indexing.
+///
+/// This keeps stateless Hub deployments (ephemeral `data_dir`) and multi-replica
+/// Hubs from overwriting `repodata/repomd.xml` or `APKINDEX.tar.gz` with only
+/// the newly built/promoted package. Returns the set of pre-existing object keys
+/// in remote storage so subsequent sync skips untouched package blobs.
+async fn hydrate_repo_dir_from_store(
+    state: &AppState,
+    repo_root: &StdPath,
+    prefix: &str,
+) -> Result<HashSet<String>, String> {
+    if !should_sync_repo_with_store(state, prefix) {
+        return Ok(HashSet::new());
+    }
+    let clean_prefix = prefix.trim_end_matches('/');
+    let list_prefix = format!("{clean_prefix}/");
+    let keys = state
+        .store
+        .list_prefix(&list_prefix)
+        .await
+        .map_err(|e| format!("failed to list remote repo '{list_prefix}': {e}"))?;
+
+    let mut existing_keys = HashSet::new();
+    let mut downloaded_any = false;
+
+    for key in keys {
+        let Some(rel) = key.strip_prefix(&list_prefix) else {
+            continue;
+        };
+        if rel.is_empty() || rel.ends_with('/') {
+            continue;
+        }
+        let rel_path = StdPath::new(rel);
+        if !rel_path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+        {
+            continue;
+        }
+        if is_repo_index_rel_path(rel) {
+            continue;
+        }
+        existing_keys.insert(key.clone());
+
+        let dest = repo_root.join(rel_path);
+        if tokio::fs::try_exists(&dest).await.unwrap_or(false) {
+            continue;
+        }
+        let bytes = state
+            .store
+            .get_bytes(&key)
+            .await
+            .map_err(|e| format!("failed to hydrate remote repo object '{key}': {e}"))?;
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("failed to create repo dir '{}': {e}", parent.display()))?;
+            set_repo_mode(parent, 0o777);
+        }
+        tokio::fs::write(&dest, &bytes)
+            .await
+            .map_err(|e| format!("failed to write hydrated object '{}': {e}", dest.display()))?;
+        set_repo_mode(&dest, 0o666);
+        downloaded_any = true;
+    }
+
+    if downloaded_any {
+        set_repo_mode(repo_root, 0o777);
+        let stale_repodata = repo_root.join("repodata");
+        if tokio::fs::try_exists(&stale_repodata).await.unwrap_or(false) {
+            let _ = tokio::fs::remove_dir_all(&stale_repodata).await;
+        }
+    }
+
+    Ok(existing_keys)
+}
+
+async fn sync_repo_dir_to_store(
+    state: &AppState,
+    repo_root: &StdPath,
+    prefix: &str,
+    existing_keys: &HashSet<String>,
+    updated_filenames: &[String],
+) -> Result<(), String> {
+    if !should_sync_repo_with_store(state, prefix) {
+        return Ok(());
     }
     fn walk(base: &StdPath, dir: &StdPath, out: &mut Vec<(String, PathBuf)>) {
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -1316,12 +1437,64 @@ async fn sync_repo_dir_to_store(state: &AppState, repo_root: &StdPath, prefix: &
     }
     let mut files = Vec::new();
     walk(repo_root, repo_root, &mut files);
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let updated_set: HashSet<&str> = updated_filenames.iter().map(String::as_str).collect();
+    let clean_prefix = prefix.trim_end_matches('/');
+
+    let mut first_pass = Vec::new();
+    let mut manifest_pass = Vec::new();
     for (rel, path) in files {
-        if let Ok(bytes) = tokio::fs::read(&path).await {
-            let key = format!("{}/{}", prefix.trim_end_matches('/'), rel);
-            let _ = state.store.put_bytes(&key, &bytes).await;
+        let key = format!("{clean_prefix}/{rel}");
+        if is_repo_index_manifest_rel_path(&rel) {
+            manifest_pass.push((key, path));
+            continue;
+        }
+        let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let should_upload = is_repo_index_rel_path(&rel)
+            || !existing_keys.contains(&key)
+            || updated_set.contains(fname);
+        if should_upload {
+            first_pass.push((key, path));
         }
     }
+
+    for (key, path) in first_pass.into_iter().chain(manifest_pass.into_iter()) {
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| format!("failed to read repo file '{}': {e}", path.display()))?;
+        state
+            .store
+            .put_bytes(&key, &bytes)
+            .await
+            .map_err(|e| format!("failed to upload repo object '{key}': {e}"))?;
+    }
+    Ok(())
+}
+
+/// Serialize hydrate -> sign/index -> optional signed-artifact store update ->
+/// ordered store sync for a single `<distro>/<tag>` repository.
+async fn publish_tag_repo_with_store(
+    state: &AppState,
+    profile_dto: &ProfileDto,
+    files: &[PathBuf],
+    repo_root: &StdPath,
+    prefix: &str,
+    arch: &str,
+    signed_artifact_copy: Option<(Uuid, bool)>,
+) -> Result<buildit_signer::SignedRepoResult, String> {
+    let lock = state.repo_lock(prefix).await;
+    let _guard = lock.lock().await;
+
+    let existing_keys = hydrate_repo_dir_from_store(state, repo_root, prefix).await?;
+    let res = sign_and_index_for_profile(state, profile_dto, files, repo_root, arch)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some((build_id, should_mark_signed)) = signed_artifact_copy {
+        copy_signed_artifacts_to_store(state, build_id, repo_root, arch, should_mark_signed).await;
+    }
+    sync_repo_dir_to_store(state, repo_root, prefix, &existing_keys, &res.signed_files).await?;
+    Ok(res)
 }
 
 async fn sign_and_index_for_profile(
@@ -3692,26 +3865,19 @@ async fn complete_task(
                     }),
                 )
                 .await;
-            match sign_and_index_for_profile(
+            let prefix = format!("repo/{}/{dest_tag}", build_snap.distro_profile_id);
+            match publish_tag_repo_with_store(
                 &state,
                 &pdto,
                 &artifact_paths,
                 &repo_root,
+                &prefix,
                 &manifest.arch,
+                Some((build_id, should_mark_signed)),
             )
             .await
             {
                 Ok(signed) => {
-                    copy_signed_artifacts_to_store(
-                        &state,
-                        build_id,
-                        &repo_root,
-                        &manifest.arch,
-                        should_mark_signed,
-                    )
-                    .await;
-                    let prefix = format!("repo/{}/{dest_tag}", build_snap.distro_profile_id);
-                    sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
                     info!(build_id = %build_id, index_sha = %signed.index_sha256, "isolated sign & repo index complete");
                     state
                         .append_standalone_task_log(
@@ -5374,11 +5540,19 @@ async fn merge_side_tag(
                     }),
                 )
                 .await;
-            match sign_and_index_for_profile(&state, &profile_dto, &all_paths, &repo_root, arch).await
+            let prefix = format!("repo/{}/{dest_tag}", side.distro_profile_id);
+            match publish_tag_repo_with_store(
+                &state,
+                &profile_dto,
+                &all_paths,
+                &repo_root,
+                &prefix,
+                arch,
+                None,
+            )
+            .await
             {
                 Ok(res) => {
-                    let prefix = format!("repo/{}/{dest_tag}", side.distro_profile_id);
-                    sync_repo_dir_to_store(&state, &repo_root, &prefix).await;
                     let snap = crate::repo_snapshot::resolve_or_refresh_snapshot(
                         &state,
                         &profile_dto.profile,
@@ -8175,6 +8349,150 @@ mod tests {
         );
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn stateless_repo_hydration_and_ordered_sync_preserve_existing_packages() {
+        use std::sync::{Arc, Mutex};
+        use async_trait::async_trait;
+        use buildit_storage::{ArtifactStore, StorageError, StoredObjectMeta};
+
+        #[derive(Default)]
+        struct MemoryRemoteStore {
+            objects: Mutex<BTreeMap<String, Vec<u8>>>,
+            put_order: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl ArtifactStore for MemoryRemoteStore {
+            async fn put_bytes(
+                &self,
+                key: &str,
+                bytes: &[u8],
+            ) -> Result<StoredObjectMeta, StorageError> {
+                self.objects
+                    .lock()
+                    .unwrap()
+                    .insert(key.to_string(), bytes.to_vec());
+                self.put_order.lock().unwrap().push(key.to_string());
+                Ok(StoredObjectMeta {
+                    key: key.to_string(),
+                    size_bytes: bytes.len() as u64,
+                    sha256: hex::encode(Sha256::digest(bytes)),
+                })
+            }
+
+            async fn get_bytes(&self, key: &str) -> Result<Vec<u8>, StorageError> {
+                self.objects
+                    .lock()
+                    .unwrap()
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| StorageError::Backend(format!("missing {key}")))
+            }
+
+            async fn exists(&self, key: &str) -> Result<bool, StorageError> {
+                Ok(self.objects.lock().unwrap().contains_key(key))
+            }
+
+            async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, StorageError> {
+                let mut keys: Vec<String> = self
+                    .objects
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .filter(|k| k.starts_with(prefix))
+                    .cloned()
+                    .collect();
+                keys.sort();
+                Ok(keys)
+            }
+
+            fn resolve_local_path(&self, _key: &str) -> Option<PathBuf> {
+                None
+            }
+        }
+
+        let mut state = test_state(false);
+        let data_dir = state.cfg.data_dir.clone();
+        let mem = Arc::new(MemoryRemoteStore::default());
+        mem.put_bytes(
+            "repo/demo/demo-release/noarch/existing-1.0-1.noarch.rpm",
+            b"existing-rpm-bytes",
+        )
+        .await
+        .unwrap();
+        mem.put_bytes(
+            "repo/demo/demo-release/SRPMS/existing-1.0-1.src.rpm",
+            b"existing-srpm-bytes",
+        )
+        .await
+        .unwrap();
+        mem.put_bytes(
+            "repo/demo/demo-release/repodata/repomd.xml",
+            b"<stale-repomd/>",
+        )
+        .await
+        .unwrap();
+        mem.put_order.lock().unwrap().clear();
+        state.store = mem.clone();
+
+        let repo_root = data_dir.join("repo/demo/demo-release");
+        let prefix = "repo/demo/demo-release";
+
+        // 1. Cold stateless Hub hydrates existing RPMs but skips stale repodata/.
+        let existing_keys = hydrate_repo_dir_from_store(&state, &repo_root, prefix)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(repo_root.join("noarch/existing-1.0-1.noarch.rpm")).unwrap(),
+            b"existing-rpm-bytes"
+        );
+        assert_eq!(
+            std::fs::read(repo_root.join("SRPMS/existing-1.0-1.src.rpm")).unwrap(),
+            b"existing-srpm-bytes"
+        );
+        assert!(!repo_root.join("repodata/repomd.xml").exists());
+        assert!(existing_keys.contains("repo/demo/demo-release/noarch/existing-1.0-1.noarch.rpm"));
+
+        // 2. Simulate adding a new signed RPM and regenerating repodata/.
+        std::fs::write(
+            repo_root.join("noarch/newpkg-1.0-1.noarch.rpm"),
+            b"new-rpm-bytes",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo_root.join("repodata")).unwrap();
+        std::fs::write(
+            repo_root.join("repodata/aaa-primary.xml.zst"),
+            b"primary-blob",
+        )
+        .unwrap();
+        std::fs::write(repo_root.join("repodata/repomd.xml"), b"<fresh-repomd/>").unwrap();
+
+        sync_repo_dir_to_store(
+            &state,
+            &repo_root,
+            prefix,
+            &existing_keys,
+            &["newpkg-1.0-1.noarch.rpm".to_string()],
+        )
+        .await
+        .unwrap();
+
+        let uploaded = mem.put_order.lock().unwrap().clone();
+        assert!(
+            !uploaded.contains(&"repo/demo/demo-release/noarch/existing-1.0-1.noarch.rpm".to_string()),
+            "untouched existing RPM should not be re-uploaded: {uploaded:?}"
+        );
+        assert!(uploaded.contains(&"repo/demo/demo-release/noarch/newpkg-1.0-1.noarch.rpm".to_string()));
+        assert!(uploaded.contains(&"repo/demo/demo-release/repodata/aaa-primary.xml.zst".to_string()));
+        assert_eq!(
+            uploaded.last().map(String::as_str),
+            Some("repo/demo/demo-release/repodata/repomd.xml"),
+            "repomd.xml must be uploaded last so clients never see a dangling index: {uploaded:?}"
+        );
+
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

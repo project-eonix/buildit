@@ -455,17 +455,18 @@ pub async fn sign_and_index_rpm_repo(
     ensure_world_writable(&arch_dir);
 
     let mut signed_files = Vec::new();
+    let mut staged_rel_paths = Vec::new();
     for src in rpm_files {
         let fname = src
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or_else(|| SignerError::SignFailed("invalid rpm filename".into()))?;
-        let dest = if fname.ends_with(".src.rpm") {
-            srpms_dir.join(fname)
+        let (dest, rel) = if fname.ends_with(".src.rpm") {
+            (srpms_dir.join(fname), format!("SRPMS/{fname}"))
         } else if fname.contains(".noarch.") {
-            noarch_dir.join(fname)
+            (noarch_dir.join(fname), format!("noarch/{fname}"))
         } else {
-            arch_dir.join(fname)
+            (arch_dir.join(fname), format!("Packages/{fname}"))
         };
         let _ = tokio::fs::remove_file(&dest).await;
         tokio::fs::copy(src, &dest).await?;
@@ -475,6 +476,7 @@ pub async fn sign_and_index_rpm_repo(
             let _ = std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o666));
         }
         signed_files.push(fname.to_string());
+        staged_rel_paths.push(rel);
     }
 
     let mut env = BTreeMap::new();
@@ -493,31 +495,7 @@ pub async fn sign_and_index_rpm_repo(
         None => "--pinentry-mode loopback --passphrase \"\"",
     };
 
-    let effective_index_cmd = if index_cmd.trim().is_empty() {
-        "createrepo_c ."
-    } else {
-        index_cmd.trim()
-    };
-
-    let script = format!(
-        r#"set -eu
-mkdir -p /tmp/gpghome && chmod 700 /tmp/gpghome
-cp -a /gpgkeys/. /tmp/gpghome/
-chmod -R u+rwX,go-rwx /tmp/gpghome
-export GNUPGHOME=/tmp/gpghome
-if ! gpg --list-secret-keys --with-colons | grep -q '^sec:'; then
-  for sec in /gpgkeys/*.sec.asc /gpgkeys/*.asc; do
-    [ -f "$sec" ] && gpg --batch --import "$sec" >/dev/null 2>&1 || true
-  done
-fi
-KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{{print $10; exit}}')
-find /repo -name '*.rpm' -exec rpmsign --define "_gpg_name $KEY_ID" --define '_gpg_sign_cmd_extra_args {pass_args}' --addsign {{}} +
-cd /repo
-{effective_index_cmd}
-"#,
-        pass_args = pass_args.replace('\'', "'\"'\"'"),
-        effective_index_cmd = effective_index_cmd,
-    );
+    let script = build_rpm_sign_and_index_script(&staged_rel_paths, pass_args, index_cmd);
 
     key_mount.container_path = "/gpgkeys".into();
 
@@ -644,15 +622,70 @@ pub async fn index_custom_repo(
     })
 }
 
-/// Keep `shell_escape` used across unix/non-unix builds.
-#[allow(dead_code)]
-fn _keep_shell_escape(s: &str) -> String {
-    shell_escape(s)
+fn build_rpm_sign_and_index_script(
+    staged_rel_paths: &[String],
+    pass_args: &str,
+    index_cmd: &str,
+) -> String {
+    let effective_index_cmd = if index_cmd.trim().is_empty() {
+        "createrepo_c ."
+    } else {
+        index_cmd.trim()
+    };
+    let sign_block = if staged_rel_paths.is_empty() {
+        String::new()
+    } else {
+        let targets = staged_rel_paths
+            .iter()
+            .map(|rel| shell_escape(&format!("/repo/{rel}")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            r#"mkdir -p /tmp/gpghome && chmod 700 /tmp/gpghome
+cp -a /gpgkeys/. /tmp/gpghome/
+chmod -R u+rwX,go-rwx /tmp/gpghome
+export GNUPGHOME=/tmp/gpghome
+if ! gpg --list-secret-keys --with-colons | grep -q '^sec:'; then
+  for sec in /gpgkeys/*.sec.asc /gpgkeys/*.asc; do
+    [ -f "$sec" ] && gpg --batch --import "$sec" >/dev/null 2>&1 || true
+  done
+fi
+KEY_ID=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr:/{{print $10; exit}}')
+rpmsign --define "_gpg_name $KEY_ID" --define '_gpg_sign_cmd_extra_args {pass_args}' --addsign {targets}
+"#,
+            pass_args = pass_args.replace('\'', "'\"'\"'"),
+            targets = targets,
+        )
+    };
+    format!("set -eu\n{sign_block}cd /repo\n{effective_index_cmd}\n")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpm_sign_script_only_signs_newly_staged_rpms() {
+        let script = build_rpm_sign_and_index_script(
+            &[
+                "noarch/pkg-1.0-1.noarch.rpm".to_string(),
+                "SRPMS/pkg-1.0-1.src.rpm".to_string(),
+            ],
+            "--pinentry-mode loopback --passphrase \"\"",
+            "createrepo_c --update .",
+        );
+        assert!(
+            !script.contains("find /repo"),
+            "must not re-sign pre-existing RPMs in /repo: {script}"
+        );
+        assert!(script.contains("'/repo/noarch/pkg-1.0-1.noarch.rpm'"));
+        assert!(script.contains("'/repo/SRPMS/pkg-1.0-1.src.rpm'"));
+        assert!(script.contains("createrepo_c --update ."));
+
+        let reindex_only = build_rpm_sign_and_index_script(&[], "", "createrepo_c --update .");
+        assert!(!reindex_only.contains("rpmsign"));
+        assert!(reindex_only.contains("createrepo_c --update ."));
+    }
 
     #[test]
     fn discover_public_keys_finds_arbitrary_key_names_and_never_exposes_private_keys() {
