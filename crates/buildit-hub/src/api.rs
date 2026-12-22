@@ -82,7 +82,9 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/tags/{tag}/packages",
             get(list_tag_packages).post(add_tag_package),
         )
+        .route("/api/v1/tags/{tag}/repo", get(get_tag_repo))
         .route("/api/v1/tags/{tag}/promote", post(promote_build))
+        .route("/api/v1/repos", get(list_tag_repos))
         .route("/api/v1/targets", get(list_targets).post(create_target))
         // Side-tags
         .route("/api/v1/side-tags", get(list_side_tags).post(create_side_tag))
@@ -1742,6 +1744,8 @@ struct BuildFilter {
     arch: Option<String>,
     state: Option<String>,
     scratch: Option<bool>,
+    tag: Option<String>,
+    package: Option<String>,
 }
 
 async fn list_builds(
@@ -1755,6 +1759,14 @@ async fn list_builds(
             && filter.arch.as_ref().is_none_or(|a| b.arches.contains(a))
             && filter.state.as_ref().is_none_or(|s| b.state.as_str() == s)
             && filter.scratch.is_none_or(|s| b.is_scratch == s)
+            && filter
+                .tag
+                .as_ref()
+                .is_none_or(|tg| b.tags.iter().any(|t| t == tg))
+            && filter
+                .package
+                .as_ref()
+                .is_none_or(|pkg| &b.package_name == pkg)
     });
     rows.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Json(rows)
@@ -5101,6 +5113,445 @@ async fn serve_repo_entry(
     all_segments.push(tag);
     all_segments.extend(sub_segments);
     render_repo_listing(&headers, &all_segments, &entries)
+}
+
+#[derive(Deserialize, Default)]
+struct TagRepoQuery {
+    arch: Option<String>,
+    kind: Option<String>,
+    package: Option<String>,
+    #[serde(alias = "q")]
+    search: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct ListTagReposQuery {
+    distro: Option<String>,
+    tag: Option<String>,
+    arch: Option<String>,
+    kind: Option<String>,
+    package: Option<String>,
+    #[serde(alias = "q")]
+    search: Option<String>,
+    #[serde(default)]
+    include_archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RepoPackageEntry {
+    filename: String,
+    path: String,
+    download_url: String,
+    arch: String,
+    kind: String,
+    size_bytes: Option<u64>,
+    sha256: Option<String>,
+    signed: Option<bool>,
+    package_name: Option<String>,
+    nvr: Option<String>,
+    build_id: Option<Uuid>,
+    artifact_download_url: Option<String>,
+    modified_at: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct RepoMetadataEntry {
+    filename: String,
+    path: String,
+    download_url: String,
+    size_bytes: Option<u64>,
+    modified_at: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct TagRepoResponse {
+    tag: String,
+    distro_profile_id: String,
+    family: Option<DistroFamily>,
+    repo_url: String,
+    mirrorlist_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_base_url: Option<String>,
+    package_count: usize,
+    metadata_count: usize,
+    total_size_bytes: u64,
+    packages: Vec<RepoPackageEntry>,
+    metadata_files: Vec<RepoMetadataEntry>,
+}
+
+fn is_repo_metadata_file(rel_path: &str, filename: &str) -> bool {
+    rel_path.starts_with("repodata/")
+        || filename == "APKINDEX.tar.gz"
+        || filename.starts_with("APKINDEX.")
+        || filename == "SHA256SUMS"
+        || filename.starts_with("SHA256SUMS.")
+}
+
+fn infer_rpm_arch(filename: &str) -> Option<String> {
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".src.rpm") {
+        return Some("src".into());
+    }
+    let stem = filename.strip_suffix(".rpm")?;
+    let (_, arch) = stem.rsplit_once('.')?;
+    if !arch.is_empty()
+        && arch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        Some(arch.to_string())
+    } else {
+        None
+    }
+}
+
+fn infer_repo_entry_arch(
+    sub_segments: &[String],
+    filename: &str,
+    family: Option<DistroFamily>,
+    matched_arch: Option<&str>,
+) -> String {
+    if let Some(first) = sub_segments.first()
+        && sub_segments.len() >= 2
+    {
+        if first == "noarch" {
+            return "noarch".into();
+        }
+        if first == "SRPMS" {
+            return "src".into();
+        }
+        if family == Some(DistroFamily::Apk) {
+            return first.clone();
+        }
+    }
+    if filename.to_ascii_lowercase().ends_with(".src.rpm") {
+        return "src".into();
+    }
+    if let Some(arch) = matched_arch.filter(|a| !a.trim().is_empty()) {
+        return arch.to_string();
+    }
+    if let Some(rpm_arch) = infer_rpm_arch(filename) {
+        return rpm_arch;
+    }
+    if let Some(first) = sub_segments.first()
+        && sub_segments.len() >= 2
+        && first != "Packages"
+    {
+        return first.clone();
+    }
+    String::new()
+}
+
+async fn build_tag_repo_listing(
+    state: &AppState,
+    tag: &TagRecord,
+    family: Option<DistroFamily>,
+    builds: &[BuildRecord],
+    filter: &TagRepoQuery,
+) -> TagRepoResponse {
+    let repo_url = format_repo_href(&[tag.distro_profile_id.clone(), tag.name.clone()], true);
+    let mirrorlist_url = format!("{repo_url}mirrorlist");
+    let public_base_url = state
+        .cfg
+        .public_base_url
+        .as_deref()
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut tagged_builds: Vec<&BuildRecord> = builds
+        .iter()
+        .filter(|b| {
+            b.distro_profile_id == tag.distro_profile_id
+                && b.state == BuildState::Succeeded
+                && b.tags.iter().any(|t| t == &tag.name)
+        })
+        .collect();
+    tagged_builds.sort_by(|a, b| {
+        a.finished_at
+            .unwrap_or(a.created_at)
+            .cmp(&b.finished_at.unwrap_or(b.created_at))
+    });
+
+    let mut by_file_arch: BTreeMap<(String, String), (&BuildRecord, &BuildArtifactDto)> =
+        BTreeMap::new();
+    let mut by_file: BTreeMap<String, (&BuildRecord, &BuildArtifactDto)> = BTreeMap::new();
+    for b in tagged_builds {
+        for a in &b.artifacts {
+            by_file_arch.insert((a.filename.clone(), a.arch.clone()), (b, a));
+            by_file.insert(a.filename.clone(), (b, a));
+        }
+    }
+
+    let prefix = format!("repo/{}/{}/", tag.distro_profile_id, tag.name);
+    let keys = if is_valid_repo_segment(&tag.distro_profile_id) && is_valid_repo_segment(&tag.name)
+    {
+        list_repo_prefix_checked(state, &prefix)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let arch_filter = filter
+        .arch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let kind_filter = filter
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let pkg_filter = filter
+        .package
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let search_filter = filter
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut packages = Vec::new();
+    let mut metadata_files = Vec::new();
+
+    for key in &keys {
+        let Some(rel_path) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rel_path.is_empty() || rel_path.ends_with('/') {
+            continue;
+        }
+        let sub_segments: Vec<String> = rel_path.split('/').map(ToString::to_string).collect();
+        if sub_segments.is_empty()
+            || sub_segments
+                .iter()
+                .any(|seg| seg.is_empty() || seg.starts_with('.') || !is_valid_repo_segment(seg))
+        {
+            continue;
+        }
+        let filename = sub_segments.last().cloned().unwrap_or_default();
+
+        let mut full_segs = Vec::with_capacity(2 + sub_segments.len());
+        full_segs.push(tag.distro_profile_id.clone());
+        full_segs.push(tag.name.clone());
+        full_segs.extend(sub_segments.iter().cloned());
+        let download_url = format_repo_href(&full_segs, false);
+
+        let (local_size, local_mtime) = state
+            .store
+            .resolve_local_path(key)
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| {
+                let size = Some(m.len());
+                let mtime = m.modified().ok().map(chrono::DateTime::<Utc>::from);
+                (size, mtime)
+            })
+            .unwrap_or((None, None));
+
+        if is_repo_metadata_file(rel_path, &filename) {
+            metadata_files.push(RepoMetadataEntry {
+                filename,
+                path: rel_path.to_string(),
+                download_url,
+                size_bytes: local_size,
+                modified_at: local_mtime,
+            });
+            continue;
+        }
+
+        let dir_arch_hint = if sub_segments.len() >= 2 {
+            match sub_segments[0].as_str() {
+                "noarch" => Some("noarch"),
+                "SRPMS" => Some("src"),
+                "Packages" => None,
+                other if family == Some(DistroFamily::Apk) => Some(other),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let matched = dir_arch_hint
+            .and_then(|a| by_file_arch.get(&(filename.clone(), a.to_string())).copied())
+            .or_else(|| by_file.get(&filename).copied());
+
+        let matched_build = matched.map(|(b, _)| b);
+        let matched_art = matched.map(|(_, a)| a);
+
+        let arch = infer_repo_entry_arch(
+            &sub_segments,
+            &filename,
+            family,
+            matched_art.map(|a| a.arch.as_str()),
+        );
+        let kind = matched_art
+            .map(|a| a.kind.clone())
+            .unwrap_or_else(|| classify_artifact_kind_hub(&filename).to_string());
+        let size_bytes = local_size.or_else(|| matched_art.map(|a| a.size_bytes));
+        let sha256 = matched_art.map(|a| a.sha256.clone());
+        let signed = matched_art.map(|a| a.signed);
+        let package_name = matched_build.map(|b| b.package_name.clone());
+        let nvr = matched_build.map(|b| b.nvr.clone());
+        let build_id = matched_build.map(|b| b.id);
+        let artifact_download_url = matched_art.map(|a| a.download_url.clone());
+        let modified_at = local_mtime
+            .or_else(|| matched_build.and_then(|b| b.finished_at.or(Some(b.created_at))));
+
+        if let Some(ref af) = arch_filter
+            && arch.to_ascii_lowercase() != *af
+        {
+            continue;
+        }
+        if let Some(ref kf) = kind_filter
+            && kind.to_ascii_lowercase() != *kf
+        {
+            continue;
+        }
+        if let Some(ref pf) = pkg_filter
+            && package_name
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+                != Some(pf.as_str())
+        {
+            continue;
+        }
+        if let Some(ref sf) = search_filter {
+            let haystack = format!(
+                "{} {} {} {}",
+                filename,
+                rel_path,
+                package_name.as_deref().unwrap_or(""),
+                nvr.as_deref().unwrap_or("")
+            )
+            .to_ascii_lowercase();
+            if !haystack.contains(sf.as_str()) {
+                continue;
+            }
+        }
+
+        packages.push(RepoPackageEntry {
+            filename,
+            path: rel_path.to_string(),
+            download_url,
+            arch,
+            kind,
+            size_bytes,
+            sha256,
+            signed,
+            package_name,
+            nvr,
+            build_id,
+            artifact_download_url,
+            modified_at,
+        });
+    }
+
+    packages.sort_by(|a, b| (&a.filename, &a.path).cmp(&(&b.filename, &b.path)));
+    metadata_files.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let package_count = packages.len();
+    let metadata_count = metadata_files.len();
+    let total_size_bytes = packages.iter().filter_map(|p| p.size_bytes).sum();
+
+    TagRepoResponse {
+        tag: tag.name.clone(),
+        distro_profile_id: tag.distro_profile_id.clone(),
+        family,
+        repo_url,
+        mirrorlist_url,
+        public_base_url,
+        package_count,
+        metadata_count,
+        total_size_bytes,
+        packages,
+        metadata_files,
+    }
+}
+
+async fn get_tag_repo(
+    State(state): State<AppState>,
+    Path(tag_name): Path<String>,
+    Query(filter): Query<TagRepoQuery>,
+) -> Result<Json<TagRepoResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let tag = state
+        .tags
+        .read()
+        .await
+        .iter()
+        .find(|t| t.name == tag_name)
+        .cloned()
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("tag '{tag_name}' not found") })),
+            )
+        })?;
+    let family = state
+        .profiles
+        .read()
+        .await
+        .iter()
+        .find(|p| p.id == tag.distro_profile_id)
+        .map(|p| p.family);
+    let builds = state.builds.read().await.clone();
+    let listing = build_tag_repo_listing(&state, &tag, family, &builds, &filter).await;
+    Ok(Json(listing))
+}
+
+async fn list_tag_repos(
+    State(state): State<AppState>,
+    Query(query): Query<ListTagReposQuery>,
+) -> Json<serde_json::Value> {
+    let mut tags = state.tags.read().await.clone();
+    tags.retain(|t| {
+        if !query.include_archived && query.tag.is_none() && t.archived {
+            return false;
+        }
+        if let Some(ref d) = query.distro
+            && !d.trim().is_empty()
+            && t.distro_profile_id != d.trim()
+        {
+            return false;
+        }
+        if let Some(ref tn) = query.tag
+            && !tn.trim().is_empty()
+            && t.name != tn.trim()
+        {
+            return false;
+        }
+        true
+    });
+    tags.sort_by(|a, b| (&a.distro_profile_id, &a.name).cmp(&(&b.distro_profile_id, &b.name)));
+
+    let profiles = state.profiles.read().await.clone();
+    let builds = state.builds.read().await.clone();
+    let filter = TagRepoQuery {
+        arch: query.arch,
+        kind: query.kind,
+        package: query.package,
+        search: query.search,
+    };
+
+    let mut repos = Vec::with_capacity(tags.len());
+    for tag in &tags {
+        let family = profiles
+            .iter()
+            .find(|p| p.id == tag.distro_profile_id)
+            .map(|p| p.family);
+        repos.push(build_tag_repo_listing(&state, tag, family, &builds, &filter).await);
+    }
+
+    Json(json!({
+        "count": repos.len(),
+        "repos": repos,
+    }))
 }
 
 async fn prometheus_metrics(State(state): State<AppState>) -> Response {
@@ -8493,6 +8944,331 @@ mod tests {
             "repomd.xml must be uploaded last so clients never see a dangling index: {uploaded:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn tag_repo_and_repos_endpoints_list_published_packages_and_links() {
+        let state = test_state(false);
+        let data_dir = state.cfg.data_dir.clone();
+
+        state.tags.write().await.extend([
+            TagRecord {
+                id: Uuid::new_v4(),
+                name: "f44-candidate".into(),
+                distro_profile_id: "fedora-44".into(),
+                parent_tags: vec![],
+                locked: false,
+                description: "Fedora candidate".into(),
+                is_side_tag: false,
+                base_tag: None,
+                merged_at: None,
+                archived: false,
+            },
+            TagRecord {
+                id: Uuid::new_v4(),
+                name: "alpine-candidate".into(),
+                distro_profile_id: "alpine-3.24".into(),
+                parent_tags: vec![],
+                locked: false,
+                description: "Alpine candidate".into(),
+                is_side_tag: false,
+                base_tag: None,
+                merged_at: None,
+                archived: false,
+            },
+            TagRecord {
+                id: Uuid::new_v4(),
+                name: "f44-side-old".into(),
+                distro_profile_id: "fedora-44".into(),
+                parent_tags: vec!["f44-candidate".into()],
+                locked: false,
+                description: "Archived side tag".into(),
+                is_side_tag: true,
+                base_tag: Some("f44-candidate".into()),
+                merged_at: Some(Utc::now()),
+                archived: true,
+            },
+        ]);
+
+        let rpm_build_id = Uuid::new_v4();
+        let apk_build_id = Uuid::new_v4();
+        let now = Utc::now();
+        state.builds.write().await.extend([
+            BuildRecord {
+                id: rpm_build_id,
+                package_id: None,
+                target_name: "f44-release".into(),
+                distro_profile_id: "fedora-44".into(),
+                package_name: "demo".into(),
+                nvr: "demo-1.0-1.fc44".into(),
+                is_scratch: false,
+                source_type: SourceType::Git,
+                source_uri: "https://example.com/demo.git".into(),
+                source_ref: "main".into(),
+                source_commit: None,
+                arches: vec!["x86_64".into()],
+                tags: vec!["f44-candidate".into()],
+                state: BuildState::Succeeded,
+                env_key: None,
+                env_cache_hit: None,
+                base_cache_hit: None,
+                error_summary: None,
+                manifest: None,
+                artifacts: vec![
+                    BuildArtifactDto {
+                        filename: "demo-1.0-1.fc44.x86_64.rpm".into(),
+                        arch: "x86_64".into(),
+                        kind: "pkg".into(),
+                        size_bytes: 12,
+                        sha256: "aaaa1111bbbb2222".into(),
+                        unsigned_sha256: None,
+                        signed: true,
+                        download_url: format!(
+                            "/artifacts/{rpm_build_id}/demo-1.0-1.fc44.x86_64.rpm"
+                        ),
+                    },
+                    BuildArtifactDto {
+                        filename: "demo-1.0-1.fc44.src.rpm".into(),
+                        arch: "src".into(),
+                        kind: "src".into(),
+                        size_bytes: 8,
+                        sha256: "cccc3333dddd4444".into(),
+                        unsigned_sha256: None,
+                        signed: true,
+                        download_url: format!("/artifacts/{rpm_build_id}/demo-1.0-1.fc44.src.rpm"),
+                    },
+                ],
+                repo_index_sha256: Some("idx1".into()),
+                base_dockerfile: None,
+                buildroot_dockerfile: None,
+                compile_cache_mode: CompileCacheMode::Strict,
+                created_by: "admin".into(),
+                created_at: now,
+                finished_at: Some(now),
+            },
+            BuildRecord {
+                id: apk_build_id,
+                package_id: None,
+                target_name: "alpine-release".into(),
+                distro_profile_id: "alpine-3.24".into(),
+                package_name: "hello".into(),
+                nvr: "hello-2.0-r0".into(),
+                is_scratch: false,
+                source_type: SourceType::Git,
+                source_uri: "https://example.com/hello.git".into(),
+                source_ref: "main".into(),
+                source_commit: None,
+                arches: vec!["aarch64".into()],
+                tags: vec!["alpine-candidate".into()],
+                state: BuildState::Succeeded,
+                env_key: None,
+                env_cache_hit: None,
+                base_cache_hit: None,
+                error_summary: None,
+                manifest: None,
+                artifacts: vec![BuildArtifactDto {
+                    filename: "hello-2.0-r0.apk".into(),
+                    arch: "aarch64".into(),
+                    kind: "pkg".into(),
+                    size_bytes: 10,
+                    sha256: "eeee5555ffff6666".into(),
+                    unsigned_sha256: None,
+                    signed: true,
+                    download_url: format!("/artifacts/{apk_build_id}/hello-2.0-r0.apk"),
+                }],
+                repo_index_sha256: Some("idx2".into()),
+                base_dockerfile: None,
+                buildroot_dockerfile: None,
+                compile_cache_mode: CompileCacheMode::Strict,
+                created_by: "admin".into(),
+                created_at: now,
+                finished_at: Some(now),
+            },
+        ]);
+
+        state
+            .store
+            .put_bytes(
+                "repo/fedora-44/f44-candidate/Packages/demo-1.0-1.fc44.x86_64.rpm",
+                b"rpm-bin-data",
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .put_bytes(
+                "repo/fedora-44/f44-candidate/SRPMS/demo-1.0-1.fc44.src.rpm",
+                b"src-data",
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .put_bytes(
+                "repo/fedora-44/f44-candidate/repodata/repomd.xml",
+                b"<repomd/>",
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .put_bytes(
+                "repo/alpine-3.24/alpine-candidate/aarch64/hello-2.0-r0.apk",
+                b"apk-binary",
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .put_bytes(
+                "repo/alpine-3.24/alpine-candidate/noarch/hello-2.0-r0.apk",
+                b"apk-binary",
+            )
+            .await
+            .unwrap();
+        state
+            .store
+            .put_bytes(
+                "repo/alpine-3.24/alpine-candidate/aarch64/APKINDEX.tar.gz",
+                b"idx",
+            )
+            .await
+            .unwrap();
+
+        let app = build_router(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Single tag repo listing enriches artifacts from tagged builds and separates metadata.
+        let r = client
+            .get(format!("{base}/api/v1/tags/f44-candidate/repo"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let rpm_repo: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(rpm_repo["tag"], "f44-candidate");
+        assert_eq!(rpm_repo["distro_profile_id"], "fedora-44");
+        assert_eq!(rpm_repo["repo_url"], "/repo/fedora-44/f44-candidate/");
+        assert_eq!(
+            rpm_repo["mirrorlist_url"],
+            "/repo/fedora-44/f44-candidate/mirrorlist"
+        );
+        assert_eq!(rpm_repo["package_count"], 2);
+        assert_eq!(rpm_repo["metadata_count"], 1);
+        assert_eq!(rpm_repo["total_size_bytes"], 20);
+        let pkgs = rpm_repo["packages"].as_array().unwrap();
+        assert_eq!(pkgs[0]["filename"], "demo-1.0-1.fc44.src.rpm");
+        assert_eq!(pkgs[0]["arch"], "src");
+        assert_eq!(pkgs[0]["kind"], "src");
+        assert_eq!(
+            pkgs[0]["download_url"],
+            "/repo/fedora-44/f44-candidate/SRPMS/demo-1.0-1.fc44.src.rpm"
+        );
+        assert_eq!(pkgs[1]["filename"], "demo-1.0-1.fc44.x86_64.rpm");
+        assert_eq!(pkgs[1]["arch"], "x86_64");
+        assert_eq!(pkgs[1]["signed"], true);
+        assert_eq!(pkgs[1]["nvr"], "demo-1.0-1.fc44");
+        assert_eq!(pkgs[1]["build_id"], rpm_build_id.to_string());
+        assert_eq!(
+            pkgs[1]["artifact_download_url"],
+            format!("/artifacts/{rpm_build_id}/demo-1.0-1.fc44.x86_64.rpm")
+        );
+        assert_eq!(
+            rpm_repo["metadata_files"][0]["download_url"],
+            "/repo/fedora-44/f44-candidate/repodata/repomd.xml"
+        );
+
+        // 2. Filtering by arch and search works.
+        let r = client
+            .get(format!(
+                "{base}/api/v1/tags/f44-candidate/repo?arch=x86_64&search=demo"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let filtered: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(filtered["package_count"], 1);
+        assert_eq!(filtered["packages"][0]["arch"], "x86_64");
+
+        // 3. APK tag repo preserves directory arches (aarch64 and noarch) while linking build metadata.
+        let r = client
+            .get(format!("{base}/api/v1/tags/alpine-candidate/repo"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let apk_repo: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(apk_repo["package_count"], 2);
+        assert_eq!(apk_repo["metadata_count"], 1);
+        let apk_arches: Vec<&str> = apk_repo["packages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["arch"].as_str().unwrap())
+            .collect();
+        assert_eq!(apk_arches, vec!["aarch64", "noarch"]);
+        assert_eq!(apk_repo["packages"][0]["nvr"], "hello-2.0-r0");
+        assert_eq!(apk_repo["packages"][1]["nvr"], "hello-2.0-r0");
+
+        // 4. Unknown tag returns 404.
+        let r = client
+            .get(format!("{base}/api/v1/tags/no-such-tag/repo"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+
+        // 5. GET /api/v1/repos lists all active tag repos (excluding archived by default).
+        let r = client
+            .get(format!("{base}/api/v1/repos"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let all_repos: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(all_repos["count"], 2);
+        let repo_tags: Vec<&str> = all_repos["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["tag"].as_str().unwrap())
+            .collect();
+        assert_eq!(repo_tags, vec!["alpine-candidate", "f44-candidate"]);
+
+        // 6. include_archived=true returns archived side-tags too; distro filter narrows results.
+        let r = client
+            .get(format!(
+                "{base}/api/v1/repos?distro=fedora-44&include_archived=true"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let f44_repos: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(f44_repos["count"], 2);
+
+        // 7. GET /api/v1/builds supports ?tag= and ?package= filters.
+        let r = client
+            .get(format!(
+                "{base}/api/v1/builds?tag=alpine-candidate&package=hello"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let filtered_builds: Vec<serde_json::Value> = r.json().await.unwrap();
+        assert_eq!(filtered_builds.len(), 1);
+        assert_eq!(filtered_builds[0]["nvr"], "hello-2.0-r0");
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }
