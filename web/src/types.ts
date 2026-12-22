@@ -115,6 +115,49 @@ export interface TagPackageRecord {
   added_at: string;
 }
 
+export interface RepoPackageEntry {
+  filename: string;
+  path: string;
+  download_url: string;
+  arch: string;
+  kind: string;
+  size_bytes: number | null;
+  sha256: string | null;
+  signed: boolean | null;
+  package_name: string | null;
+  nvr: string | null;
+  build_id: string | null;
+  artifact_download_url: string | null;
+  modified_at: string | null;
+}
+
+export interface RepoMetadataEntry {
+  filename: string;
+  path: string;
+  download_url: string;
+  size_bytes: number | null;
+  modified_at: string | null;
+}
+
+export interface TagRepoResponse {
+  tag: string;
+  distro_profile_id: string;
+  family: "rpm" | "apk" | "custom" | null;
+  repo_url: string;
+  mirrorlist_url: string;
+  public_base_url?: string | null;
+  package_count: number;
+  metadata_count: number;
+  total_size_bytes: number;
+  packages: RepoPackageEntry[];
+  metadata_files: RepoMetadataEntry[];
+}
+
+export interface TagReposListResponse {
+  count: number;
+  repos: TagRepoResponse[];
+}
+
 export interface PackageDetailResponse {
   package: PackageRecord;
   tag_bindings: TagPackageRecord[];

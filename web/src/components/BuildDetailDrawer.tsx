@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
-import { Copy, X } from "lucide-react";
-import { api, formatBytes, formatShortHash, formatTimestamp } from "../api";
+import { Copy, ExternalLink, X } from "lucide-react";
+import {
+  api,
+  buildTagRepoPath,
+  formatBytes,
+  formatShortHash,
+  formatTimestamp,
+  toAbsoluteUrl,
+} from "../api";
 import { useEscape } from "../hooks/useKeyboardShortcuts";
 import { InstalledPackagesPanel } from "./InstalledPackagesPanel";
 import { StatusBadge } from "./StatusBadge";
@@ -612,42 +619,109 @@ export function BuildDetailDrawer({
           )}
 
           {tab === "artifacts" && (
-            <div className="border border-gray-200 rounded-md divide-y divide-gray-200">
-              {build.artifacts.length === 0 ? (
-                <div className="p-4 text-xs text-gray-500">No artifacts uploaded yet.</div>
-              ) : (
-                build.artifacts.map((a) => (
-                  <div
-                    key={a.filename}
-                    className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-mono font-medium text-gray-900 break-all">
-                        {a.filename}
-                        {a.kind && (
-                          <span className="ml-2 font-sans text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
-                            {a.kind}
-                          </span>
-                        )}
-                        {a.signed && (
-                          <span className="ml-2 font-sans text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                            signed
-                          </span>
-                        )}
-                      </div>
-                      <div className="font-mono text-[11px] text-gray-500 mt-0.5 break-all">
-                        {a.arch} · {formatBytes(a.size_bytes)} · sha256:{a.sha256.slice(0, 16)}
-                      </div>
-                    </div>
-                    <a
-                      href={a.download_url}
-                      className="shrink-0 text-blue-600 hover:text-blue-700 font-medium"
-                    >
-                      Download
-                    </a>
+            <div className="space-y-4">
+              {build.state === "succeeded" && build.tags.length > 0 && (
+                <div className="border border-gray-200 rounded-md p-3.5 bg-gray-50 space-y-2 text-xs">
+                  <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">
+                    Published Tag Repositories
                   </div>
-                ))
+                  <div className="space-y-1.5">
+                    {build.tags.map((tg) => {
+                      const repoPath = buildTagRepoPath(build.distro_profile_id, tg);
+                      const fullRepoUrl = toAbsoluteUrl(repoPath);
+                      return (
+                        <div
+                          key={tg}
+                          className="flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                        >
+                          <div className="min-w-0 flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-white border border-gray-200 text-gray-800">
+                              {tg}
+                            </span>
+                            <a
+                              href={repoPath}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="font-mono text-[11px] text-blue-600 hover:text-blue-700 hover:underline break-all inline-flex items-center gap-1"
+                            >
+                              <span>{fullRepoUrl}</span>
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                            </a>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => copyText(fullRepoUrl)}
+                            className="inline-flex items-center gap-1 self-start sm:self-auto shrink-0 px-2 py-1 rounded border border-gray-200 bg-white text-[11px] font-medium text-gray-700 hover:bg-gray-50"
+                          >
+                            <Copy className="w-3 h-3" />
+                            Copy Repo URL
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
               )}
+
+              <div className="border border-gray-200 rounded-md divide-y divide-gray-200">
+                {build.artifacts.length === 0 ? (
+                  <div className="p-4 text-xs text-gray-500">No artifacts uploaded yet.</div>
+                ) : (
+                  build.artifacts.map((a) => {
+                    const fullUrl = toAbsoluteUrl(a.download_url);
+                    return (
+                      <div
+                        key={a.filename}
+                        className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                      >
+                        <div className="min-w-0 space-y-1">
+                          <div className="font-mono font-medium text-gray-900 break-all">
+                            {a.filename}
+                            {a.kind && (
+                              <span className="ml-2 font-sans text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                                {a.kind}
+                              </span>
+                            )}
+                            {a.signed && (
+                              <span className="ml-2 font-sans text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                signed
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-[11px] text-gray-500 break-all">
+                            {a.arch} · {formatBytes(a.size_bytes)} · sha256:{a.sha256.slice(0, 16)}
+                          </div>
+                          <div className="font-mono text-[11px] break-all">
+                            <a
+                              href={a.download_url}
+                              className="text-blue-600 hover:text-blue-700 hover:underline"
+                            >
+                              {fullUrl}
+                            </a>
+                          </div>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => copyText(fullUrl)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 font-medium"
+                          >
+                            <Copy className="w-3 h-3" />
+                            Copy URL
+                          </button>
+                          <a
+                            href={a.download_url}
+                            download={a.filename}
+                            className="px-2.5 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 font-medium"
+                          >
+                            Download
+                          </a>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
             </div>
           )}
 

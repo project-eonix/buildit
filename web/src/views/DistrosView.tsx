@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Plus, Search } from "lucide-react";
-import { api, formatTimestamp } from "../api";
+import { ArrowLeft, ArrowRight, Copy, ExternalLink, Plus, Search } from "lucide-react";
+import { api, buildTagRepoPath, formatBytes, formatTimestamp, toAbsoluteUrl } from "../api";
 import { BuildsTable } from "../components/BuildsTable";
 import { Modal } from "../components/Modal";
 import { PageTabs } from "../components/PageTabs";
@@ -12,6 +12,7 @@ import type {
   PackageSummary,
   TagPackageRecord,
   TagRecord,
+  TagRepoResponse,
   TargetRecord,
 } from "../types";
 
@@ -29,6 +30,7 @@ export function DistrosView({
   onSelectTarget,
   onSelectPackage,
   onSelectBuild,
+  onOpenBuild,
   onSubmitForTarget,
   onRefresh,
   onNotify,
@@ -46,6 +48,7 @@ export function DistrosView({
   onSelectTarget: (name: string | null) => void;
   onSelectPackage: (name: string) => void;
   onSelectBuild: (b: BuildRecord) => void;
+  onOpenBuild?: (buildId: string) => void;
   onSubmitForTarget: (targetName: string) => void;
   onRefresh: () => void;
   onNotify: (m: string) => void;
@@ -77,6 +80,11 @@ export function DistrosView({
   // Tag detail state
   const [tagPkgs, setTagPkgs] = useState<TagPackageRecord[]>([]);
   const [tagPkgsLoading, setTagPkgsLoading] = useState(false);
+  const [tagRepo, setTagRepo] = useState<TagRepoResponse | null>(null);
+  const [tagRepoLoading, setTagRepoLoading] = useState(false);
+  const [tagRepoSearch, setTagRepoSearch] = useState("");
+  const [tagRepoArch, setTagRepoArch] = useState("");
+  const [showRepoMetadata, setShowRepoMetadata] = useState(false);
   const [tagAddPkg, setTagAddPkg] = useState("");
   const [detailStateFilter, setDetailStateFilter] = useState("");
   const [includeScratch, setIncludeScratch] = useState(true);
@@ -150,13 +158,47 @@ export function DistrosView({
     }
   }, [onNotify]);
 
+  const loadTagRepo = useCallback(async (tag: string) => {
+    setTagRepoLoading(true);
+    try {
+      const data = await api.tagRepo(tag);
+      setTagRepo(data);
+    } catch {
+      setTagRepo(null);
+    } finally {
+      setTagRepoLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     if (!selectedTag) {
       setTagPkgs([]);
+      setTagRepo(null);
+      setTagRepoSearch("");
+      setTagRepoArch("");
+      setShowRepoMetadata(false);
       return;
     }
     loadTagPackages(selectedTag);
-  }, [selectedTag, loadTagPackages]);
+    loadTagRepo(selectedTag);
+  }, [selectedTag, loadTagPackages, loadTagRepo]);
+
+  useEffect(() => {
+    if (!selectedTag) return;
+    api
+      .tagRepo(selectedTag)
+      .then(setTagRepo)
+      .catch(() => {});
+  }, [selectedTag, builds.length]);
+
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify("Copied to clipboard");
+    } catch {
+      onNotify("Clipboard unavailable");
+    }
+  };
 
   const importYaml = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -549,6 +591,25 @@ export function DistrosView({
       if (detailStateFilter && b.state !== detailStateFilter) return false;
       return true;
     });
+    const repoPath = tag ? buildTagRepoPath(tag.distro_profile_id, tag.name) : null;
+    const fullRepoUrl = repoPath ? toAbsoluteUrl(repoPath) : null;
+    const mirrorlistPath = repoPath ? `${repoPath}mirrorlist` : null;
+    const repoPackages = tagRepo?.packages ?? [];
+    const repoMetadataFiles = tagRepo?.metadata_files ?? [];
+    const repoArches = Array.from(
+      new Set(repoPackages.map((p) => p.arch).filter(Boolean))
+    ).sort();
+    const filteredRepoPackages = repoPackages.filter((p) => {
+      if (tagRepoArch && p.arch !== tagRepoArch) return false;
+      const q = tagRepoSearch.trim().toLowerCase();
+      if (q) {
+        const hay = [p.filename, p.path, p.nvr ?? "", p.package_name ?? "", p.arch]
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
 
     return (
       <div className="space-y-5">
@@ -637,6 +698,43 @@ export function DistrosView({
                 </dd>
               </div>
             </dl>
+            {repoPath && fullRepoUrl && (
+              <div className="px-4 sm:px-5 py-3 border-t border-gray-200 bg-gray-50 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span className="text-gray-500">Repository URL:</span>
+                  <a
+                    href={repoPath}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="font-mono text-blue-600 hover:text-blue-700 hover:underline break-all inline-flex items-center gap-1"
+                  >
+                    <span>{fullRepoUrl}</span>
+                    <ExternalLink className="w-3 h-3 shrink-0" />
+                  </a>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => copyText(fullRepoUrl)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 font-medium"
+                  >
+                    <Copy className="w-3 h-3" />
+                    Copy URL
+                  </button>
+                  {mirrorlistPath && (
+                    <a
+                      href={mirrorlistPath}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 font-medium"
+                    >
+                      mirrorlist
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
             {linkedTargets.length > 0 && (
               <div className="px-4 sm:px-5 py-3 border-t border-gray-200 flex flex-wrap items-center gap-2 text-xs">
                 <span className="text-gray-500">Used by targets:</span>
@@ -666,6 +764,191 @@ export function DistrosView({
             list.
           </div>
         )}
+
+        {/* Published Repo Packages */}
+        <section className="border border-gray-200 rounded-lg bg-white overflow-hidden">
+          <div className="px-4 sm:px-5 py-3 border-b border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="text-xs font-semibold text-gray-900">
+                Published Repo Packages ({filteredRepoPackages.length}
+                {filteredRepoPackages.length !== repoPackages.length
+                  ? ` of ${repoPackages.length}`
+                  : ""}
+                )
+              </h3>
+              {tagRepo && tagRepo.total_size_bytes > 0 && (
+                <span className="font-mono text-[11px] text-gray-500">
+                  {formatBytes(tagRepo.total_size_bytes)}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {repoPackages.length > 0 && (
+                <input
+                  value={tagRepoSearch}
+                  onChange={(e) => setTagRepoSearch(e.target.value)}
+                  placeholder="Filter repo files..."
+                  aria-label="Filter published repo packages"
+                  className="min-h-[32px] border border-gray-200 rounded-md px-2.5 py-1 text-xs font-mono bg-white w-44"
+                />
+              )}
+              {repoArches.length > 1 && (
+                <select
+                  aria-label="Filter repo packages by arch"
+                  value={tagRepoArch}
+                  onChange={(e) => setTagRepoArch(e.target.value)}
+                  className="min-h-[32px] border border-gray-200 rounded-md px-2 py-1 text-xs font-mono bg-white"
+                >
+                  <option value="">All arches</option>
+                  {repoArches.map((a) => (
+                    <option key={a} value={a}>
+                      {a}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {repoMetadataFiles.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowRepoMetadata((v) => !v)}
+                  className="min-h-[32px] px-2.5 py-1 rounded border border-gray-200 bg-white text-xs text-gray-700 hover:bg-gray-50"
+                >
+                  {showRepoMetadata
+                    ? "Hide metadata"
+                    : `Metadata (${repoMetadataFiles.length})`}
+                </button>
+              )}
+            </div>
+          </div>
+          {tagRepoLoading && !tagRepo ? (
+            <div className="p-4 text-xs text-gray-400">Loading repository packages...</div>
+          ) : filteredRepoPackages.length === 0 ? (
+            <div className="p-4 text-xs text-gray-500">
+              {repoPackages.length === 0
+                ? "No published packages in this tag repository yet."
+                : "No published packages match the current filter."}
+            </div>
+          ) : (
+            <div className="divide-y divide-gray-200">
+              {filteredRepoPackages.map((pkg) => {
+                const fullPkgUrl = toAbsoluteUrl(pkg.download_url);
+                return (
+                  <div
+                    key={pkg.path}
+                    className="px-4 sm:px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-mono font-medium text-gray-900 break-all">
+                          {pkg.filename}
+                        </span>
+                        {pkg.arch && (
+                          <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                            {pkg.arch}
+                          </span>
+                        )}
+                        <span className="font-sans text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                          {pkg.kind}
+                        </span>
+                        {pkg.signed && (
+                          <span className="font-sans text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            signed
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono text-[11px] text-gray-500 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span>{pkg.path}</span>
+                        {pkg.size_bytes !== null && <span>· {formatBytes(pkg.size_bytes)}</span>}
+                        {pkg.nvr &&
+                          (pkg.build_id && onOpenBuild ? (
+                            <>
+                              <span>·</span>
+                              <button
+                                type="button"
+                                onClick={() => onOpenBuild(pkg.build_id!)}
+                                className="text-blue-600 hover:text-blue-700 hover:underline"
+                              >
+                                {pkg.nvr}
+                              </button>
+                            </>
+                          ) : (
+                            <span>· {pkg.nvr}</span>
+                          ))}
+                      </div>
+                      <div className="font-mono text-[11px] break-all">
+                        <a
+                          href={pkg.download_url}
+                          className="text-blue-600 hover:text-blue-700 hover:underline"
+                        >
+                          {fullPkgUrl}
+                        </a>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => copyText(fullPkgUrl)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 font-medium"
+                      >
+                        <Copy className="w-3 h-3" />
+                        Copy URL
+                      </button>
+                      <a
+                        href={pkg.download_url}
+                        download={pkg.filename}
+                        className="px-2.5 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 font-medium"
+                      >
+                        Download
+                      </a>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {showRepoMetadata && repoMetadataFiles.length > 0 && (
+            <div className="border-t border-gray-200 bg-gray-50 px-4 sm:px-5 py-3 space-y-2">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">
+                Repository Metadata Files ({repoMetadataFiles.length})
+              </div>
+              <div className="space-y-1.5">
+                {repoMetadataFiles.map((m) => {
+                  const fullMetaUrl = toAbsoluteUrl(m.download_url);
+                  return (
+                    <div
+                      key={m.path}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 font-mono text-[11px] break-all">
+                        <a
+                          href={m.download_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-blue-600 hover:text-blue-700 hover:underline"
+                        >
+                          {fullMetaUrl}
+                        </a>
+                        {m.size_bytes !== null && (
+                          <span className="ml-2 text-gray-500">
+                            ({formatBytes(m.size_bytes)})
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText(fullMetaUrl)}
+                        className="inline-flex items-center gap-1 self-start sm:self-auto shrink-0 px-2 py-0.5 rounded border border-gray-200 bg-white text-[11px] text-gray-700 hover:bg-gray-50"
+                      >
+                        <Copy className="w-3 h-3" />
+                        Copy
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </section>
 
         {/* Allowed / Blocked Packages in Tag */}
         <section className="border border-gray-200 rounded-lg bg-white overflow-hidden">
@@ -1194,9 +1477,20 @@ export function DistrosView({
                         {buildCountsByTag.get(t.name) ?? 0} builds
                       </span>
                     </div>
-                    <div className="font-mono text-[11px] text-gray-500">
-                      {t.distro_profile_id} ·{" "}
-                      {t.parent_tags.length ? `parents: ${t.parent_tags.join(", ")}` : "root"}
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] text-gray-500">
+                      <span>
+                        {t.distro_profile_id} ·{" "}
+                        {t.parent_tags.length ? `parents: ${t.parent_tags.join(", ")}` : "root"}
+                      </span>
+                      <a
+                        href={buildTagRepoPath(t.distro_profile_id, t.name)}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 text-blue-600 hover:text-blue-700 hover:underline"
+                      >
+                        <span>Repo</span>
+                        <ExternalLink className="w-3 h-3 shrink-0" />
+                      </a>
                     </div>
                   </div>
                 ))}
@@ -1211,6 +1505,7 @@ export function DistrosView({
                       <th className="text-left px-4 py-2.5 font-medium">Distro</th>
                       <th className="text-left px-4 py-2.5 font-medium">Parent Tags</th>
                       <th className="text-left px-4 py-2.5 font-medium">Flags</th>
+                      <th className="text-left px-4 py-2.5 font-medium">Repo</th>
                       <th className="text-right px-5 py-2.5 font-medium">Builds</th>
                     </tr>
                   </thead>
@@ -1271,6 +1566,17 @@ export function DistrosView({
                               <span className="text-xs text-gray-400">—</span>
                             )}
                           </div>
+                        </td>
+                        <td className="px-4 py-3 whitespace-nowrap">
+                          <a
+                            href={buildTagRepoPath(t.distro_profile_id, t.name)}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 font-mono text-xs text-blue-600 hover:text-blue-700 hover:underline"
+                          >
+                            <span>Browse</span>
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                          </a>
                         </td>
                         <td className="px-5 py-3 text-right font-mono text-xs text-gray-700 whitespace-nowrap">
                           <button

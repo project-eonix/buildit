@@ -942,6 +942,7 @@ export function App() {
               onSelectTarget={navigateToTarget}
               onSelectPackage={(p) => navigateToPackage(p)}
               onSelectBuild={setSelectedBuild}
+              onOpenBuild={openBuildById}
               onSubmitForTarget={(tgName) => navigateToSubmit({ targetName: tgName })}
               onRefresh={loadAll}
               onNotify={flash}
@@ -959,7 +960,14 @@ export function App() {
             />
           )}
           {nav === "repos" && (
-            <ReposKeysView profiles={profiles} tags={tags} keys={keys} onNotify={flash} />
+            <ReposKeysView
+              profiles={profiles}
+              tags={tags}
+              keys={keys}
+              onSelectTag={(t) => navigateToTag(t)}
+              onOpenBuild={openBuildById}
+              onNotify={flash}
+            />
           )}
           {nav === "workers" && (
             <WorkersHooksView

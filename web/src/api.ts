@@ -26,6 +26,8 @@ import type {
   SideTagSummary,
   TagPackageRecord,
   TagRecord,
+  TagRepoResponse,
+  TagReposListResponse,
   TargetRecord,
   TaskDetailResponse,
   TasksResponse,
@@ -138,6 +140,38 @@ export const api = {
     ),
   tagPackages: (tag: string) =>
     req<TagPackageRecord[]>(`/api/v1/tags/${encodeURIComponent(tag)}/packages`),
+  tagRepo: (
+    tag: string,
+    filters?: { arch?: string; kind?: string; package?: string; search?: string }
+  ) =>
+    req<TagRepoResponse>(
+      `/api/v1/tags/${encodeURIComponent(tag)}/repo${buildQuery({
+        arch: filters?.arch,
+        kind: filters?.kind,
+        package: filters?.package,
+        search: filters?.search,
+      })}`
+    ),
+  tagRepos: (filters?: {
+    distro?: string;
+    tag?: string;
+    arch?: string;
+    kind?: string;
+    package?: string;
+    search?: string;
+    include_archived?: boolean;
+  }) =>
+    req<TagReposListResponse>(
+      `/api/v1/repos${buildQuery({
+        distro: filters?.distro,
+        tag: filters?.tag,
+        arch: filters?.arch,
+        kind: filters?.kind,
+        package: filters?.package,
+        search: filters?.search,
+        include_archived: filters?.include_archived ? "true" : undefined,
+      })}`
+    ),
   addTagPackage: (tag: string, body: { package_name: string; owner: string; blocked: boolean }) =>
     req(`/api/v1/tags/${encodeURIComponent(tag)}/packages`, {
       method: "POST",
@@ -333,6 +367,17 @@ export const api = {
       method: "POST",
     }),
 };
+
+export function toAbsoluteUrl(pathOrUrl: string): string {
+  if (/^https?:\/\//i.test(pathOrUrl)) return pathOrUrl;
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  if (!origin) return pathOrUrl;
+  return pathOrUrl.startsWith("/") ? `${origin}${pathOrUrl}` : `${origin}/${pathOrUrl}`;
+}
+
+export function buildTagRepoPath(distro: string, tag: string): string {
+  return `/repo/${encodeURIComponent(distro)}/${encodeURIComponent(tag)}/`;
+}
 
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;

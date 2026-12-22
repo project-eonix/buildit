@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowLeft, ExternalLink, Pencil, Plus, Search } from "lucide-react";
-import { api, formatPackageVersion, formatTimestamp } from "../api";
+import { ArrowLeft, Copy, ExternalLink, Pencil, Plus, Search } from "lucide-react";
+import {
+  api,
+  buildTagRepoPath,
+  formatBytes,
+  formatPackageVersion,
+  formatTimestamp,
+  toAbsoluteUrl,
+} from "../api";
 import { BuildsTable } from "../components/BuildsTable";
 import { SourceBadge } from "../components/InstalledPackagesPanel";
 import { Modal } from "../components/Modal";
@@ -391,6 +398,15 @@ export function PackagesView({
     }
   };
 
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotify("Copied to clipboard");
+    } catch {
+      onNotify("Clipboard unavailable");
+    }
+  };
+
   const packageFormModal = modalMode && (
     <Modal
       title={modalMode === "edit" ? `Edit Package: ${formName}` : "Register Package"}
@@ -497,6 +513,8 @@ export function PackagesView({
     });
 
     const succeededCount = allPkgBuilds.filter((b) => b.state === "succeeded").length;
+    const latestArtifactBuild =
+      allPkgBuilds.find((b) => b.state === "succeeded" && b.artifacts.length > 0) ?? null;
     const repoHref = pkg?.upstream_repo_url ? safeExternalUrl(pkg.upstream_repo_url) : null;
     const sourcePrepEntries = pkg?.source_prep ? Object.entries(pkg.source_prep) : [];
 
@@ -624,6 +642,100 @@ export function PackagesView({
           </section>
         )}
 
+        {/* Latest Package Artifacts & Download Links */}
+        {latestArtifactBuild && (
+          <section className="border border-gray-200 rounded-lg bg-white overflow-hidden">
+            <div className="px-4 sm:px-5 py-3 border-b border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <h3 className="font-semibold text-gray-900">
+                  Latest Package Downloads ({latestArtifactBuild.artifacts.length})
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => onSelectBuild(latestArtifactBuild)}
+                  className="font-mono text-[11px] text-blue-600 hover:text-blue-700 hover:underline"
+                >
+                  {latestArtifactBuild.nvr}
+                </button>
+                <span className="font-mono text-[11px] text-gray-400">
+                  {latestArtifactBuild.distro_profile_id}
+                </span>
+              </div>
+              {latestArtifactBuild.tags.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {latestArtifactBuild.tags.map((tg) => (
+                    <a
+                      key={tg}
+                      href={buildTagRepoPath(latestArtifactBuild.distro_profile_id, tg)}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1 font-mono text-[11px] px-2 py-0.5 rounded bg-gray-50 border border-gray-200 text-blue-600 hover:border-blue-300"
+                    >
+                      <span>repo/{tg}</span>
+                      <ExternalLink className="w-3 h-3 shrink-0" />
+                    </a>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div className="divide-y divide-gray-200">
+              {latestArtifactBuild.artifacts.map((a) => {
+                const fullUrl = toAbsoluteUrl(a.download_url);
+                return (
+                  <div
+                    key={a.filename}
+                    className="px-4 sm:px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs"
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="font-mono font-medium text-gray-900 break-all">
+                        {a.filename}
+                        {a.kind && (
+                          <span className="ml-2 font-sans text-[10px] px-1.5 py-0.5 rounded bg-gray-100 text-gray-600">
+                            {a.kind}
+                          </span>
+                        )}
+                        {a.signed && (
+                          <span className="ml-2 font-sans text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
+                            signed
+                          </span>
+                        )}
+                      </div>
+                      <div className="font-mono text-[11px] text-gray-500">
+                        {a.arch} · {formatBytes(a.size_bytes)} · sha256:{a.sha256.slice(0, 16)}
+                      </div>
+                      <div className="font-mono text-[11px] break-all">
+                        <a
+                          href={a.download_url}
+                          className="text-blue-600 hover:text-blue-700 hover:underline"
+                        >
+                          {fullUrl}
+                        </a>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => copyText(fullUrl)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-gray-200 bg-white text-gray-700 hover:bg-gray-50 font-medium"
+                      >
+                        <Copy className="w-3 h-3" />
+                        Copy URL
+                      </button>
+                      <a
+                        href={a.download_url}
+                        download={a.filename}
+                        className="px-2.5 py-1 rounded bg-blue-600 text-white hover:bg-blue-700 font-medium"
+                      >
+                        Download
+                      </a>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
         {/* Tags Allowlist / Blocklist */}
         <section className="border border-gray-200 rounded-lg bg-white overflow-hidden">
           <div className="px-4 sm:px-5 py-3 border-b border-gray-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
@@ -663,46 +775,60 @@ export function PackagesView({
             </div>
           ) : (
             <div className="divide-y divide-gray-200">
-              {tagBindings.map((tb) => (
-                <div
-                  key={`${tb.tag_name}-${tb.package_name}`}
-                  className="px-4 sm:px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
-                >
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <button
-                      type="button"
-                      onClick={() => onSelectTag(tb.tag_name)}
-                      className="font-mono font-semibold text-blue-600 hover:text-blue-700 hover:underline break-all text-left"
-                    >
-                      {tb.tag_name}
-                    </button>
-                    <span
-                      className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
-                        tb.blocked
-                          ? "bg-rose-50 text-rose-700 border-rose-200"
-                          : "bg-emerald-50 text-emerald-700 border-emerald-200"
-                      }`}
-                    >
-                      {tb.blocked ? "blocked" : "allowed"}
-                    </span>
-                    <span className="font-mono text-[11px] text-gray-500">owner: {tb.owner}</span>
+              {tagBindings.map((tb) => {
+                const matchedTag = tags.find((t) => t.name === tb.tag_name);
+                return (
+                  <div
+                    key={`${tb.tag_name}-${tb.package_name}`}
+                    className="px-4 sm:px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 min-w-0">
+                      <button
+                        type="button"
+                        onClick={() => onSelectTag(tb.tag_name)}
+                        className="font-mono font-semibold text-blue-600 hover:text-blue-700 hover:underline break-all text-left"
+                      >
+                        {tb.tag_name}
+                      </button>
+                      <span
+                        className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
+                          tb.blocked
+                            ? "bg-rose-50 text-rose-700 border-rose-200"
+                            : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                        }`}
+                      >
+                        {tb.blocked ? "blocked" : "allowed"}
+                      </span>
+                      <span className="font-mono text-[11px] text-gray-500">owner: {tb.owner}</span>
+                      {matchedTag && (
+                        <a
+                          href={buildTagRepoPath(matchedTag.distro_profile_id, tb.tag_name)}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 font-mono text-[11px] text-blue-600 hover:text-blue-700 hover:underline"
+                        >
+                          <span>Repo</span>
+                          <ExternalLink className="w-3 h-3 shrink-0" />
+                        </a>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="font-mono text-[11px] text-gray-400">
+                        {formatTimestamp(tb.added_at)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleToggleTagBlock(tb.tag_name, tb.package_name, tb.owner, !tb.blocked)
+                        }
+                        className="min-h-[32px] px-2.5 py-1 rounded border border-gray-200 text-xs font-medium text-gray-700 hover:bg-gray-50"
+                      >
+                        {tb.blocked ? "Unblock" : "Block"}
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
-                    <span className="font-mono text-[11px] text-gray-400">
-                      {formatTimestamp(tb.added_at)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleToggleTagBlock(tb.tag_name, tb.package_name, tb.owner, !tb.blocked)
-                      }
-                      className="min-h-[32px] px-2.5 py-1 rounded border border-gray-200 text-xs font-medium text-gray-700 hover:bg-gray-50"
-                    >
-                      {tb.blocked ? "Unblock" : "Block"}
-                    </button>
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </section>
@@ -915,6 +1041,9 @@ export function PackagesView({
                 <div className="md:hidden divide-y divide-gray-200">
                   {filteredPackages.map((p) => {
                     const latest = latestBuildByPkg.get(p.name);
+                    const upstreamHref = p.upstream_repo_url
+                      ? safeExternalUrl(p.upstream_repo_url)
+                      : null;
                     return (
                       <div key={p.id} className="p-4 space-y-2.5 text-xs">
                         <div className="flex items-start justify-between gap-2">
@@ -928,6 +1057,17 @@ export function PackagesView({
                             </button>
                             {p.description && (
                               <div className="text-gray-500 mt-0.5">{p.description}</div>
+                            )}
+                            {upstreamHref && (
+                              <a
+                                href={upstreamHref}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="mt-1 inline-flex items-center gap-1 font-mono text-[11px] text-gray-500 hover:text-blue-600 hover:underline break-all"
+                              >
+                                <span>{p.upstream_repo_url}</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </a>
                             )}
                           </div>
                           <span className="font-mono text-gray-700 shrink-0">
@@ -989,6 +1129,9 @@ export function PackagesView({
                     <tbody className="divide-y divide-gray-200">
                       {filteredPackages.map((p) => {
                         const latest = latestBuildByPkg.get(p.name);
+                        const upstreamHref = p.upstream_repo_url
+                          ? safeExternalUrl(p.upstream_repo_url)
+                          : null;
                         return (
                           <tr key={p.id} className="hover:bg-gray-50">
                             <td className="px-5 py-3">
@@ -1002,6 +1145,19 @@ export function PackagesView({
                               {p.description && (
                                 <div className="text-[11px] text-gray-500 mt-0.5">
                                   {p.description}
+                                </div>
+                              )}
+                              {upstreamHref && (
+                                <div className="mt-0.5">
+                                  <a
+                                    href={upstreamHref}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 font-mono text-[11px] text-gray-500 hover:text-blue-600 hover:underline break-all"
+                                  >
+                                    <span>{p.upstream_repo_url}</span>
+                                    <ExternalLink className="w-3 h-3 shrink-0" />
+                                  </a>
                                 </div>
                               )}
                             </td>
