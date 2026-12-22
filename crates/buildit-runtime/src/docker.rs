@@ -249,13 +249,14 @@ impl DockerBuildKitRuntime {
 
     /// Stream a local directory into `<container>:/` at `<container_path>` via
     /// `docker cp - <container>:/`, ensuring all parent directories exist and
-    /// writable mount roots are accessible to non-root build users.
+    /// writable mount roots are owned by and accessible to non-root build users.
     async fn copy_dir_into_container(
         &self,
         container: &str,
         host_dir: &Path,
         container_path: &str,
         writable: bool,
+        owner_uid: Option<u32>,
     ) -> Result<(), RuntimeError> {
         let host_dir = host_dir.to_path_buf();
         let target_rel = container_path.trim_start_matches('/').to_string();
@@ -266,29 +267,8 @@ impl DockerBuildKitRuntime {
             });
         }
 
-        let tar_bytes = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
-            let mut builder = tar::Builder::new(Vec::new());
-            // Create parent directory entries with 0755 and target root with 0777 (writable) or 0755.
-            let parts: Vec<&str> = target_rel.split('/').filter(|s| !s.is_empty()).collect();
-            let mut acc = PathBuf::new();
-            for (idx, part) in parts.iter().enumerate() {
-                acc.push(part);
-                let mut hdr = tar::Header::new_gnu();
-                hdr.set_entry_type(tar::EntryType::Directory);
-                hdr.set_size(0);
-                let mode = if idx + 1 == parts.len() && writable {
-                    0o777
-                } else {
-                    0o755
-                };
-                hdr.set_mode(mode);
-                hdr.set_cksum();
-                builder.append_data(&mut hdr, &acc, std::io::empty())?;
-            }
-            if host_dir.exists() {
-                append_dir_normalized(&mut builder, &host_dir, Path::new(&target_rel), writable)?;
-            }
-            builder.into_inner()
+        let tar_bytes = tokio::task::spawn_blocking(move || {
+            pack_dir_for_copy(&host_dir, &target_rel, writable, owner_uid)
         })
         .await
         .map_err(|e| RuntimeError::ExecFailed {
@@ -342,11 +322,14 @@ impl DockerBuildKitRuntime {
 
         let exec_res: Result<(), RuntimeError> = async {
             for mount in &opts.mounts {
+                let writable = !mount.read_only;
+                let owner_uid = if writable { opts.step.user_uid } else { None };
                 self.copy_dir_into_container(
                     container_name,
                     &mount.host_path,
                     &mount.container_path,
-                    !mount.read_only,
+                    writable,
+                    owner_uid,
                 )
                 .await?;
             }
@@ -357,6 +340,7 @@ impl DockerBuildKitRuntime {
                         local_path,
                         &secret.container_path,
                         false,
+                        None,
                     )
                     .await?;
                 }
@@ -549,11 +533,48 @@ impl ContainerRuntime for DockerBuildKitRuntime {
     }
 }
 
+pub(crate) fn pack_dir_for_copy(
+    host_dir: &Path,
+    target_rel: &str,
+    writable: bool,
+    owner_uid: Option<u32>,
+) -> std::io::Result<Vec<u8>> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let uid = if writable {
+        owner_uid.unwrap_or(0) as u64
+    } else {
+        0
+    };
+    let parts: Vec<&str> = target_rel.split('/').filter(|s| !s.is_empty()).collect();
+    let mut acc = PathBuf::new();
+    for (idx, part) in parts.iter().enumerate() {
+        acc.push(part);
+        let is_target_root = idx + 1 == parts.len();
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_entry_type(tar::EntryType::Directory);
+        hdr.set_size(0);
+        hdr.set_mode(if is_target_root && writable {
+            0o777
+        } else {
+            0o755
+        });
+        hdr.set_uid(if is_target_root { uid } else { 0 });
+        hdr.set_gid(if is_target_root { uid } else { 0 });
+        hdr.set_cksum();
+        builder.append_data(&mut hdr, &acc, std::io::empty())?;
+    }
+    if host_dir.exists() {
+        append_dir_normalized(&mut builder, host_dir, Path::new(target_rel), writable, uid)?;
+    }
+    builder.into_inner()
+}
+
 fn append_dir_normalized(
     builder: &mut tar::Builder<Vec<u8>>,
     src_dir: &Path,
     dst_rel: &Path,
     writable: bool,
+    uid: u64,
 ) -> std::io::Result<()> {
     for entry in std::fs::read_dir(src_dir)? {
         let entry = entry?;
@@ -565,19 +586,19 @@ fn append_dir_normalized(
             hdr.set_entry_type(tar::EntryType::Directory);
             hdr.set_size(0);
             hdr.set_mode(if writable { 0o777 } else { 0o755 });
-            hdr.set_uid(0);
-            hdr.set_gid(0);
+            hdr.set_uid(uid);
+            hdr.set_gid(uid);
             hdr.set_cksum();
             builder.append_data(&mut hdr, &target, std::io::empty())?;
-            append_dir_normalized(builder, &path, &target, writable)?;
+            append_dir_normalized(builder, &path, &target, writable, uid)?;
         } else if meta.file_type().is_symlink() {
             let link_target = std::fs::read_link(&path)?;
             let mut hdr = tar::Header::new_gnu();
             hdr.set_entry_type(tar::EntryType::Symlink);
             hdr.set_size(0);
             hdr.set_mode(0o777);
-            hdr.set_uid(0);
-            hdr.set_gid(0);
+            hdr.set_uid(uid);
+            hdr.set_gid(uid);
             builder.append_link(&mut hdr, &target, &link_target)?;
         } else if meta.is_file() {
             let data = std::fs::read(&path)?;
@@ -598,8 +619,8 @@ fn append_dir_normalized(
             hdr.set_entry_type(tar::EntryType::Regular);
             hdr.set_size(data.len() as u64);
             hdr.set_mode(mode);
-            hdr.set_uid(0);
-            hdr.set_gid(0);
+            hdr.set_uid(uid);
+            hdr.set_gid(uid);
             hdr.set_cksum();
             builder.append_data(&mut hdr, &target, data.as_slice())?;
         }

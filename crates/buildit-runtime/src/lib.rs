@@ -76,4 +76,40 @@ mod tests {
         assert!(create_args.windows(2).any(|w| w == ["--network", "none"]));
         assert!(!create_args.iter().any(|a| a == "-v"));
     }
+
+    #[test]
+    fn docker_copy_tar_assigns_owner_uid_to_writable_mounts_only() {
+        let base = std::env::temp_dir().join(format!(
+            "buildit-docker-copy-uid-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("demo.txt"), "hello").unwrap();
+
+        let rw_tar =
+            super::docker::pack_dir_for_copy(&base, "workspace/prepared", true, Some(1000))
+                .unwrap();
+        let mut rw_entries = Vec::new();
+        for entry in tar::Archive::new(rw_tar.as_slice()).entries().unwrap() {
+            let e = entry.unwrap();
+            rw_entries.push((
+                e.path().unwrap().to_string_lossy().into_owned(),
+                e.header().uid().unwrap(),
+                e.header().gid().unwrap(),
+            ));
+        }
+        assert!(rw_entries.contains(&("workspace".into(), 0, 0)));
+        assert!(rw_entries.contains(&("workspace/prepared".into(), 1000, 1000)));
+        assert!(rw_entries.contains(&("workspace/prepared/demo.txt".into(), 1000, 1000)));
+
+        let ro_tar =
+            super::docker::pack_dir_for_copy(&base, "workspace/repo", false, Some(1000)).unwrap();
+        for entry in tar::Archive::new(ro_tar.as_slice()).entries().unwrap() {
+            let e = entry.unwrap();
+            assert_eq!(e.header().uid().unwrap(), 0);
+            assert_eq!(e.header().gid().unwrap(), 0);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

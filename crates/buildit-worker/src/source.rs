@@ -203,8 +203,10 @@ pub async fn prepare_source_sandboxed(
             let _ = std::fs::set_permissions(&prepared_dir, std::fs::Permissions::from_mode(0o777));
         }
 
+        // Copy top-level repo entries (including dotfiles) rather than `/workspace/repo/.`
+        // so non-root `cp -a` never attempts `utimensat` on the `/workspace/prepared` mount root.
         let script = format!(
-            "set -eu; cp -a /workspace/repo/. /workspace/prepared/; cd /workspace/prepared; {cmd}"
+            "set -eu; for entry in /workspace/repo/* /workspace/repo/.[!.]* /workspace/repo/..?*; do [ -e \"$entry\" ] || [ -L \"$entry\" ] || continue; cp -a \"$entry\" /workspace/prepared/; done; cd /workspace/prepared; {cmd}"
         );
         let mut env = BTreeMap::new();
         env.insert("HOME".into(), "/tmp".into());
@@ -1188,6 +1190,51 @@ distros:
         assert_eq!(frozen.artifacts[0].1, "src_bundle");
         assert!(frozen.artifacts[0].0.ends_with("source-bundle.tar.gz"));
         assert!(frozen.artifacts[0].0.is_file());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn stage0_prep_copies_entries_without_touching_mount_root_attrs() {
+        let base =
+            std::env::temp_dir().join(format!("buildit-prep-copy-test-{}", uuid::Uuid::new_v4()));
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+
+        let rt = CaptureRuntime {
+            commands: Arc::new(Mutex::new(Vec::new())),
+            stdout_lines: Vec::new(),
+        };
+        let mut profile = sample_profile(DistroFamily::Rpm, vec!["**/*.rpm"], "true");
+        profile.source.recipe_subdir = None;
+        let cloned = ClonedSource {
+            repo_dir: repo,
+            commit_sha: Some("deadbeef".into()),
+            commit_timestamp: Some(1_700_000_000),
+        };
+        let prep_override = SourcePrepOverride {
+            prep_cmd: Some("echo prep-ok".into()),
+            recipe_subdir: None,
+        };
+        let _ = prepare_source_sandboxed(
+            &rt,
+            "example.com/fedora:44",
+            &cloned,
+            &base.join("work"),
+            &profile,
+            Some(&prep_override),
+            &WorkerLimitsConfig::default(),
+        )
+        .await
+        .unwrap();
+
+        let cmds = rt.commands.lock().unwrap();
+        assert_eq!(cmds.len(), 1);
+        let script = &cmds[0];
+        assert!(!script.contains("cp -a /workspace/repo/. /workspace/prepared/"));
+        assert!(script.contains("/workspace/repo/.[!.]*"));
+        assert!(script.contains("echo prep-ok"));
 
         let _ = std::fs::remove_dir_all(&base);
     }
