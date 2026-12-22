@@ -24,13 +24,16 @@ use futures_util::stream::{self, Stream};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
 use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::BroadcastStream;
 use tracing::{error, info};
 use uuid::Uuid;
 
-use crate::auth::hash_token;
+use crate::auth::{
+    SESSION_COOKIE_NAME, SESSION_TTL_SECS, extract_session_cookie, hash_token,
+};
 use crate::diagnostics::{BuildDiagnostics, analyze_build_diagnostics, plan_env_image_gc};
 use crate::observability::{MirrorRecord, render_prometheus_metrics};
 use crate::orchestration::{
@@ -40,8 +43,8 @@ use crate::orchestration::{
 use crate::repro::{ReproReport, compare_builds};
 use crate::state::{
     ApiTokenRecord, AppState, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord,
-    PinnedEnvSnapshot, ProfileDto, TagPackageRecord, TagRecord, TargetRecord, WebhookDto,
-    WebhookRecord, WorkerRecord,
+    PinnedEnvSnapshot, ProfileDto, TagPackageRecord, TagRecord, TargetRecord, WebSessionRecord,
+    WebhookDto, WebhookRecord, WorkerRecord,
 };
 use crate::supply_chain::{
     generate_cyclonedx_sbom, generate_slsa_provenance, generate_spdx_sbom,
@@ -60,6 +63,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/metrics", get(prometheus_metrics))
         // Auth
+        .route("/api/v1/auth/status", get(auth_status))
+        .route("/api/v1/auth/login", post(auth_login))
+        .route("/api/v1/auth/logout", post(auth_logout))
         .route("/api/v1/auth/me", get(auth_me))
         .route("/api/v1/auth/tokens", get(list_tokens).post(create_token))
         .route("/api/v1/auth/tokens/{id}", delete(delete_token))
@@ -209,11 +215,245 @@ async fn healthz(State(state): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+fn request_uses_https(state: &AppState, headers: &HeaderMap) -> bool {
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        && proto.eq_ignore_ascii_case("https")
+    {
+        return true;
+    }
+    state
+        .cfg
+        .public_base_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with("https://"))
+}
+
+fn format_session_cookie(value: &str, max_age_secs: i64, secure: bool) -> String {
+    let mut cookie = format!(
+        "{SESSION_COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}"
+    );
+    if secure {
+        cookie.push_str("; Secure");
+    }
+    cookie
+}
+
+fn configured_auth_methods(state: &AppState) -> Vec<&'static str> {
+    let mut methods = vec!["token"];
+    if state.cfg.oidc.is_some() {
+        methods.push("oidc");
+    }
+    if state.cfg.sso_user_header.is_some() {
+        methods.push("sso-header");
+    }
+    methods
+}
+
+fn no_store_headers() -> HeaderMap {
+    let mut h = HeaderMap::new();
+    h.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    h
+}
+
+async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let had_cookie = extract_session_cookie(&headers).is_some();
+    let (principal, clear_stale_cookie) = match state.auth.authenticate(&headers).await {
+        Ok(Some(p)) => (Some(p), false),
+        Ok(None) if !state.cfg.auth_required => (Some(Principal::anonymous()), had_cookie),
+        Ok(None) | Err(_) => (None, had_cookie),
+    };
+    let mut resp_headers = no_store_headers();
+    if clear_stale_cookie {
+        let cookie = format_session_cookie("", 0, request_uses_https(&state, &headers));
+        if let Ok(val) = http::HeaderValue::from_str(&cookie) {
+            resp_headers.insert(http::header::SET_COOKIE, val);
+        }
+    }
+    (
+        StatusCode::OK,
+        resp_headers,
+        Json(json!({
+            "auth_required": state.cfg.auth_required,
+            "methods": configured_auth_methods(&state),
+            "principal": principal,
+            "session_ttl_secs": SESSION_TTL_SECS,
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct AuthLoginReq {
+    token: String,
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AuthLoginReq>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let trimmed = req.token.trim();
+    if trimmed.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "token must not be empty" })),
+        ));
+    }
+
+    // Authenticate via the configured AuthChain using a synthetic Bearer header
+    // so API tokens and OIDC JWTs are validated identically through AuthProvider.
+    let mut bearer_headers = HeaderMap::new();
+    let header_val = http::HeaderValue::from_str(&format!("Bearer {trimmed}")).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid token characters" })),
+        )
+    })?;
+    bearer_headers.insert(http::header::AUTHORIZATION, header_val);
+
+    let principal = match state.auth.authenticate(&bearer_headers).await {
+        Ok(Some(p)) => p,
+        Ok(None) => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": "invalid credentials" })),
+            ));
+        }
+        Err(e) => {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "error": e.to_string() })),
+            ));
+        }
+    };
+
+    // Track the originating API token ID (if any) so revoking the token
+    // immediately cascades to all web sessions minted from it.
+    let candidate_hash = hash_token(trimmed);
+    let source_token_id = {
+        let guard = state.tokens.read().await;
+        guard.iter().find_map(|rec| {
+            let eq: bool = candidate_hash
+                .as_bytes()
+                .ct_eq(rec.token_hash.as_bytes())
+                .into();
+            if eq { Some(rec.id) } else { None }
+        })
+    };
+
+    let now = Utc::now();
+    let expires_at = now + chrono::Duration::seconds(SESSION_TTL_SECS);
+    let raw_session = format!("bs_{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let session_rec = WebSessionRecord {
+        id: Uuid::new_v4(),
+        token_hash: hash_token(&raw_session),
+        subject: principal.subject.clone(),
+        display_name: principal.display_name.clone(),
+        roles: principal.roles.clone(),
+        auth_provider: principal.provider.clone(),
+        source_token_id,
+        created_at: now,
+        expires_at,
+    };
+
+    {
+        let mut sessions = state.sessions.write().await;
+        sessions.retain(|s| s.expires_at > now);
+        sessions.push(session_rec.clone());
+    }
+    if let Some(db) = &state.db
+        && let Err(e) = db.insert_web_session(&session_rec).await
+    {
+        tracing::warn!(error = %e, "failed to persist web session to postgres");
+    }
+    state
+        .record_audit(&principal.subject, "web_login", "session", &session_rec.id.to_string())
+        .await;
+
+    let session_principal = Principal {
+        subject: principal.subject,
+        display_name: principal.display_name,
+        roles: principal.roles,
+        provider: "session".into(),
+    };
+
+    let mut resp_headers = no_store_headers();
+    let cookie = format_session_cookie(
+        &raw_session,
+        SESSION_TTL_SECS,
+        request_uses_https(&state, &headers),
+    );
+    if let Ok(val) = http::HeaderValue::from_str(&cookie) {
+        resp_headers.insert(http::header::SET_COOKIE, val);
+    }
+
+    Ok((
+        StatusCode::OK,
+        resp_headers,
+        Json(json!({
+            "principal": session_principal,
+            "expires_at": expires_at,
+        })),
+    )
+        .into_response())
+}
+
+async fn auth_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(raw) = extract_session_cookie(&headers) {
+        let candidate_hash = hash_token(&raw);
+        let removed_actor = {
+            let mut sessions = state.sessions.write().await;
+            let mut actor = None;
+            sessions.retain(|s| {
+                let eq: bool = candidate_hash
+                    .as_bytes()
+                    .ct_eq(s.token_hash.as_bytes())
+                    .into();
+                if eq {
+                    actor = Some((s.subject.clone(), s.id));
+                    false
+                } else {
+                    true
+                }
+            });
+            actor
+        };
+        if let Some(db) = &state.db {
+            let _ = db.delete_web_session_by_hash(&candidate_hash).await;
+        }
+        if let Some((subject, session_id)) = removed_actor {
+            state
+                .record_audit(&subject, "web_logout", "session", &session_id.to_string())
+                .await;
+        }
+    }
+
+    let mut resp_headers = no_store_headers();
+    let cookie = format_session_cookie("", 0, request_uses_https(&state, &headers));
+    if let Ok(val) = http::HeaderValue::from_str(&cookie) {
+        resp_headers.insert(http::header::SET_COOKIE, val);
+    }
+    (
+        StatusCode::OK,
+        resp_headers,
+        Json(json!({ "logged_out": true })),
+    )
+        .into_response()
+}
+
 async fn auth_me(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<Principal>, (StatusCode, Json<serde_json::Value>)> {
-    Ok(Json(require_principal(&state, &headers).await?))
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    Ok((StatusCode::OK, no_store_headers(), Json(p)).into_response())
 }
 
 #[derive(Deserialize)]
@@ -226,15 +466,10 @@ fn default_roles() -> Vec<Role> {
     vec![Role::Maintainer]
 }
 
-async fn list_tokens(State(state): State<AppState>) -> Json<Vec<ApiTokenRecord>> {
-    Json(state.tokens.read().await.clone())
-}
-
-async fn create_token(
+async fn list_tokens(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<CreateTokenReq>,
-) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
     let p = require_principal(&state, &headers).await?;
     if !p.has_role(Role::Admin) {
         return Err((
@@ -242,22 +477,67 @@ async fn create_token(
             Json(json!({ "error": "admin role required" })),
         ));
     }
+    let tokens = state.tokens.read().await.clone();
+    Ok((StatusCode::OK, no_store_headers(), Json(tokens)).into_response())
+}
+
+async fn create_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateTokenReq>,
+) -> Result<Response, (StatusCode, Json<serde_json::Value>)> {
+    let p = require_principal(&state, &headers).await?;
+    if !p.has_role(Role::Admin) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "admin role required" })),
+        ));
+    }
+    let name = req.name.trim().to_string();
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "token name must not be empty" })),
+        ));
+    }
+    let roles = if req.roles.is_empty() {
+        default_roles()
+    } else {
+        req.roles
+    };
     let raw = format!("bi_{}", Uuid::new_v4().simple());
     let rec = ApiTokenRecord {
         id: Uuid::new_v4(),
-        name: req.name,
+        name,
         owner: p.subject.clone(),
         token_prefix: raw[..10].to_string(),
         token_hash: hash_token(&raw),
-        roles: req.roles,
+        roles,
         created_at: Utc::now(),
+        is_bootstrap: false,
     };
     let id = rec.id;
-    state.tokens.write().await.push(rec);
+    state.tokens.write().await.push(rec.clone());
+    if let Some(db) = &state.db
+        && let Err(e) = db.upsert_api_token(&rec).await
+    {
+        tracing::warn!(error = %e, token_id = %id, "failed to persist api token to postgres");
+    }
     state
         .record_audit(&p.subject, "create_token", "api_token", &id.to_string())
         .await;
-    Ok(Json(json!({ "id": id, "token": raw })))
+    Ok((
+        StatusCode::CREATED,
+        no_store_headers(),
+        Json(json!({
+            "id": id,
+            "name": rec.name,
+            "token_prefix": rec.token_prefix,
+            "roles": rec.roles,
+            "token": raw,
+        })),
+    )
+        .into_response())
 }
 
 async fn delete_token(
@@ -272,7 +552,42 @@ async fn delete_token(
             Json(json!({ "error": "admin role required" })),
         ));
     }
-    state.tokens.write().await.retain(|t| t.id != id);
+    let found = {
+        let mut tokens = state.tokens.write().await;
+        if let Some(pos) = tokens.iter().position(|t| t.id == id) {
+            if tokens[pos].is_bootstrap {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({
+                        "error": "cannot revoke bootstrap admin token; rotate BUILDIT_ADMIN_TOKEN instead"
+                    })),
+                ));
+            }
+            tokens.remove(pos);
+            true
+        } else {
+            false
+        }
+    };
+    if !found {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "api token not found" })),
+        ));
+    }
+    // Cascade revocation to any active web sessions minted from this token.
+    state
+        .sessions
+        .write()
+        .await
+        .retain(|s| s.source_token_id != Some(id));
+    if let Some(db) = &state.db {
+        let _ = db.delete_web_sessions_by_token(id).await;
+        let _ = db.delete_api_token(id).await;
+    }
+    state
+        .record_audit(&p.subject, "revoke_token", "api_token", &id.to_string())
+        .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -7631,5 +7946,235 @@ mod tests {
         });
         let p = require_webhook_writer(&state, &HeaderMap::new()).await.unwrap();
         assert_eq!(p.provider, "anonymous");
+    }
+
+    #[tokio::test]
+    async fn web_session_login_logout_and_token_revocation_cascade() {
+        let state = test_state(true);
+        let data_dir = state.cfg.data_dir.clone();
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 1. Unauthenticated /api/v1/auth/status reports auth_required=true and principal=null.
+        let status_json: serde_json::Value = client
+            .get(format!("{base}/api/v1/auth/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_json["auth_required"], true);
+        assert!(status_json["principal"].is_null());
+        assert_eq!(status_json["methods"], json!(["token"]));
+
+        // Unauthenticated GET /api/v1/auth/tokens is rejected with 401.
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/auth/tokens"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 2. Bad token login fails with 401.
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/auth/login"))
+                .json(&json!({ "token": "bi_wrong_token" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 3. Valid admin login mints HttpOnly SameSite=Lax cookie (+ Secure when X-Forwarded-Proto=https).
+        let login_resp = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .header("x-forwarded-proto", "https")
+            .json(&json!({ "token": "bi_test_admin" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(login_resp.status(), 200);
+        let set_cookie = login_resp
+            .headers()
+            .get(http::header::SET_COOKIE)
+            .expect("login must set session cookie")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("HttpOnly"), "{set_cookie}");
+        assert!(set_cookie.contains("SameSite=Lax"), "{set_cookie}");
+        assert!(set_cookie.contains("Secure"), "{set_cookie}");
+        let admin_cookie = set_cookie.split(';').next().unwrap().to_string();
+        assert!(admin_cookie.starts_with("buildit_session=bs_"));
+        let login_body: serde_json::Value = login_resp.json().await.unwrap();
+        assert_eq!(login_body["principal"]["provider"], "session");
+        assert_eq!(login_body["principal"]["subject"], "admin");
+
+        // 4. Session cookie authenticates /api/v1/auth/status, /api/v1/webhooks, and /api/v1/auth/tokens.
+        let authed_status: serde_json::Value = client
+            .get(format!("{base}/api/v1/auth/status"))
+            .header("Cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(authed_status["principal"]["provider"], "session");
+        assert_eq!(authed_status["principal"]["subject"], "admin");
+
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/webhooks"))
+                .header("Cookie", &admin_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        let tokens_list: Vec<serde_json::Value> = client
+            .get(format!("{base}/api/v1/auth/tokens"))
+            .header("Cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tokens_list.len(), 1);
+        assert_eq!(tokens_list[0]["is_bootstrap"], true);
+        assert!(tokens_list[0].get("token_hash").is_none());
+        let bootstrap_id = tokens_list[0]["id"].as_str().unwrap().to_string();
+
+        // Bootstrap admin token cannot be revoked via API.
+        assert_eq!(
+            client
+                .delete(format!("{base}/api/v1/auth/tokens/{bootstrap_id}"))
+                .header("Cookie", &admin_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+
+        // 5. Issue a maintainer token, log into a second web session with it, verify non-admin gets 403 on /auth/tokens.
+        let created_tok: serde_json::Value = client
+            .post(format!("{base}/api/v1/auth/tokens"))
+            .header("Cookie", &admin_cookie)
+            .json(&json!({ "name": "ci-maint", "roles": ["maintainer"] }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let maint_tok_id = created_tok["id"].as_str().unwrap().to_string();
+        let maint_raw = created_tok["token"].as_str().unwrap().to_string();
+
+        let maint_login = client
+            .post(format!("{base}/api/v1/auth/login"))
+            .json(&json!({ "token": maint_raw }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(maint_login.status(), 200);
+        let maint_cookie = maint_login
+            .headers()
+            .get(http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/webhooks"))
+                .header("Cookie", &maint_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/auth/tokens"))
+                .header("Cookie", &maint_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+
+        // 6. Revoking the maintainer API token immediately cascades to its web session!
+        assert_eq!(
+            client
+                .delete(format!("{base}/api/v1/auth/tokens/{maint_tok_id}"))
+                .header("Cookie", &admin_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/webhooks"))
+                .header("Cookie", &maint_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        // 7. Logout clears cookie and invalidates admin session.
+        let logout_resp = client
+            .post(format!("{base}/api/v1/auth/logout"))
+            .header("Cookie", &admin_cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), 200);
+        let cleared = logout_resp
+            .headers()
+            .get(http::header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(cleared.contains("Max-Age=0"), "{cleared}");
+
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/webhooks"))
+                .header("Cookie", &admin_cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

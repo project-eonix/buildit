@@ -11,7 +11,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::state::ApiTokenRecord;
+use crate::state::{ApiTokenRecord, WebSessionRecord};
+
+pub const SESSION_COOKIE_NAME: &str = "buildit_session";
+pub const SESSION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -332,6 +335,67 @@ impl AuthProvider for TrustedHeaderAuthProvider {
     }
 }
 
+/// Extract the `buildit_session` cookie value from HTTP `Cookie` header(s).
+pub fn extract_session_cookie(headers: &HeaderMap) -> Option<String> {
+    for hdr in headers.get_all(http::header::COOKIE) {
+        let Ok(raw) = hdr.to_str() else {
+            continue;
+        };
+        for part in raw.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix(&format!("{SESSION_COOKIE_NAME}=")) {
+                let v = val.trim();
+                if !v.is_empty() {
+                    return Some(v.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// HttpOnly session cookie authentication provider (`Cookie: buildit_session=bs_...`).
+pub struct SessionCookieAuthProvider {
+    sessions: Arc<tokio::sync::RwLock<Vec<WebSessionRecord>>>,
+}
+
+impl SessionCookieAuthProvider {
+    pub fn new(sessions: Arc<tokio::sync::RwLock<Vec<WebSessionRecord>>>) -> Self {
+        Self { sessions }
+    }
+}
+
+#[async_trait]
+impl AuthProvider for SessionCookieAuthProvider {
+    fn name(&self) -> &'static str {
+        "session"
+    }
+
+    async fn authenticate(&self, headers: &HeaderMap) -> Result<Option<Principal>, AuthError> {
+        let Some(raw) = extract_session_cookie(headers) else {
+            return Ok(None);
+        };
+        let candidate_hash = hash_token(&raw);
+        let now = Utc::now();
+        let guard = self.sessions.read().await;
+        for rec in guard.iter() {
+            if rec.expires_at > now
+                && candidate_hash.as_bytes().ct_eq(rec.token_hash.as_bytes()).into()
+            {
+                return Ok(Some(Principal {
+                    subject: rec.subject.clone(),
+                    display_name: rec.display_name.clone(),
+                    roles: rec.roles.clone(),
+                    provider: "session".into(),
+                }));
+            }
+        }
+        // Return None (not Err) for unknown/expired cookies so explicit Bearer/SSO headers
+        // or auth_required=false deployments are never disrupted by stale browser cookies.
+        Ok(None)
+    }
+}
+
 /// Convenience helper for local admin bootstrap token.
 pub fn bootstrap_admin_token(raw_token: &str) -> ApiTokenRecord {
     let prefix = if raw_token.len() > 10 {
@@ -347,6 +411,7 @@ pub fn bootstrap_admin_token(raw_token: &str) -> ApiTokenRecord {
         token_hash: hash_token(raw_token),
         roles: vec![Role::Admin],
         created_at: chrono::Utc::now(),
+        is_bootstrap: true,
     }
 }
 
@@ -415,5 +480,57 @@ mod tests {
             format!("Bearer {expired_jwt}").parse().unwrap(),
         );
         assert!(provider.authenticate(&headers).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn session_cookie_provider_authenticates_active_and_ignores_expired() {
+        let now = Utc::now();
+        let active_raw = "bs_active_session_token_value";
+        let expired_raw = "bs_expired_session_token_value";
+        let sessions = Arc::new(tokio::sync::RwLock::new(vec![
+            WebSessionRecord {
+                id: uuid::Uuid::new_v4(),
+                token_hash: hash_token(active_raw),
+                subject: "alice".into(),
+                display_name: "Alice".into(),
+                roles: vec![Role::Maintainer],
+                auth_provider: "api-token".into(),
+                source_token_id: None,
+                created_at: now,
+                expires_at: now + chrono::Duration::hours(1),
+            },
+            WebSessionRecord {
+                id: uuid::Uuid::new_v4(),
+                token_hash: hash_token(expired_raw),
+                subject: "bob".into(),
+                display_name: "Bob".into(),
+                roles: vec![Role::Admin],
+                auth_provider: "api-token".into(),
+                source_token_id: None,
+                created_at: now - chrono::Duration::hours(2),
+                expires_at: now - chrono::Duration::hours(1),
+            },
+        ]));
+        let provider = SessionCookieAuthProvider::new(sessions);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            http::header::COOKIE,
+            format!("other=1; {SESSION_COOKIE_NAME}={active_raw}; theme=light")
+                .parse()
+                .unwrap(),
+        );
+        let p = provider.authenticate(&headers).await.unwrap().unwrap();
+        assert_eq!(p.subject, "alice");
+        assert_eq!(p.provider, "session");
+        assert!(p.has_role(Role::Maintainer));
+
+        headers.insert(
+            http::header::COOKIE,
+            format!("{SESSION_COOKIE_NAME}={expired_raw}")
+                .parse()
+                .unwrap(),
+        );
+        assert!(provider.authenticate(&headers).await.unwrap().is_none());
     }
 }

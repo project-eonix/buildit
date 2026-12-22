@@ -19,8 +19,8 @@ use tokio::sync::{RwLock, broadcast};
 use uuid::Uuid;
 
 use crate::auth::{
-    ApiTokenAuthProvider, AuthChain, OidcAuthProvider, OidcConfig, TrustedHeaderAuthProvider,
-    bootstrap_admin_token,
+    ApiTokenAuthProvider, AuthChain, OidcAuthProvider, OidcConfig, SessionCookieAuthProvider,
+    TrustedHeaderAuthProvider, bootstrap_admin_token,
 };
 use crate::db::Db;
 use crate::observability::MirrorRecord;
@@ -37,6 +37,21 @@ pub struct ApiTokenRecord {
     pub token_hash: String,
     pub roles: Vec<Role>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub is_bootstrap: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebSessionRecord {
+    pub id: Uuid,
+    pub token_hash: String,
+    pub subject: String,
+    pub display_name: String,
+    pub roles: Vec<Role>,
+    pub auth_provider: String,
+    pub source_token_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,6 +434,7 @@ pub struct AppState {
     pub auth: Arc<AuthChain>,
     pub store: Arc<dyn ArtifactStore>,
     pub tokens: Arc<RwLock<Vec<ApiTokenRecord>>>,
+    pub sessions: Arc<RwLock<Vec<WebSessionRecord>>>,
     pub profiles: Arc<RwLock<Vec<ProfileDto>>>,
     pub tags: Arc<RwLock<Vec<TagRecord>>>,
     pub targets: Arc<RwLock<Vec<TargetRecord>>>,
@@ -556,6 +572,18 @@ impl AppState {
         if let Ok(rows) = db.load_mirrors().await {
             *self.mirrors.write().await = rows;
         }
+        if let Ok(rows) = db.load_api_tokens().await {
+            let mut guard = self.tokens.write().await;
+            for rec in rows {
+                if !guard.iter().any(|existing| existing.token_hash == rec.token_hash) {
+                    guard.push(rec);
+                }
+            }
+        }
+        let _ = db.prune_expired_web_sessions().await;
+        if let Ok(rows) = db.load_web_sessions().await {
+            *self.sessions.write().await = rows;
+        }
     }
 
     pub fn bootstrap(
@@ -572,6 +600,7 @@ impl AppState {
         }
 
         let tokens = Arc::new(RwLock::new(vec![bootstrap_admin_token(&admin_token)]));
+        let sessions = Arc::new(RwLock::new(Vec::new()));
         let mut providers: Vec<Arc<dyn AuthProvider>> = vec![Arc::new(
             ApiTokenAuthProvider::new(tokens.clone()),
         )];
@@ -584,6 +613,7 @@ impl AppState {
                 groups_header: cfg.sso_groups_header.clone(),
             }));
         }
+        providers.push(Arc::new(SessionCookieAuthProvider::new(sessions.clone())));
         let auth = Arc::new(AuthChain::new(providers));
 
         let keys = discover_public_keys(&cfg.signer.public_keys_dir);
@@ -602,6 +632,7 @@ impl AppState {
             auth,
             store,
             tokens,
+            sessions,
             profiles: Arc::new(RwLock::new(profile_dtos)),
             tags: Arc::new(RwLock::new(vec![])),
             targets: Arc::new(RwLock::new(vec![])),

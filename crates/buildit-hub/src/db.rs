@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use buildit_core::{
     BuildManifest, BuildState, BuildrootMode, CompileCacheMode, DistroProfile, EnvImageRecord,
     EnvLayerKind, ExternalRepoDigest, InstalledPackage, InternalRepoDef, LogEntry,
-    RepoSnapshotRecord, SourcePrepOverride, SourceType,
+    RepoSnapshotRecord, Role, SourcePrepOverride, SourceType,
 };
 use buildit_distro::parse_and_validate_profile;
 use chrono::{DateTime, Utc};
@@ -23,8 +23,9 @@ use crate::orchestration::{
 };
 use crate::repro::{ArtifactReproDiff, ReproReport};
 use crate::state::{
-    AuditLogEntry, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord, ProfileDto,
-    TagPackageRecord, TagRecord, TargetRecord, WebhookRecord, WorkerRecord,
+    ApiTokenRecord, AuditLogEntry, BuildArtifactDto, BuildRecord, BuildTaskRecord, PackageRecord,
+    ProfileDto, TagPackageRecord, TagRecord, TargetRecord, WebSessionRecord, WebhookRecord,
+    WorkerRecord,
 };
 
 const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
@@ -38,6 +39,7 @@ const MIGRATION_0006: &str =
     include_str!("../../../migrations/0006_generic_source_prep_and_webhooks.sql");
 const MIGRATION_0007: &str = include_str!("../../../migrations/0007_unified_tasks.sql");
 const MIGRATION_0008: &str = include_str!("../../../migrations/0008_webhooks_v2.sql");
+const MIGRATION_0009: &str = include_str!("../../../migrations/0009_auth_sessions.sql");
 
 #[derive(Clone)]
 pub struct Db {
@@ -66,6 +68,7 @@ impl Db {
             ("0006_generic_source_prep_and_webhooks.sql", MIGRATION_0006),
             ("0007_unified_tasks.sql", MIGRATION_0007),
             ("0008_webhooks_v2.sql", MIGRATION_0008),
+            ("0009_auth_sessions.sql", MIGRATION_0009),
         ] {
             if let Err(e) = sqlx::raw_sql(sql).execute(&self.pool).await {
                 warn!(migration = name, error = %e, "migration execution returned error");
@@ -1377,6 +1380,169 @@ impl Db {
                 resource_type: r.get("resource_type"),
                 resource_id: r.get("resource_id"),
                 created_at: r.get::<DateTime<Utc>, _>("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn upsert_api_token(&self, rec: &ApiTokenRecord) -> Result<(), sqlx::Error> {
+        let role_strs: Vec<String> = rec.roles.iter().map(|r| r.as_str().to_string()).collect();
+        let user_row = sqlx::query(
+            r#"
+            INSERT INTO users (username, display_name, roles, auth_provider)
+            VALUES ($1, $1, $2, 'api-token')
+            ON CONFLICT (username) DO UPDATE SET username = EXCLUDED.username
+            RETURNING id
+            "#,
+        )
+        .bind(&rec.owner)
+        .bind(&role_strs)
+        .fetch_one(&self.pool)
+        .await?;
+        let user_id: Uuid = user_row.get("id");
+
+        sqlx::query(
+            r#"
+            INSERT INTO api_tokens (id, user_id, name, token_hash, token_prefix, roles, owner_subject, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (id) DO UPDATE SET
+                name = EXCLUDED.name,
+                roles = EXCLUDED.roles,
+                owner_subject = EXCLUDED.owner_subject
+            "#,
+        )
+        .bind(rec.id)
+        .bind(user_id)
+        .bind(&rec.name)
+        .bind(&rec.token_hash)
+        .bind(&rec.token_prefix)
+        .bind(&role_strs)
+        .bind(&rec.owner)
+        .bind(rec.created_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_api_token(&self, id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM api_tokens WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn load_api_tokens(&self) -> Result<Vec<ApiTokenRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT t.id, t.name, COALESCE(t.owner_subject, u.username, 'admin') AS owner,
+                   t.token_prefix, t.token_hash, t.roles, t.created_at
+            FROM api_tokens t
+            LEFT JOIN users u ON u.id = t.user_id
+            ORDER BY t.created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let raw_roles: Vec<String> = r.get("roles");
+                let mut roles: Vec<Role> = raw_roles.iter().map(|s| Role::parse_lossy(s)).collect();
+                if roles.is_empty() {
+                    roles.push(Role::Maintainer);
+                }
+                ApiTokenRecord {
+                    id: r.get("id"),
+                    name: r.get("name"),
+                    owner: r.get("owner"),
+                    token_prefix: r.get("token_prefix"),
+                    token_hash: r.get("token_hash"),
+                    roles,
+                    created_at: r.get("created_at"),
+                    is_bootstrap: false,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn insert_web_session(&self, rec: &WebSessionRecord) -> Result<(), sqlx::Error> {
+        let role_strs: Vec<String> = rec.roles.iter().map(|r| r.as_str().to_string()).collect();
+        sqlx::query(
+            r#"
+            INSERT INTO web_sessions
+                (id, token_hash, subject, display_name, roles, auth_provider, source_token_id, created_at, expires_at)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (id) DO NOTHING
+            "#,
+        )
+        .bind(rec.id)
+        .bind(&rec.token_hash)
+        .bind(&rec.subject)
+        .bind(&rec.display_name)
+        .bind(&role_strs)
+        .bind(&rec.auth_provider)
+        .bind(rec.source_token_id)
+        .bind(rec.created_at)
+        .bind(rec.expires_at)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_web_session_by_hash(&self, token_hash: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM web_sessions WHERE token_hash = $1")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_web_sessions_by_token(&self, source_token_id: Uuid) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM web_sessions WHERE source_token_id = $1")
+            .bind(source_token_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn prune_expired_web_sessions(&self) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM web_sessions WHERE expires_at <= now()")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn load_web_sessions(&self) -> Result<Vec<WebSessionRecord>, sqlx::Error> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, token_hash, subject, display_name, roles, auth_provider,
+                   source_token_id, created_at, expires_at
+            FROM web_sessions
+            WHERE expires_at > now()
+            ORDER BY created_at ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let raw_roles: Vec<String> = r.get("roles");
+                let mut roles: Vec<Role> = raw_roles.iter().map(|s| Role::parse_lossy(s)).collect();
+                if roles.is_empty() {
+                    roles.push(Role::Viewer);
+                }
+                WebSessionRecord {
+                    id: r.get("id"),
+                    token_hash: r.get("token_hash"),
+                    subject: r.get("subject"),
+                    display_name: r.get("display_name"),
+                    roles,
+                    auth_provider: r.get("auth_provider"),
+                    source_token_id: r.get("source_token_id"),
+                    created_at: r.get("created_at"),
+                    expires_at: r.get("expires_at"),
+                }
             })
             .collect())
     }
