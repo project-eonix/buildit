@@ -177,6 +177,7 @@ async fn main() -> Result<()> {
         internal_repo_base_url,
         task_lease_secs: file_cfg.task_lease_secs,
         worker_stale_after_secs: file_cfg.worker_stale_after_secs,
+        max_upload_mb: file_cfg.max_upload_mb,
         auth_required: file_cfg.auth_required,
         real_workers: file_cfg.real_workers,
         s3,
@@ -191,6 +192,7 @@ async fn main() -> Result<()> {
     state.spawn_env_image_size_backfill();
     repo_snapshot::spawn_repo_snapshot_prober(state.clone(), repo_probe_interval_secs);
 
+    let max_upload_mb = file_cfg.max_upload_mb;
     let web_dist = file_cfg.web_dist_dir.clone();
     let mut app = build_router(state)
         .layer(
@@ -209,6 +211,7 @@ async fn main() -> Result<()> {
     info!(
         %addr,
         runtime = file_cfg.runtime.kind.as_str(),
+        max_upload_mb,
         "buildit-hub listening"
     );
     let listener = tokio::net::TcpListener::bind(addr).await?;

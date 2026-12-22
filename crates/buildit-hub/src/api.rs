@@ -3,7 +3,8 @@ use std::convert::Infallible;
 use std::path::{Path as StdPath, PathBuf};
 use std::time::Duration;
 
-use axum::extract::{Multipart, Path, Query, State};
+use axum::extract::multipart::MultipartError;
+use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -50,6 +51,8 @@ use crate::webhook::{
 };
 
 pub fn build_router(state: AppState) -> Router {
+    let max_upload_bytes =
+        usize::try_from(state.cfg.max_upload_mb.saturating_mul(1024 * 1024)).unwrap_or(usize::MAX);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(prometheus_metrics))
@@ -99,7 +102,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         // Builds & logs
         .route("/api/v1/builds", get(list_builds).post(submit_build))
-        .route("/api/v1/builds/upload", post(upload_build))
+        .route(
+            "/api/v1/builds/upload",
+            post(upload_build).layer(DefaultBodyLimit::max(max_upload_bytes)),
+        )
         .route("/api/v1/builds/{id}", get(get_build))
         .route("/api/v1/builds/{id}/cancel", post(cancel_build))
         .route("/api/v1/builds/{id}/rebuild", post(rebuild_build))
@@ -139,7 +145,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/tasks/{id}/logs", get(get_task_logs).post(push_task_log))
         .route("/api/v1/tasks/{id}/source", get(download_task_source))
         .route("/api/v1/tasks/{id}/cancel", post(cancel_task))
-        .route("/api/v1/tasks/{id}/artifacts", post(upload_task_artifact))
+        .route(
+            "/api/v1/tasks/{id}/artifacts",
+            post(upload_task_artifact).layer(DefaultBodyLimit::max(max_upload_bytes)),
+        )
         .route("/api/v1/tasks/{id}/complete", post(complete_task))
         .route("/api/v1/tasks/{id}/fail", post(fail_task))
         // Webhooks
@@ -1635,6 +1644,10 @@ async fn submit_build(
     Ok((StatusCode::CREATED, Json(rec)))
 }
 
+fn multipart_error_response(err: MultipartError) -> (StatusCode, Json<serde_json::Value>) {
+    (err.status(), Json(json!({ "error": err.body_text() })))
+}
+
 async fn upload_build(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1647,13 +1660,25 @@ async fn upload_build(
     let mut is_scratch = false;
     let mut saved_key = None;
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(multipart_error_response)?
+    {
         let field_name = field.name().unwrap_or("").to_string();
         match field_name.as_str() {
-            "target_name" => target_name = field.text().await.unwrap_or_default(),
-            "package_name" => package_name = field.text().await.unwrap_or_default(),
-            "nvr" => nvr = field.text().await.unwrap_or_default(),
-            "is_scratch" => is_scratch = field.text().await.unwrap_or_default() == "true",
+            "target_name" => {
+                target_name = field.text().await.map_err(multipart_error_response)?;
+            }
+            "package_name" => {
+                package_name = field.text().await.map_err(multipart_error_response)?;
+            }
+            "nvr" => {
+                nvr = field.text().await.map_err(multipart_error_response)?;
+            }
+            "is_scratch" => {
+                is_scratch = field.text().await.map_err(multipart_error_response)? == "true";
+            }
             "file" => {
                 let filename = field
                     .file_name()
@@ -1663,12 +1688,7 @@ async fn upload_build(
                     .chars()
                     .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
                     .collect();
-                let bytes = field.bytes().await.map_err(|e| {
-                    (
-                        StatusCode::BAD_REQUEST,
-                        Json(json!({ "error": e.to_string() })),
-                    )
-                })?;
+                let bytes = field.bytes().await.map_err(multipart_error_response)?;
                 let key = format!("uploads/{}-{}", Uuid::new_v4(), safe_name);
                 state.store.put_bytes(&key, &bytes).await.map_err(|e| {
                     (
@@ -2796,19 +2816,29 @@ async fn upload_task_artifact(
     let mut claimed_sha = None;
     let mut file_bytes: Option<Vec<u8>> = None;
 
-    while let Ok(Some(field)) = multipart.next_field().await {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(multipart_error_response)?
+    {
         match field.name().unwrap_or("") {
-            "arch" => arch = field.text().await.unwrap_or_default(),
-            "filename" => filename = field.text().await.unwrap_or_default(),
-            "kind" => kind = field.text().await.unwrap_or_default(),
-            "sha256" => claimed_sha = Some(field.text().await.unwrap_or_default()),
+            "arch" => arch = field.text().await.map_err(multipart_error_response)?,
+            "filename" => filename = field.text().await.map_err(multipart_error_response)?,
+            "kind" => kind = field.text().await.map_err(multipart_error_response)?,
+            "sha256" => {
+                claimed_sha = Some(field.text().await.map_err(multipart_error_response)?);
+            }
             "file" => {
                 if filename.is_empty() {
                     filename = field.file_name().map(ToString::to_string).unwrap_or_default();
                 }
-                file_bytes = Some(field.bytes().await.map_err(|e| {
-                    (StatusCode::BAD_REQUEST, Json(json!({ "error": e.to_string() })))
-                })?.to_vec());
+                file_bytes = Some(
+                    field
+                        .bytes()
+                        .await
+                        .map_err(multipart_error_response)?
+                        .to_vec(),
+                );
             }
             _ => {}
         }
@@ -6167,6 +6197,10 @@ mod tests {
     use crate::state::HubConfig;
 
     fn test_state(auth_required: bool) -> AppState {
+        test_state_with_max_upload_mb(auth_required, 512)
+    }
+
+    fn test_state_with_max_upload_mb(auth_required: bool, max_upload_mb: u64) -> AppState {
         AppState::bootstrap(
             PathBuf::from("../../profiles"),
             HubConfig {
@@ -6189,6 +6223,7 @@ mod tests {
                 sso_groups_header: "x-forwarded-groups".into(),
                 task_lease_secs: 1800,
                 worker_stale_after_secs: 120,
+                max_upload_mb,
                 proxy: buildit_core::ProxyConfig::default(),
             },
             "bi_test_admin".into(),
@@ -6490,6 +6525,7 @@ mod tests {
                 internal_repo_base_url: "http://127.0.0.1:8080".into(),
                 task_lease_secs: 1800,
                 worker_stale_after_secs: 90,
+                max_upload_mb: 512,
                 auth_required: false,
                 real_workers: true,
                 s3: None,
@@ -6754,5 +6790,189 @@ mod tests {
             "text/html;q=0, text/plain;q=1".parse().unwrap(),
         );
         assert!(!wants_html(&h));
+    }
+
+    #[tokio::test]
+    async fn upload_routes_enforce_configured_max_upload_mb_and_keep_default_limit_elsewhere() {
+        async fn spawn_hub(max_upload_mb: u64) -> (AppState, String, tokio::task::JoinHandle<()>) {
+            let state = test_state_with_max_upload_mb(false, max_upload_mb);
+            state.targets.write().await.push(TargetRecord {
+                id: Uuid::new_v4(),
+                name: "demo-target".into(),
+                distro_profile_id: "fedora-44".into(),
+                build_tag: "demo-build".into(),
+                dest_tag: "demo-build".into(),
+                enabled_arches: vec!["x86_64".into()],
+            });
+            let app = build_router(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            (state, format!("http://{addr}"), server)
+        }
+
+        let client = reqwest::Client::new();
+
+        // 1. With max_upload_mb = 4, uploads > Axum's default 2 MiB succeed on both upload routes,
+        // while non-upload JSON routes still enforce the default 2 MiB body limit.
+        let (state_4m, base_4m, server_4m) = spawn_hub(4).await;
+        let data_dir_4m = state_4m.cfg.data_dir.clone();
+
+        let payload_2_5m = vec![b'a'; 2_621_440]; // 2.5 MiB
+        let build_form = reqwest::multipart::Form::new()
+            .text("target_name", "demo-target")
+            .text("package_name", "bigpkg")
+            .text("nvr", "bigpkg-1.0-1.fc44")
+            .text("is_scratch", "true")
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(payload_2_5m.clone())
+                    .file_name("bigpkg-1.0-1.src.rpm"),
+            );
+        let resp = client
+            .post(format!("{base_4m}/api/v1/builds/upload"))
+            .multipart(build_form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let build_json: serde_json::Value = resp.json().await.unwrap();
+        let build_id = Uuid::parse_str(build_json["id"].as_str().unwrap()).unwrap();
+        let source_key = build_json["source_uri"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("store://")
+            .unwrap();
+        assert_eq!(
+            state_4m.store.get_bytes(source_key).await.unwrap().len(),
+            payload_2_5m.len()
+        );
+
+        let task_id = state_4m
+            .tasks
+            .read()
+            .await
+            .iter()
+            .find(|t| t.build_id == Some(build_id))
+            .expect("enqueued build should create a task")
+            .id;
+
+        let artifact_sha = hex::encode(Sha256::digest(&payload_2_5m));
+        let artifact_form = reqwest::multipart::Form::new()
+            .text("arch", "x86_64")
+            .text("filename", "bigpkg-1.0-1.x86_64.rpm")
+            .text("kind", "pkg")
+            .text("sha256", artifact_sha)
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(payload_2_5m.clone())
+                    .file_name("bigpkg-1.0-1.x86_64.rpm"),
+            );
+        let resp = client
+            .post(format!("{base_4m}/api/v1/tasks/{task_id}/artifacts"))
+            .multipart(artifact_form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(
+            state_4m
+                .store
+                .get_bytes(&format!("build-artifacts/{build_id}/bigpkg-1.0-1.x86_64.rpm"))
+                .await
+                .unwrap()
+                .len(),
+            payload_2_5m.len()
+        );
+
+        let oversized_json = format!(
+            r#"{{"name":"big-tag","distro_profile_id":"fedora-44","description":"{}"}}"#,
+            "x".repeat(2_621_440)
+        );
+        let resp = client
+            .post(format!("{base_4m}/api/v1/tags"))
+            .header("content-type", "application/json")
+            .body(oversized_json)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        server_4m.abort();
+        let _ = std::fs::remove_dir_all(&data_dir_4m);
+
+        // 2. With max_upload_mb = 1, payloads > 1 MiB return 413 Payload Too Large on both upload routes.
+        let (state_1m, base_1m, server_1m) = spawn_hub(1).await;
+        let data_dir_1m = state_1m.cfg.data_dir.clone();
+
+        // Seed a valid build + task via a small upload first so artifact upload reaches multipart parsing.
+        let small_form = reqwest::multipart::Form::new()
+            .text("target_name", "demo-target")
+            .text("package_name", "smallpkg")
+            .text("nvr", "smallpkg-1.0-1.fc44")
+            .text("is_scratch", "true")
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(b"tiny-src".to_vec())
+                    .file_name("smallpkg-1.0-1.src.rpm"),
+            );
+        let resp = client
+            .post(format!("{base_1m}/api/v1/builds/upload"))
+            .multipart(small_form)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let small_build: serde_json::Value = resp.json().await.unwrap();
+        let small_build_id = Uuid::parse_str(small_build["id"].as_str().unwrap()).unwrap();
+        let small_task_id = state_1m
+            .tasks
+            .read()
+            .await
+            .iter()
+            .find(|t| t.build_id == Some(small_build_id))
+            .unwrap()
+            .id;
+
+        let payload_1_2m = vec![b'b'; 1_258_291]; // ~1.2 MiB > 1 MiB
+        let too_big_build = reqwest::multipart::Form::new()
+            .text("target_name", "demo-target")
+            .text("package_name", "toobig")
+            .text("nvr", "toobig-1.0-1.fc44")
+            .text("is_scratch", "true")
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(payload_1_2m.clone())
+                    .file_name("toobig-1.0-1.src.rpm"),
+            );
+        let resp = client
+            .post(format!("{base_1m}/api/v1/builds/upload"))
+            .multipart(too_big_build)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let too_big_artifact = reqwest::multipart::Form::new()
+            .text("arch", "x86_64")
+            .text("filename", "toobig-1.0-1.x86_64.rpm")
+            .text("kind", "pkg")
+            .part(
+                "file",
+                reqwest::multipart::Part::bytes(payload_1_2m)
+                    .file_name("toobig-1.0-1.x86_64.rpm"),
+            );
+        let resp = client
+            .post(format!("{base_1m}/api/v1/tasks/{small_task_id}/artifacts"))
+            .multipart(too_big_artifact)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        server_1m.abort();
+        let _ = std::fs::remove_dir_all(&data_dir_1m);
     }
 }

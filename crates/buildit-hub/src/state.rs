@@ -319,6 +319,7 @@ pub struct HubConfig {
     pub internal_repo_base_url: String,
     pub task_lease_secs: u64,
     pub worker_stale_after_secs: i64,
+    pub max_upload_mb: u64,
     pub auth_required: bool,
     /// When true, submitted builds stay queued for real `buildit-worker` agents.
     pub real_workers: bool,

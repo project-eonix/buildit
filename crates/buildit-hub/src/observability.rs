@@ -177,6 +177,7 @@ mod tests {
                 internal_repo_base_url: "http://127.0.0.1:8080".into(),
                 task_lease_secs: 1800,
                 worker_stale_after_secs: 90,
+                max_upload_mb: 512,
                 auth_required: false,
                 real_workers: true,
                 s3: None,

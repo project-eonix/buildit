@@ -224,6 +224,10 @@ fn default_worker_stale_after_secs() -> i64 {
     90
 }
 
+fn default_max_upload_mb() -> u64 {
+    512
+}
+
 fn default_signer_memory_mb() -> Option<u64> {
     Some(1024)
 }
@@ -480,6 +484,9 @@ pub struct HubFileConfig {
     pub task_lease_secs: u64,
     #[serde(default = "default_worker_stale_after_secs")]
     pub worker_stale_after_secs: i64,
+    /// Maximum HTTP request body size (in MiB) accepted for uploads.
+    #[serde(default = "default_max_upload_mb")]
+    pub max_upload_mb: u64,
     #[serde(default)]
     pub auth_required: bool,
     #[serde(default = "default_true")]
@@ -516,6 +523,7 @@ impl Default for HubFileConfig {
             repo_probe_interval_secs: default_repo_probe_interval_secs(),
             task_lease_secs: default_task_lease_secs(),
             worker_stale_after_secs: default_worker_stale_after_secs(),
+            max_upload_mb: default_max_upload_mb(),
             auth_required: false,
             real_workers: true,
             otel_endpoint: None,
@@ -549,6 +557,11 @@ impl HubFileConfig {
 
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.proxy.validate()?;
+        if self.max_upload_mb == 0 {
+            return Err(ConfigError::Invalid(
+                "max_upload_mb must be greater than 0".into(),
+            ));
+        }
         if self.runtime.kind == RuntimeKind::Kubernetes {
             if self.runtime.kubernetes.work_pvc.trim().is_empty() {
                 return Err(ConfigError::Invalid(
@@ -831,7 +844,17 @@ signer:
         let cfg: HubFileConfig = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(cfg.runtime.kind, RuntimeKind::Docker);
         assert_eq!(cfg.runtime.docker.mount_mode, DockerMountMode::Auto);
+        assert_eq!(cfg.max_upload_mb, 512);
         assert!(cfg.validate().is_ok());
+
+        let mut bad = cfg.clone();
+        bad.max_upload_mb = 0;
+        assert!(bad.validate().is_err());
+
+        let custom_yaml = format!("{yaml}max_upload_mb: 1024\n");
+        let custom_cfg: HubFileConfig = serde_yaml::from_str(&custom_yaml).unwrap();
+        assert_eq!(custom_cfg.max_upload_mb, 1024);
+        assert!(custom_cfg.validate().is_ok());
     }
 
     #[test]
