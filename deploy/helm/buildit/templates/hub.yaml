@@ -9,7 +9,7 @@
 {{- $internalRepoUrl = printf "http://%s-hub.%s.svc.cluster.local:%v" .Release.Name .Release.Namespace .Values.hub.service.port -}}
 {{- end -}}
 {{- $hasProxy := or .Values.proxy.allProxy .Values.proxy.httpProxy .Values.proxy.httpsProxy .Values.proxy.noProxy -}}
-{{- $hubYaml := printf "bind: \"0.0.0.0:8080\"\nprofiles_dir: %q\ndata_dir: \"/var/lib/buildit\"\nregistry: %q\ninternal_repo_base_url: %q\nrepo_probe_interval_secs: %v\ntask_lease_secs: %v\nworker_stale_after_secs: %v\nauth_required: %v\nreal_workers: true\n" $profilesDir .Values.hub.registry $internalRepoUrl .Values.hub.repoProbeIntervalSecs .Values.hub.taskLeaseSecs .Values.hub.workerStaleAfterSecs .Values.hub.authRequired -}}
+{{- $hubYaml := printf "bind: \"0.0.0.0:8080\"\nprofiles_dir: %q\ndata_dir: \"/var/lib/buildit\"\nregistry: %q\ninternal_repo_base_url: %q\nrepo_probe_interval_secs: %v\ntask_lease_secs: %v\nworker_stale_after_secs: %v\nmax_upload_mb: %v\nauth_required: %v\nreal_workers: true\n" $profilesDir .Values.hub.registry $internalRepoUrl .Values.hub.repoProbeIntervalSecs .Values.hub.taskLeaseSecs .Values.hub.workerStaleAfterSecs .Values.hub.maxUploadMb .Values.hub.authRequired -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -85,6 +85,7 @@ data:
     repo_probe_interval_secs: {{ .Values.hub.repoProbeIntervalSecs }}
     task_lease_secs: {{ .Values.hub.taskLeaseSecs }}
     worker_stale_after_secs: {{ .Values.hub.workerStaleAfterSecs }}
+    max_upload_mb: {{ .Values.hub.maxUploadMb }}
     auth_required: {{ .Values.hub.authRequired }}
     real_workers: true
     {{- if .Values.hub.ssoUserHeader }}

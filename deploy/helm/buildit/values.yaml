@@ -38,6 +38,7 @@ hub:
   repoProbeIntervalSecs: 300
   taskLeaseSecs: 1800
   workerStaleAfterSecs: 120
+  maxUploadMb: 512
   # Optional ConfigMap name or inline map of `<filename>.yaml: <yaml>` to
   # override the bundled profiles in /opt/buildit/profiles.
   profilesConfigMap: ""
